@@ -158,6 +158,7 @@ set(
   CursorTest.cpp
   SplitLifecycleTest.cpp
   PortsTest.cpp
+  OptimizedPartitionedOutputTest.cpp
 )
 
 set(
