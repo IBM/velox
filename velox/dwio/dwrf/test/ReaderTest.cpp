@@ -4368,7 +4368,7 @@ TEST_F(TestReader, boundedPrefetchReadsAfterRejectedEstimation) {
   }
 }
 
-DEBUG_ONLY_TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
+TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
   const int kNumStripes = 2;
   const int kRowsPerStripe = 100;
   std::vector<VectorPtr> batches;
@@ -4400,21 +4400,10 @@ DEBUG_ONLY_TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
       std::make_shared<InMemoryReadFile>(std::move(data)),
       FileIoContext{.pool = pool()});
 
-  std::atomic<int> asyncLoadsStarted{0};
-  std::atomic<int> loadsCompleted{0};
-  folly::Baton<> queuedLoad;
-  folly::Baton<> release;
-
-  SCOPED_TESTVALUE_SET(
-      "facebook::velox::dwio::common::ParallelUnitLoader::load",
-      std::function<void(void*)>([&](void*) {
-        if (asyncLoadsStarted.fetch_add(1) == 1) {
-          queuedLoad.post();
-          release.wait();
-        }
-      }));
-
-  auto ioExecutor = std::make_shared<folly::IOThreadPoolExecutor>(2);
+  size_t numCompletedLoads{0};
+  size_t numScheduledPrefetches{0};
+  // Keep speculative loads queued until reader-owned dependencies are freed.
+  folly::ManualExecutor executor;
 
   // Make sure ReaderOptions and DwrfRowReader are freed after {} scope
   {
@@ -4427,25 +4416,27 @@ DEBUG_ONLY_TEST_F(TestReader, queuedLoadCancelledBeforeReaderDestruction) {
     RowReaderOptions rowReaderOpts;
     rowReaderOpts.setUnitLoaderFactory(
         std::make_shared<ParallelUnitLoaderFactory>(
-            ioExecutor.get(),
+            &executor,
             2,
             ParallelUnitLoaderOptions{.metricCallback = [&](auto event, auto) {
               if (event == UnitLoader::Event::kLoadFinished) {
-                ++loadsCompleted;
+                ++numCompletedLoads;
+              } else if (event == UnitLoader::Event::kPrefetchScheduled) {
+                ++numScheduledPrefetches;
               }
             }}));
     auto rowReader = reader->createRowReader(rowReaderOpts);
 
     VectorPtr batch;
-    rowReader->next(50, batch);
-    queuedLoad.wait();
+    ASSERT_EQ(rowReader->next(50, batch), 50);
+    EXPECT_EQ(numCompletedLoads, 1);
+    EXPECT_EQ(numScheduledPrefetches, 1);
     rowReader.reset();
-    EXPECT_EQ(loadsCompleted.load(), 1);
+    EXPECT_EQ(numCompletedLoads, 1);
   }
 
-  release.post();
-  ioExecutor->join();
-  EXPECT_EQ(loadsCompleted.load(), 1);
+  executor.drain();
+  EXPECT_EQ(numCompletedLoads, 1);
 }
 
 TEST_F(TestReader, extractionTransformMapKeys) {

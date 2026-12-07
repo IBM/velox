@@ -1401,27 +1401,29 @@ TEST_F(PlanNodeToStringTest, fixedPointThreeDegrees) {
 TEST_F(PlanNodeToStringTest, fixedPointDistributed) {
   PlanBuilder builder;
   auto schema = ROW({"key", "val"}, BIGINT());
-  auto plan = builder.newPlan()
-                  .fixedPoint(
-                      {core::VectorState("frontier", schema)
-                           .initial(builder.newPlan()
-                                        .values({makeRowVector(
-                                            {"key", "val"},
-                                            {makeFlatVector<int64_t>({0, 1}),
-                                             makeFlatVector<int64_t>({1, 1})})})
-                                        .planNode())},
-                      {builder.newPlan()
-                           .stateSource("frontier", schema)
-                           .partitionedOutput({"key"}, 2)
-                           .planNode(),
-                       builder.newPlan()
-                           .exchange(schema, "Presto")
-                           .singleAggregation({"key"}, {"sum(val)"})
-                           .project({"key", "a0 AS val"})
-                           .planNode()},
-                      core::ConvergenceConfig::withMaxIterations(3),
-                      "frontier")
-                  .planNode();
+  // Allocate initial plan IDs before the body plan IDs used in the tree output.
+  auto initialPlan = builder.newPlan()
+                         .values({makeRowVector(
+                             {"key", "val"},
+                             {makeFlatVector<int64_t>({0, 1}),
+                              makeFlatVector<int64_t>({1, 1})})})
+                         .planNode();
+  auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              {core::VectorState("frontier", schema).initial(initialPlan)},
+              {builder.newPlan()
+                   .stateSource("frontier", schema)
+                   .partitionedOutput({"key"}, 2)
+                   .planNode(),
+               builder.newPlan()
+                   .exchange(schema, "Presto")
+                   .singleAggregation({"key"}, {"sum(val)"})
+                   .project({"key", "a0 AS val"})
+                   .planNode()},
+              core::ConvergenceConfig::withMaxIterations(3),
+              "frontier")
+          .planNode();
 
   ASSERT_EQ("-- FixedPoint[6]\n", plan->toString());
   ASSERT_EQ(
