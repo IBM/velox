@@ -805,6 +805,14 @@ class SimpleFunctionAdapter : public VectorFunction {
     }
   }
 
+  // When true, callNullable() is called from a separate code path for each
+  // combination of null and non-null arguments, so the inlined function body
+  // sees which pointers are null. The number of such paths doubles with every
+  // argument, so functions with more arguments read each argument into a
+  // temporary and make a single call. Up to five arguments, the separate paths
+  // compile cheaply and keep small function bodies faster.
+  static constexpr bool kSpecializeForNullArguments = FUNC::num_args <= 5;
+
   // For NOT default null behavior get pointers.
   template <
       size_t POSITION,
@@ -828,7 +836,7 @@ class SimpleFunctionAdapter : public VectorFunction {
           notNull,
           extra...,
           (currentReader.isSet(idx) ? &currentReader[idx] : nullptr));
-    } else {
+    } else if constexpr (kSpecializeForNullArguments) {
       using temp_type = std::remove_reference_t<decltype(currentReader[idx])>;
       if (currentReader.isSet(idx)) {
         temp_type temp = currentReader[idx];
@@ -837,6 +845,22 @@ class SimpleFunctionAdapter : public VectorFunction {
         return doApply<POSITION + 1>(
             idx, target, notNull, extra..., (const temp_type*)nullptr);
       }
+    } else {
+      // Rows fit in vector_size_t, which some readers take.
+      const auto row = static_cast<vector_size_t>(idx);
+      using temp_type = std::remove_reference_t<decltype(currentReader[row])>;
+      // The temporary outlives the null check, so both cases continue to the
+      // same call and it stays alive until that call returns.
+      std::optional<temp_type> temp;
+      if (currentReader.isSet(row)) {
+        temp.emplace(currentReader[row]);
+      }
+      return doApply<POSITION + 1>(
+          idx,
+          target,
+          notNull,
+          extra...,
+          temp.has_value() ? &*temp : (const temp_type*)nullptr);
     }
   }
 

@@ -15,6 +15,7 @@
  */
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -644,6 +645,175 @@ TEST_F(SimpleFunctionTest, nonDefaultNullBehavior) {
       "non_default_null_behavior(c0)", makeRowVector({flatVector}));
   auto expected = makeFlatVector<bool>(rows, [](auto) { return true; });
   assertEqualVectors(expected, result);
+}
+
+// Describes each argument as its value, or as "null" when it is null. With six
+// arguments, the function is above the size at which each combination of null
+// arguments gets its own call.
+template <typename T>
+struct DescribeArgumentsFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void callNullable(
+      out_type<Varchar>& out,
+      const arg_type<int64_t>* first,
+      const arg_type<Varchar>* second,
+      const arg_type<Array<int64_t>>* third,
+      const arg_type<Map<int64_t, int64_t>>* fourth,
+      const arg_type<int64_t>* fifth,
+      const arg_type<std::shared_ptr<MyType>>* sixth) {
+    out = fmt::format(
+        "{}, {}, {}, {}, {}, {}",
+        first ? std::to_string(*first) : "null",
+        second ? std::string(*second) : "null",
+        third ? fmt::format("array({})", third->size()) : "null",
+        fourth ? fmt::format("map({})", fourth->size()) : "null",
+        fifth ? std::to_string(*fifth) : "null",
+        sixth ? fmt::format("opaque({})", (*sixth)->first) : "null");
+  }
+};
+
+// Each argument gets a null pointer in exactly the rows where it is null, and a
+// pointer to its own value in the others. The values are read into
+// temporaries (the short strings are inlined in their StringView, the opaque
+// value is a shared_ptr), so an address sanitizer run also checks that they
+// live until the call returns.
+TEST_F(SimpleFunctionTest, manyNullableArguments) {
+  registerFunction<
+      DescribeArgumentsFunction,
+      Varchar,
+      int64_t,
+      Varchar,
+      Array<int64_t>,
+      Map<int64_t, int64_t>,
+      int64_t,
+      std::shared_ptr<MyType>>({"describe_arguments"});
+
+  // Five rows: every argument set, every argument null, and three mixes.
+  auto makeData = [&](const VectorPtr& first, const VectorPtr& second) {
+    return makeRowVector({
+        first,
+        second,
+        makeArrayVectorFromJson<int64_t>(
+            {"[1]", "null", "null", "[1, 2, 3]", "null"}),
+        makeMapVectorFromJson<int64_t, int64_t>(
+            {"{1: 10}", "null", "{1: 10, 2: 20}", "null", "null"}),
+        makeNullableFlatVector<int64_t>(
+            {10, std::nullopt, std::nullopt, 40, 50}),
+        makeFlatVector<std::shared_ptr<void>>(
+            5,
+            [](auto row) { return std::make_shared<MyType>(row * 100, 0); },
+            [](auto row) { return row == 1 || row >= 3; }),
+    });
+  };
+  auto expected = makeFlatVector<std::string>({
+      "1, a, array(1), map(1), 10, opaque(0)",
+      "null, null, null, null, null, null",
+      "null, c, null, map(2), null, opaque(200)",
+      "4, null, array(3), null, 40, null",
+      "null, null, null, null, 50, null",
+  });
+  const std::string call = "describe_arguments(c0, c1, c2, c3, c4, c5)";
+
+  auto first = makeNullableFlatVector<int64_t>(
+      {1, std::nullopt, std::nullopt, 4, std::nullopt});
+  auto second = makeNullableFlatVector<std::string>(
+      {"a", std::nullopt, "c", std::nullopt, std::nullopt});
+  assertEqualVectors(expected, evaluate(call, makeData(first, second)));
+
+  // A dictionary-encoded argument makes every argument go through a decoded
+  // reader.
+  {
+    auto dictionary = wrapInDictionary(
+        makeIndices(first->size(), [](auto row) { return row; }), first);
+    assertEqualVectors(expected, evaluate(call, makeData(dictionary, second)));
+  }
+
+  // Arguments must not be read in rows where they are null: there, a
+  // dictionary index can point outside its base vector.
+  {
+    constexpr auto kOutside = std::numeric_limits<vector_size_t>::max();
+    auto outsideFirst = BaseVector::wrapInDictionary(
+        makeNulls({false, true, true, false, true}),
+        makeIndices({0, kOutside, kOutside, 1, kOutside}),
+        5,
+        makeFlatVector<int64_t>({1, 4}));
+    auto outsideSecond = BaseVector::wrapInDictionary(
+        makeNulls({false, true, false, true, true}),
+        makeIndices({0, kOutside, 1, kOutside, kOutside}),
+        5,
+        makeFlatVector<std::string>({"a", "c"}));
+    assertEqualVectors(
+        expected, evaluate(call, makeData(outsideFirst, outsideSecond)));
+  }
+}
+
+// Describes five arguments, and the elements of a variadic sixth one, each as
+// its value or as "null".
+template <typename T>
+struct DescribeVariadicArgumentsFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void callNullable(
+      out_type<Varchar>& out,
+      const arg_type<int64_t>* first,
+      const arg_type<int64_t>* second,
+      const arg_type<int64_t>* third,
+      const arg_type<int64_t>* fourth,
+      const arg_type<int64_t>* fifth,
+      const arg_type<Variadic<int64_t>>* rest) {
+    const auto describe = [](const int64_t* value) {
+      return value ? std::to_string(*value) : std::string("null");
+    };
+    std::string elements;
+    for (const auto& element : *rest) {
+      if (!elements.empty()) {
+        elements += ", ";
+      }
+      elements +=
+          element.has_value() ? std::to_string(element.value()) : "null";
+    }
+    out = fmt::format(
+        "{}, {}, {}, {}, {}, [{}]",
+        describe(first),
+        describe(second),
+        describe(third),
+        describe(fourth),
+        describe(fifth),
+        elements);
+  }
+};
+
+// A variadic argument is never null: its pointer is always set, and its
+// elements carry the nulls.
+TEST_F(SimpleFunctionTest, manyNullableArgumentsVariadic) {
+  registerFunction<
+      DescribeVariadicArgumentsFunction,
+      Varchar,
+      int64_t,
+      int64_t,
+      int64_t,
+      int64_t,
+      int64_t,
+      Variadic<int64_t>>({"describe_variadic_arguments"});
+
+  auto data = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, std::nullopt}),
+      makeNullableFlatVector<int64_t>({2, std::nullopt}),
+      makeNullableFlatVector<int64_t>({3, std::nullopt}),
+      makeNullableFlatVector<int64_t>({4, std::nullopt}),
+      makeNullableFlatVector<int64_t>({5, std::nullopt}),
+      makeNullableFlatVector<int64_t>({6, std::nullopt}),
+      makeNullableFlatVector<int64_t>({std::nullopt, 7}),
+  });
+  auto expected = makeFlatVector<std::string>({
+      "1, 2, 3, 4, 5, [6, null]",
+      "null, null, null, null, null, [null, 7]",
+  });
+  assertEqualVectors(
+      expected,
+      evaluate(
+          "describe_variadic_arguments(c0, c1, c2, c3, c4, c5, c6)", data));
 }
 
 // Ensure that functions can return null (return false).
