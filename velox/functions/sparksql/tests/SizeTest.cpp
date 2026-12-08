@@ -20,6 +20,7 @@
 #include <optional>
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Timestamp.h"
+#include "velox/vector/FlatMapVector.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -89,6 +90,84 @@ TEST_F(SizeTest, size) {
   auto mapVector = makeMapVector<int64_t, int64_t>(
       numRows, sizeAt, valueAt, valueAt, nullEvery(1));
   testSize(mapVector, numRows);
+}
+
+TEST_F(SizeTest, flatMap) {
+  const vector_size_t numRows{100};
+  auto map = makeMapVector<int64_t, int64_t>(
+      numRows, sizeAt, valueAt, valueAt, nullEvery(5));
+  auto flatMap = FlatMapVector::fromMapVector(*map);
+  auto indices = makeIndicesInReverse(numRows);
+  for (const auto& expression : {"size(c0, true)", "size(c0, false)"}) {
+    SCOPED_TRACE(expression);
+    auto expected = evaluate(expression, makeRowVector({map}));
+    velox::test::assertEqualVectors(
+        expected, evaluate(expression, makeRowVector({flatMap})));
+    velox::test::assertEqualVectors(
+        evaluate(expression, makeRowVector({wrapInDictionary(indices, map)})),
+        evaluate(
+            expression, makeRowVector({wrapInDictionary(indices, flatMap)})));
+  }
+}
+
+TEST_F(SizeTest, flatMapInMaps) {
+  auto flatMap = makeNullableFlatMapVector<int64_t, int64_t>({
+      {{{1, 10}, {2, 20}}},
+      {std::nullopt},
+      {{{1, 11}}},
+      {{{1, 12}, {2, 22}, {3, 32}}},
+  });
+  flatMap->inMapsAt(0) = nullptr;
+  ASSERT_EQ(flatMap->rawInMapsAt(0), nullptr);
+  ASSERT_NE(flatMap->rawInMapsAt(1), nullptr);
+  auto data = makeRowVector({
+      flatMap,
+      makeFlatVector<bool>({true, true, false, true}),
+  });
+
+  {
+    auto expected = makeFlatVector<int32_t>({2, -1, 1, 3});
+    velox::test::assertEqualVectors(expected, evaluate("size(c0, true)", data));
+  }
+  {
+    auto expected = makeNullableFlatVector<int32_t>({2, std::nullopt, 1, 3});
+    velox::test::assertEqualVectors(
+        expected, evaluate("size(c0, false)", data));
+  }
+  {
+    auto expected = makeFlatVector<int32_t>({2, -1, 1'000, 3});
+    velox::test::assertEqualVectors(
+        expected,
+        evaluate("if(c1, size(c0, true), cast(1000 as integer))", data));
+  }
+  {
+    auto expected =
+        makeNullableFlatVector<int32_t>({2, std::nullopt, 1'000, 3});
+    velox::test::assertEqualVectors(
+        expected,
+        evaluate("if(c1, size(c0, false), cast(1000 as integer))", data));
+  }
+  {
+    auto dictionary = BaseVector::wrapInDictionary(
+        makeNulls({false, false, false, true}),
+        makeIndices({3, 1, 0, 2}),
+        4,
+        flatMap);
+    auto expected =
+        makeNullableFlatVector<int32_t>({3, std::nullopt, 2, std::nullopt});
+    velox::test::assertEqualVectors(
+        expected, evaluate("size(c0, false)", makeRowVector({dictionary})));
+  }
+  {
+    auto map = makeNullableMapVector<int64_t, int64_t>({
+        {{{1, 10}, {2, 20}}},
+        {std::nullopt},
+        {{{1, 11}}},
+    });
+    auto expected = makeFlatVector<int32_t>({2, -1, 1});
+    velox::test::assertEqualVectors(
+        expected, evaluate("size(c0, true)", makeRowVector({map})));
+  }
 }
 
 TEST_F(SizeTest, boolean) {
