@@ -331,8 +331,20 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
     return connectorSessionProperties_;
   }
 
-  std::shared_ptr<filesystems::TokenProvider> fsTokenProvider() const {
-    return fsTokenProvider_;
+  std::shared_ptr<filesystems::TokenProvider> tokenProvider() const {
+    return tokenProvider_;
+  }
+
+  /// Sets the provider of file system tokens. Must be called at most once, on
+  /// a query created without one, before the query runs anything that reads
+  /// files. A process that parses, optimizes and runs a query uses one QueryCtx
+  /// for all three, and its provider is known only once the parsed query's
+  /// permissions are checked.
+  void setTokenProvider(
+      std::shared_ptr<filesystems::TokenProvider> tokenProvider) {
+    VELOX_USER_CHECK_NOT_NULL(tokenProvider, "Token provider must not be null");
+    VELOX_USER_CHECK_NULL(tokenProvider_, "Token provider is already set");
+    tokenProvider_ = std::move(tokenProvider);
   }
 
   /// Which of this query's metadata entries hold credentials. Fixed for the
@@ -586,7 +598,7 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
   // Indicates if this query is under memory arbitration or not.
   std::atomic_bool underArbitration_{false};
   std::vector<ContinuePromise> arbitrationPromises_;
-  std::shared_ptr<filesystems::TokenProvider> fsTokenProvider_;
+  std::shared_ptr<filesystems::TokenProvider> tokenProvider_;
   const CredentialKeys credentialKeys_;
   // Callbacks invoked before destruction to clean up external resources.
   // Guarded by mutex_; tasks of one query register concurrently.

@@ -100,7 +100,7 @@ OperatorCtx::createConnectorQueryCtx(
           .adjustTimestampToTimezone(
               driverCtx_->queryConfig().adjustTimestampToTimezone())
           .cancellationToken(task->getCancellationToken())
-          .tokenProvider(task->queryCtx()->fsTokenProvider())
+          .tokenProvider(task->queryCtx()->tokenProvider())
           .customPools(customPools_)
           .build();
   connectorQueryCtx->setSelectiveNimbleReaderEnabled(

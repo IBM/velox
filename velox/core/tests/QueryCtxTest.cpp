@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/file/PlainUserNameTokenProvider.h"
 #include "velox/core/QueryCtx.h"
 
 namespace facebook::velox::core::test {
@@ -287,5 +288,22 @@ TEST_F(QueryCtxTest, builderReleaseCallbacks) {
   // After QueryCtx destruction, all callbacks should have been invoked.
   ASSERT_EQ(callbackCount, 2);
   ASSERT_EQ(capturedQueryId, "builder_test_query_id");
+}
+
+TEST_F(QueryCtxTest, setTokenProvider) {
+  auto queryCtx = QueryCtx::create();
+  EXPECT_EQ(queryCtx->tokenProvider(), nullptr);
+
+  const auto tokenProvider =
+      std::make_shared<filesystems::PlainUserNameTokenProvider>("user");
+  queryCtx->setTokenProvider(tokenProvider);
+  EXPECT_EQ(queryCtx->tokenProvider(), tokenProvider);
+
+  VELOX_ASSERT_USER_THROW(
+      queryCtx->setTokenProvider(tokenProvider),
+      "Token provider is already set");
+  VELOX_ASSERT_USER_THROW(
+      QueryCtx::create()->setTokenProvider(nullptr),
+      "Token provider must not be null");
 }
 } // namespace facebook::velox::core::test

@@ -116,7 +116,7 @@ QueryCtx::QueryCtx(
       connectorSessionProperties_(connectorSessionProperties),
       pool_(std::move(pool)),
       queryConfig_{std::move(queryConfig)},
-      fsTokenProvider_(std::move(tokenProvider)),
+      tokenProvider_(std::move(tokenProvider)),
       credentialKeys_(std::move(credentialKeys)),
       traceCtxProvider_(std::move(traceCtxProvider)) {
   initPool(queryId);
