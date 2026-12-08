@@ -42,7 +42,11 @@ void CastRulesRegistry::registerCastRules(const std::vector<CastRule>& rules) {
       continue;
     }
 
-    (*lockedRules)[key] = rule;
+    // The lookup above verified 'key' is absent. emplace() constructs the whole
+    // entry before linking it; when a copy throws, the map is unchanged.
+    [[maybe_unused]] const auto [_, inserted] =
+        lockedRules->emplace(std::move(key), rule);
+    VELOX_DCHECK(inserted);
   }
 }
 

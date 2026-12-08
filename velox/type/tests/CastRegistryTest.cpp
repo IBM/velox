@@ -132,6 +132,64 @@ TEST_F(CastRulesRegistryTest, conflictingRulesThrow) {
       VeloxException);
 }
 
+// Rejects every cast. Copying it throws std::bad_alloc while '*failCopies'
+// is set.
+struct ThrowingCopyValidator {
+  explicit ThrowingCopyValidator(const bool* failCopiesFlag)
+      : failCopies{failCopiesFlag} {}
+
+  ThrowingCopyValidator(const ThrowingCopyValidator& other)
+      : failCopies{other.failCopies} {
+    if (*failCopies) {
+      throw std::bad_alloc();
+    }
+  }
+
+  ThrowingCopyValidator& operator=(const ThrowingCopyValidator&) = default;
+
+  bool operator()(const TypePtr& /*from*/, const TypePtr& /*to*/) const {
+    return false;
+  }
+
+  const bool* failCopies;
+};
+
+TEST_F(CastRulesRegistryTest, failedRuleCopyLeavesNoEntry) {
+  registerRules({
+      {.fromType = "DOUBLE",
+       .toType = "VARCHAR",
+       .implicitAllowed = true,
+       .cost = 3,
+       .validator = {}},
+  });
+  auto failCopies = false;
+  const std::vector<CastRule> rules{
+      {.fromType = "BIGINT",
+       .toType = "DOUBLE",
+       .implicitAllowed = true,
+       .validator = ThrowingCopyValidator{&failCopies}},
+  };
+
+  failCopies = true;
+  EXPECT_THROW(registerRules(rules), std::bad_alloc);
+  failCopies = false;
+
+  // The failed registration published no part of the rule: registering it
+  // again stores it whole, its validator included, and once more is a no-op.
+  EXPECT_NO_THROW(registerRules(rules));
+  EXPECT_NO_THROW(registerRules(rules));
+  EXPECT_FALSE(CastRulesRegistry::instance().canCast(BIGINT(), DOUBLE()));
+  EXPECT_EQ(CastRulesRegistry::instance().canCoerce(DOUBLE(), VARCHAR()), 3);
+  VELOX_ASSERT_THROW(
+      registerRules({
+          {.fromType = "BIGINT",
+           .toType = "DOUBLE",
+           .implicitAllowed = false,
+           .validator = {}},
+      }),
+      "Conflicting CastRule for BIGINT -> DOUBLE");
+}
+
 TEST_F(CastRulesRegistryTest, canCoerceCost) {
   registerRules({
       {.fromType = "BIGINT",
