@@ -48,9 +48,8 @@ include a title and clear description, as much relevant information as
 possible, and a code sample or an executable test case demonstrating the
 expected behavior.
 
-Meta has a [bounty program](https://www.facebook.com/whitehat/) for the safe disclosure
-of security bugs. In those cases, please go through the process outlined on that page
-and do not file a public issue.
+Please don't file a public issue for a security vulnerability. Report it
+privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Code Contribution Process
 
