@@ -104,7 +104,7 @@ class TableScan : public SourceOperator {
 
   // Calculates the batch size to read based on available row size information.
   // Returns the number of rows to read in the next batch.
-  int32_t calculateBatchSize(int64_t currentEstimatedRowSize);
+  int32_t calculateBatchSize();
 
   const connector::ConnectorTableHandlePtr tableHandle_;
   const connector::ColumnHandleMap columnHandles_;

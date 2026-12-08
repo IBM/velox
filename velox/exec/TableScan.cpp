@@ -212,8 +212,7 @@ RowVectorPtr TableScan::getOutput() {
     VELOX_CHECK(!needNewSplit_);
     VELOX_CHECK(!hasDrained());
 
-    const auto estimatedRowSize = dataSource_->estimatedRowSize();
-    const int32_t readBatchSize = calculateBatchSize(estimatedRowSize);
+    const int32_t readBatchSize = calculateBatchSize();
 
     const auto prevCompletedRows = dataSource_->getCompletedRows();
 
@@ -537,7 +536,7 @@ void TableScan::addDynamicFilterLocked(
   stats_.wlock()->dynamicFilterStats.producerNodeIds.emplace(producer);
 }
 
-int32_t TableScan::calculateBatchSize(int64_t currentEstimatedRowSize) {
+int32_t TableScan::calculateBatchSize() {
   // Per-split batch size hint from the split generator (e.g., MixedUnion split
   // iterator). Takes top priority because a generic query-level override has no
   // awareness of proportional mixing ratios and would destroy them.
@@ -555,6 +554,7 @@ int32_t TableScan::calculateBatchSize(int64_t currentEstimatedRowSize) {
     return outputBatchRowsOverride_;
   }
 
+  const auto currentEstimatedRowSize = dataSource_->estimatedRowSize();
   int64_t estimatedRowSize = connector::DataSource::kUnknownRowSize;
   if (currentEstimatedRowSize != connector::DataSource::kUnknownRowSize) {
     // Use current file estimate.

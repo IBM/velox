@@ -725,25 +725,37 @@ DEBUG_ONLY_TEST_F(TableScanTest, timeLimitInGetOutput) {
 }
 
 TEST_F(TableScanTest, outputBatchRowsOverride) {
-  auto vectors = makeVectors(1, 500);
-  auto filePath = writeToFile(vectors);
+  const auto vectors = makeVectors(1, 500);
+  const auto filePath = writeToFile(vectors);
 
   constexpr uint32_t kBatchRowsOverride{100};
-  auto batches = AssertQueryBuilder(duckDbQueryRunner_)
-                     .plan(tableScanNode())
-                     .splits(makeHiveConnectorSplits({filePath}))
-                     .config(
-                         QueryConfig::kTableScanOutputBatchRowsOverride,
-                         kBatchRowsOverride)
-                     .copyResultBatches(pool());
+  std::atomic_uint64_t estimateCalls{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::connector::FileDataSource::estimatedRowSize",
+      std::function<void(int64_t*)>([&](int64_t*) { ++estimateCalls; }));
 
-  ASSERT_FALSE(batches.empty());
-  for (auto i = 0; i + 1 < batches.size(); ++i) {
-    EXPECT_EQ(batches[i]->size(), kBatchRowsOverride);
+  for (const bool useSplitHint : {false, true}) {
+    SCOPED_TRACE(useSplitHint ? "split hint" : "query override");
+    auto split = makeHiveConnectorSplit(filePath);
+    if (useSplitHint) {
+      split->batchSizeHint = kBatchRowsOverride;
+    }
+    auto query = AssertQueryBuilder(duckDbQueryRunner_);
+    query.plan(tableScanNode()).split(split);
+    if (!useSplitHint) {
+      query.config(
+          QueryConfig::kTableScanOutputBatchRowsOverride, kBatchRowsOverride);
+    }
+    const auto batches = query.copyResultBatches(pool());
+
+    ASSERT_FALSE(batches.empty());
+    for (auto i = 0; i + 1 < batches.size(); ++i) {
+      EXPECT_EQ(batches[i]->size(), kBatchRowsOverride);
+    }
+    EXPECT_LE(batches.back()->size(), kBatchRowsOverride);
+    EXPECT_EQ(estimateCalls.load(), 0);
+    assertEqualResults(vectors, batches);
   }
-  EXPECT_LE(batches.back()->size(), kBatchRowsOverride);
-
-  assertEqualResults(vectors, batches);
 }
 
 TEST_F(TableScanTest, subfieldPruningRowType) {
