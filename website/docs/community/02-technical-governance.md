@@ -23,7 +23,7 @@ their merit in the community. Velox’s governing structure is composed of:
     eventual disputes.
 
 All maintainers are expected to have a strong bias towards [Velox’s design
-philosophy.](./design-philosophy)
+philosophy.](./01-design-philosophy.md)
 
 Beyond the maintainers, the community is encouraged to contribute, file issues,
 make proposals, review pull requests, help answer questions, publish blog
@@ -98,8 +98,9 @@ philosophy. They are responsible for:
 
 The project leadership council as a group has the power to dispute decisions
 made at the component maintainer level, and to resolve disputes using their
-best judgment. PLC members should publicly articulate their decision-making,
-and give a clear reasoning for their decisions, vetoes, and dispute resolution.
+best judgment. PLC meetings are intended to be open to the public, and the
+outputs of all PLC discussions, proposals, timelines, and decisions are
+intended to be made open and easily visible to the community.
 
 ### Project Leadership Council Chair
 
@@ -229,6 +230,13 @@ the project needs to be voted and unanimously approved by PLC members.
 
 ## General Project Policies
 
+Velox has been established as Velox a Series of LF Projects, LLC. Policies
+applicable to Velox and participants in the Velox project, including
+guidelines on the usage of trademarks, are located at
+[https://www.lfprojects.org/policies/](https://www.lfprojects.org/policies/).
+Governance changes approved as per the provisions of this governance document
+must also be approved by LF Projects, LLC.
+
 Velox participants acknowledge that the copyright in all new contributions will
 be retained by the copyright holder as independent works of authorship and that
 no contributor or copyright holder will be required to assign copyrights to the
@@ -247,7 +255,7 @@ inbound or outbound contributions on an exception basis.
 **Q: I would like to help and get engaged with the community. Where do I
 start?**
 The Velox [contributing
-guide](https://github.com/facebookincubator/velox/blob/main/CONTRIBUTING.md)
+guide](https://github.com/velox-foundation/velox/blob/main/CONTRIBUTING.md)
 provides guidelines on how new community members can get involved in the
 project.
 
@@ -267,12 +275,5 @@ individuals, and membership in these groups is based on merit in the community.
 If the change is relatively minor, a pull request on GitHub can be opened up
 immediately for review by the project maintainers. For larger changes, please
 open an Issue to make a proposal to discuss prior. Please also see the
-[Velox Contributor Guide](https://github.com/facebookincubator/velox/blob/main/CONTRIBUTING.md)
+[Velox Contributor Guide](https://github.com/velox-foundation/velox/blob/main/CONTRIBUTING.md)
 for contribution guidelines.
-
-**Q: Can I become a committer on the project?**
-Unfortunately, the commit process to Velox involves an interaction with Meta’s
-infrastructure that currently can only be triggered by Meta employees.
-Maintainers, however, have the authority to approve PRs, which then get merged
-without further process by a Meta-employee-based oncall rotation. We intend to
-improve our tooling to relax this restriction in the future. 

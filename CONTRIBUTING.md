@@ -10,7 +10,7 @@ make contributions to the project and community.
 ## Code of Conduct
 
 First and foremost, the Velox project and all its contributors and
-[maintainers]((https://velox-lib.io/docs/community/components-and-maintainers))
+[maintainers](https://velox-lib.io/docs/community/components-and-maintainers)
 are governed by a [Code of Conduct](CODE_OF_CONDUCT.md). When participating,
 you are expected to uphold this code.
 
@@ -18,11 +18,11 @@ you are expected to uphold this code.
 
 A good first step to getting involved in the Velox project is to participate in
 conversations in GitHub
-[Issues](https://github.com/facebookincubator/velox/issues) and
-[Discussions](https://github.com/facebookincubator/velox/discussions), and join
+[Issues](https://github.com/velox-foundation/velox/issues) and
+[Discussions](https://github.com/velox-foundation/velox/discussions), and join
 the [the Velox-OSS Slack workspace](http://velox-oss.slack.com) - please
 comment on [this
-Discussion](https://github.com/facebookincubator/velox/discussions/11348) to
+Discussion](https://github.com/velox-foundation/velox/discussions/11348) to
 get access.
 
 ## Components and Maintainers
@@ -42,7 +42,7 @@ out outdated or missing pieces.
 Found a bug? Help us by filing an issue on GitHub.
 
 Ensure the bug was not already reported by searching
-[GitHub Issues](https://github.com/facebookincubator/velox/issues). If you're
+[GitHub Issues](https://github.com/velox-foundation/velox/issues). If you're
 unable to find an open issue addressing the problem, open a new one. Be sure to
 include a title and clear description, as much relevant information as
 possible, and a code sample or an executable test case demonstrating the
@@ -61,9 +61,9 @@ amount of rework from contributors to a minimum.
 We encourage new contributors to start with bug fixes and small features so you
 get familiar with the contribution process, while building relationships with
 community members.  Look for GitHub issues labeled [good first
-issue](https://github.com/facebookincubator/velox/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+issue](https://github.com/velox-foundation/velox/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 or consider adding one of the [missing Presto SQL
-functions](https://github.com/facebookincubator/velox/issues/2262).
+functions](https://github.com/velox-foundation/velox/issues/2262).
 
 The contribution process is outlined below:
 
@@ -126,8 +126,8 @@ The contribution process is outlined below:
    plan (e.g., separate PR).
 
 8. Iterate on this process until your changes are reviewed and accepted by a
-   maintainer. At this point, a Meta employee will be notified to merge your PR,
-   due to tooling limitations.
+   maintainer. At this point, your PR will be merged once all required checks
+   pass.
 
 ### CI commands available on PRs
 
@@ -357,7 +357,7 @@ with a benchmark.
    Consult the CircleCI configuration in .circleci/config.yml for the up-to-date command
    line arguments.
    For Spark aggregate fuzzer tests, including how to start Spark Connect,
-   see [Spark Query Runner Usage](https://github.com/facebookincubator/velox/blob/main/velox/docs/develop/testing/spark-query-runner.rst#usage).
+   see [Spark Query Runner Usage](https://github.com/velox-foundation/velox/blob/main/velox/docs/develop/testing/spark-query-runner.rst#usage).
 
    ```
    # Test the new function in isolation. Use --only flag to restrict the set of functions
@@ -371,6 +371,6 @@ with a benchmark.
 
 Here are example PRs:
 
-* [Add sha256 Presto function](https://github.com/facebookincubator/velox/pull/1000)
-* [Add sin, cos, tan, cosh and tanh Presto functions](https://github.com/facebookincubator/velox/pull/313)
-* [Add transform_keys and transform_values Presto functions](https://github.com/facebookincubator/velox/pull/2245)
+* [Add sha256 Presto function](https://github.com/velox-foundation/velox/pull/1000)
+* [Add sin, cos, tan, cosh and tanh Presto functions](https://github.com/velox-foundation/velox/pull/313)
+* [Add transform_keys and transform_values Presto functions](https://github.com/velox-foundation/velox/pull/2245)
