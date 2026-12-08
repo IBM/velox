@@ -3349,7 +3349,7 @@ class SlidingWindowMapFieldReader final : public FieldReader {
           /* values */ std::move(child));
       dictionaryVector =
           output->as<velox::DictionaryVector<velox::ComplexType>>();
-      dictionaryVector->resize(rowCount);
+      dictionaryVector->resize(rowCount, /*setNotNull=*/false);
     }
 
     // Read the offsets which can be nullable
