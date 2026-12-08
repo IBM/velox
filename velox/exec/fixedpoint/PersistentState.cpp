@@ -13,9 +13,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/exec/PersistentState.h"
+#include "velox/exec/fixedpoint/PersistentState.h"
+
+#include "velox/exec/Task.h"
 
 namespace facebook::velox::exec {
+
+// static
+std::shared_ptr<PersistentState> PersistentState::ofSubTask(const Task& task) {
+  auto state = task.fixedPointState();
+  VELOX_CHECK_NOT_NULL(state, "Fixed point sub-task has no persistent state");
+  return state;
+}
 
 namespace {
 

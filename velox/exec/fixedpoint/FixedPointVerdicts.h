@@ -21,7 +21,7 @@
 #include <map>
 #include <string>
 
-#include "velox/exec/FixedPointOptions.h"
+#include "velox/exec/fixedpoint/FixedPointOptions.h"
 
 namespace facebook::velox::exec {
 

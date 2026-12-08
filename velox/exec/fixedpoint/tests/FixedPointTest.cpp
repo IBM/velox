@@ -37,10 +37,6 @@
 #include "velox/core/QueryCtx.h"
 #include "velox/exec/Cursor.h"
 #include "velox/exec/Exchange.h"
-#include "velox/exec/FixedPointLoop.h"
-#include "velox/exec/FixedPointSplit.h"
-#include "velox/exec/FixedPointStatNames.h"
-#include "velox/exec/FixedPointVerdicts.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorType.h"
@@ -48,6 +44,10 @@
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Split.h"
 #include "velox/exec/Task.h"
+#include "velox/exec/fixedpoint/FixedPointLoop.h"
+#include "velox/exec/fixedpoint/FixedPointSplit.h"
+#include "velox/exec/fixedpoint/FixedPointStatNames.h"
+#include "velox/exec/fixedpoint/FixedPointVerdicts.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/LocalExchangeSource.h"
@@ -3783,50 +3783,61 @@ TEST_F(FixedPointTest, nestedFixedPointRunsWithinItsPlansDrivers) {
   }
 }
 
-// A StateHashJoin finds its probe keys by name.  Here the key is the second
-// probe column, after a column of the same type that must not be joined on.
-TEST_F(FixedPointTest, stateHashJoinFindsProbeKeyByName) {
+// A StateHashJoin finds its probe keys by name, and outputs any of the probe
+// columns and the table's payload columns, by name, in any order.  Here the key
+// is the second probe column, after a column of the same type that must not be
+// joined on.
+TEST_F(FixedPointTest, stateHashJoinColumns) {
   auto probeSchema = ROW({"tag", "key"}, BIGINT());
   auto lookupSchema = ROW({"key", "payload"}, BIGINT());
   PlanBuilder builder;
 
+  // Joins the probe rows (-1, 1) and (-1, 2) with the table rows (0, 0),
+  // (1, 10) and (2, 20), outputs 'joinOutput', and writes back 'projections'.
+  const auto plan = [&](const RowTypePtr& joinOutput,
+                        const std::vector<std::string>& projections) {
+    return builder.newPlan()
+        .fixedPoint(
+            std::vector<StateDeclarationPtr>{
+                std::make_shared<HashTableStateDeclaration>(
+                    "lookup",
+                    lookupSchema,
+                    std::vector<std::string>{"key"},
+                    builder.newPlan()
+                        .values({makeRowVector(
+                            lookupSchema->names(),
+                            {
+                                makeFlatVector<int64_t>({0, 1, 2}),
+                                makeFlatVector<int64_t>({0, 10, 20}),
+                            })})
+                        .planNode()),
+                std::make_shared<VectorStateDeclaration>(
+                    "probe",
+                    probeSchema,
+                    builder.newPlan()
+                        .values({makeRowVector(
+                            probeSchema->names(),
+                            {
+                                makeFlatVector<int64_t>({-1, -1}),
+                                makeFlatVector<int64_t>({1, 2}),
+                            })})
+                        .planNode())},
+            builder.newPlan()
+                .stateSource("probe", probeSchema)
+                .stateHashJoin("lookup", {"key"}, joinOutput)
+                .project(projections),
+            ConvergenceConfig::withMaxIterations(1),
+            /*outputStateEntry=*/"probe")
+        .planNode();
+  };
+
   expectBothModes(
-      builder.newPlan()
-          .fixedPoint(
-              std::vector<StateDeclarationPtr>{
-                  std::make_shared<HashTableStateDeclaration>(
-                      "lookup",
-                      lookupSchema,
-                      std::vector<std::string>{"key"},
-                      builder.newPlan()
-                          .values({makeRowVector(
-                              lookupSchema->names(),
-                              {
-                                  makeFlatVector<int64_t>({0, 1, 2}),
-                                  makeFlatVector<int64_t>({0, 10, 20}),
-                              })})
-                          .planNode()),
-                  std::make_shared<VectorStateDeclaration>(
-                      "probe",
-                      probeSchema,
-                      builder.newPlan()
-                          .values({makeRowVector(
-                              probeSchema->names(),
-                              {
-                                  makeFlatVector<int64_t>({-1, -1}),
-                                  makeFlatVector<int64_t>({1, 2}),
-                              })})
-                          .planNode())},
-              builder.newPlan()
-                  .stateSource("probe", probeSchema)
-                  .stateHashJoin(
-                      "lookup",
-                      {"key"},
-                      ROW({"tag", "key", "payload"}, BIGINT()))
-                  .project({"payload AS tag", "key"}),
-              ConvergenceConfig::withMaxIterations(1),
-              /*outputStateEntry=*/"probe")
-          .planNode(),
+      plan(ROW({"tag", "key", "payload"}, BIGINT()), {"payload AS tag", "key"}),
+      {{10, 1}, {20, 2}});
+
+  // A subset of the columns, in another order.
+  expectBothModes(
+      plan(ROW({"payload", "key"}, BIGINT()), {"payload AS tag", "key"}),
       {{10, 1}, {20, 2}});
 }
 
@@ -6061,44 +6072,6 @@ TEST_F(FixedPointTest, convergenceMustProduceOneRow) {
       run("val < 0"),
       "The convergence sequence must produce exactly one row; aggregate it "
       "to a single verdict");
-}
-
-// What one iteration costs when the body does nothing: a Task created, planned,
-// run and torn down per iteration, plus the state write.  Measured at 35-43 us
-// per iteration (2'000 iterations in 69-85 ms), which is the floor on how deep
-// a recursion can practically go.  Disabled because it is a measurement, not an
-// assertion; run it with
-//
-//   buck2 run @fbcode//mode/opt fbcode//velox/exec/tests:fixed_point
-//   \
-//     -- --gtest_filter='*perIterationCost' --gtest_also_run_disabled_tests
-//
-// and use mode/opt: a sanitized build reports ~40x this.
-TEST_F(FixedPointTest, DISABLED_perIterationCost) {
-  auto schema = ROW({"key", "val"}, BIGINT());
-  constexpr int32_t kIterations = 2000;
-  PlanBuilder builder;
-  auto seed = makeKeyValueRow(0, 0);
-  auto start = std::chrono::steady_clock::now();
-  auto rows = runViaTask(
-      builder.newPlan()
-          .fixedPoint(
-              std::make_shared<VectorStateDeclaration>(
-                  "values", schema, builder.newPlan().values(seed).planNode()),
-              builder.newPlan()
-                  .stateSource("values", schema)
-                  .project({"key", "val + 1 AS val"}),
-              ConvergenceConfig::withMaxIterations(kIterations),
-              /*outputStateEntry=*/"values")
-          .planNode(),
-      exec::Task::ExecutionMode::kSerial);
-  auto elapsed = std::chrono::steady_clock::now() - start;
-  const auto us =
-      std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-  std::cout << kIterations << " iterations in " << us
-            << " us = " << static_cast<double>(us) / kIterations
-            << " us/iteration" << std::endl;
-  EXPECT_EQ(rows.size(), 1);
 }
 
 TEST_F(FixedPointTest, errorWhenMaxIterationReachedThrows) {

@@ -37,6 +37,8 @@ struct HashTableEntry {
   int32_t numKeys{0};
 };
 
+class Task;
+
 /// Holds the named state entries of a fixed point computation that survive
 /// across iterations.  Entries are stored in a dedicated memory pool that
 /// outlives the per-iteration sub-tasks, so the vectors and hash table remain
@@ -45,6 +47,10 @@ class PersistentState {
  public:
   explicit PersistentState(std::shared_ptr<memory::MemoryPool> pool)
       : pool_{std::move(pool)} {}
+
+  /// The state the fixed-point state operators of 'task' read (see
+  /// Task::fixedPointState()).  Fails if 'task' has none.
+  static std::shared_ptr<PersistentState> ofSubTask(const Task& task);
 
   /// The pool the entries are allocated in.  A holder of the pool keeps the
   /// vectors and hash tables it took from this store valid after the store is

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/exec/FixedPointSplit.h"
+#include "velox/exec/fixedpoint/FixedPointSplit.h"
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>

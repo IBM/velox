@@ -236,9 +236,15 @@ class Task : public std::enable_shared_from_this<Task> {
 
   /// The persistent state that the fixed-point state operators of this task
   /// read: the state of the fixed point that created this task as one of its
-  /// sub-tasks.  nullptr when none did, or once that loop is destroyed, which
-  /// can happen before this task is.  The operators read it when this task
-  /// creates them, in start() or the first next(), which only that loop calls.
+  /// sub-tasks.  A FixedPointNode resolves the entries its plans read against
+  /// its own declarations only
+  /// (FixedPointNode::resolveAndValidateStateReferences()), so a sub-task never
+  /// reads the state of a loop enclosing that one.  nullptr when none did, or
+  /// once that loop is destroyed, which can happen before this task is.  The
+  /// operators read it in their constructors, which run when this task creates
+  /// them, in start() or the first next(), which only that loop calls.  Their
+  /// initialize() runs when a driver first runs, which can be after this task
+  /// has completed and the loop has ended.
   std::shared_ptr<PersistentState> fixedPointState() const {
     return fixedPointState_.lock();
   }

@@ -27,9 +27,9 @@
 #include <optional>
 
 #include "velox/core/FixedPointPlanNodes.h"
-#include "velox/exec/FixedPointOptions.h"
-#include "velox/exec/PersistentState.h"
 #include "velox/exec/Task.h"
+#include "velox/exec/fixedpoint/FixedPointOptions.h"
+#include "velox/exec/fixedpoint/PersistentState.h"
 
 namespace facebook::velox::exec {
 

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/exec/FixedPointLoop.h"
+#include "velox/exec/fixedpoint/FixedPointLoop.h"
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/FutureUtil.h>
@@ -34,14 +34,14 @@
 #include "velox/exec/Exchange.h"
 #include "velox/exec/ExchangeClient.h"
 #include "velox/exec/ExchangeWiring.h"
-#include "velox/exec/FixedPointSplit.h"
-#include "velox/exec/FixedPointStatNames.h"
 #include "velox/exec/HashTable.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/Split.h"
 #include "velox/exec/VectorHasher.h"
+#include "velox/exec/fixedpoint/FixedPointSplit.h"
+#include "velox/exec/fixedpoint/FixedPointStatNames.h"
 #include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::exec {

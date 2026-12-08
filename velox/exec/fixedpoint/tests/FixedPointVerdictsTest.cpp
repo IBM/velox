@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/exec/FixedPointVerdicts.h"
+#include "velox/exec/fixedpoint/FixedPointVerdicts.h"
 
 #include <gtest/gtest.h>
 
