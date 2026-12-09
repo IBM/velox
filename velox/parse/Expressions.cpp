@@ -110,6 +110,12 @@ bool CallExpr::operator==(const IExpr& other) const {
     return false;
   }
 
+  // Require the exact concrete type, so that equality stays symmetric with
+  // subclasses that carry extra state.
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+
   auto* otherCall = other.as<CallExpr>();
   return name_ == otherCall->name_ && compareAliasAndInputs(other);
 }
