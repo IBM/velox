@@ -18,6 +18,7 @@
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/benchmarks/FunctionBenchmarkBase.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/tz/TimeZoneMap.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
@@ -88,36 +89,53 @@ class HourFunction : public exec::VectorFunction {
 
 class DateTimeBenchmark : public functions::test::FunctionBenchmarkBase {
  public:
-  DateTimeBenchmark() : FunctionBenchmarkBase() {
-    functions::prestosql::registerDateTimeFunctions();
-    registerVectorFunction(
-        "hour_vector",
-        HourFunction::signatures(),
-        std::make_unique<HourFunction>());
+  void run(const std::string& functionName) {
+    runExpression(fmt::format("{}(c0)", functionName));
   }
 
-  void run(const std::string& functionName) {
-    folly::BenchmarkSuspender suspender;
+  void runDateTrunc(const std::string& unit) {
+    runExpression(fmt::format("date_trunc('{}', c0)", unit));
+  }
 
+  // Evaluates 'expression' over random timestamps in c0.
+  void runExpression(const std::string& expression) {
+    folly::BenchmarkSuspender suspender;
     VectorFuzzer::Options opts;
     opts.vectorSize = 10'000;
     auto data = vectorMaker_.rowVector(
         {VectorFuzzer(opts, pool()).fuzzFlat(TIMESTAMP())});
-    auto exprSet =
-        compileExpression(fmt::format("{}(c0)", functionName), data->type());
+    auto exprSet = compileExpression(expression, data->type());
     suspender.dismiss();
 
     doRun(exprSet, data);
   }
 
-  void runDateTrunc(const std::string& unit) {
+  // Evaluates 'expression' with the session zone set to America/Los_Angeles.
+  // c0 is a TIMESTAMP WITH TIME ZONE in that zone and c1 a TIMESTAMP holding
+  // the same instants, spread over 2026 so the DST transitions are included.
+  void runInSessionZone(
+      const std::string& expression,
+      bool adjustTimestampToTimezone) {
     folly::BenchmarkSuspender suspender;
-    VectorFuzzer::Options opts;
-    opts.vectorSize = 10'000;
-    auto data = vectorMaker_.rowVector(
-        {VectorFuzzer(opts, pool()).fuzzFlat(TIMESTAMP())});
-    auto exprSet = compileExpression(
-        fmt::format("date_trunc('{}', c0)", unit), data->type());
+    setTimezone("America/Los_Angeles");
+    setAdjustTimestampToTimezone(adjustTimestampToTimezone ? "true" : "false");
+
+    constexpr vector_size_t kSize{10'000};
+    constexpr int64_t kStartSeconds{1'767'225'600}; // 2026-01-01 00:00:00 UTC
+    constexpr int64_t kStepSeconds{3'153}; // 10'000 steps span a year.
+    const auto zone = tz::getTimeZoneID("America/Los_Angeles");
+    auto timestampAt = [](vector_size_t row) {
+      return Timestamp{kStartSeconds + row * kStepSeconds, 0};
+    };
+    auto data = vectorMaker_.rowVector({
+        vectorMaker_.flatVector<int64_t>(
+            kSize,
+            [&](vector_size_t row) { return pack(timestampAt(row), zone); },
+            /*isNullAt=*/nullptr,
+            TIMESTAMP_WITH_TIME_ZONE()),
+        vectorMaker_.flatVector<Timestamp>(kSize, timestampAt),
+    });
+    auto exprSet = compileExpression(expression, data->type());
     suspender.dismiss();
 
     doRun(exprSet, data);
@@ -196,10 +214,62 @@ BENCHMARK(second) {
   DateTimeBenchmark benchmark;
   benchmark.run("second");
 }
+
+BENCHMARK_DRAW_LINE();
+
+BENCHMARK(atTimeZone) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone(
+      "at_timezone(c0, 'UTC')", /*adjustTimestampToTimezone=*/true);
+}
+
+BENCHMARK_RELATIVE(atTimeZoneToTimestampUtc) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone(
+      "ignore_label_at_timezone(c0, 'UTC')",
+      /*adjustTimestampToTimezone=*/true);
+}
+
+BENCHMARK_RELATIVE(atTimeZoneToTimestampLosAngeles) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone(
+      "ignore_label_at_timezone(c0, 'America/Los_Angeles')",
+      /*adjustTimestampToTimezone=*/true);
+}
+
+BENCHMARK_RELATIVE(atTimeZoneToTimestampUtcNotAdjusted) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone(
+      "ignore_label_at_timezone(c0, 'UTC')",
+      /*adjustTimestampToTimezone=*/false);
+}
+
+BENCHMARK(dateAddDay) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone(
+      "date_add('day', 1, c1)", /*adjustTimestampToTimezone=*/true);
+}
+
+BENCHMARK(dateAddDayWithTimeZone) {
+  DateTimeBenchmark benchmark;
+  benchmark.runInSessionZone(
+      "date_add('day', 1, c0)", /*adjustTimestampToTimezone=*/true);
+}
 } // namespace
 
 int main(int argc, char** argv) {
   folly::Init init{&argc, &argv};
+  memory::MemoryManager::initialize(memory::MemoryManager::Options{});
+
+  // Registers once here, so registration is not timed in each benchmark.
+  functions::prestosql::registerDateTimeFunctions();
+  registerVectorFunction(
+      "hour_vector",
+      HourFunction::signatures(),
+      std::make_unique<HourFunction>());
+  // With ignoreTimeZoneLabel=true, ignore_label_at_timezone returns TIMESTAMP.
+  functions::prestosql::registerDateTimeFunctions(
+      "ignore_label_", /*defaultOwner=*/{}, /*ignoreTimeZoneLabel=*/true);
 
   folly::runBenchmarks();
   return 0;
