@@ -124,6 +124,13 @@ endif()
 
 velox_add_library(velox_transform_function_base INTERFACE HEADERS TransformFunctionBase.h)
 
+velox_add_library(
+  velox_functions_benchmark_util
+  INTERFACE
+  HEADERS
+  benchmarks/FunctionBenchmarkBase.h
+)
+
 velox_add_library(velox_date_time_util INTERFACE HEADERS DateTimeUtil.h)
 
 velox_add_library(

@@ -679,6 +679,7 @@ TEST_F(MapTest, constantKeysBuildFlatMap) {
       evaluate("map(c0, c1)", data)->encoding(), VectorEncoding::Simple::MAP);
 
   setThrowExceptionOnDuplicateMapKeys(false);
+  setQueryConfig(core::QueryConfig::kGenerateConstantMapsAsFlatMaps, "false");
   EXPECT_EQ(
       evaluate("map(1, c0, 2, c1)", data)->encoding(),
       VectorEncoding::Simple::MAP);

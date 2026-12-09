@@ -36,5 +36,3 @@ target_link_libraries(
   gflags::gflags
   glog::glog
 )
-
-velox_add_library(velox_functions_benchmark_util INTERFACE HEADERS FunctionBenchmarkBase.h)

@@ -40,28 +40,24 @@ class SparkFunctionBaseTest : public FunctionBaseTest {
   }
 
   void setSparkPartitionId(int32_t partitionId) {
-    queryCtx_->testingOverrideConfigUnsafe(
-        {{SparkQueryConfig::qualify(SparkQueryConfig::kPartitionId),
-          std::to_string(partitionId)}});
+    setQueryConfig(
+        SparkQueryConfig::qualify(SparkQueryConfig::kPartitionId),
+        std::to_string(partitionId));
   }
 
   // Sets the Spark 'spark.sql.mapKeyDedupPolicy' equivalent query config.
   void setThrowExceptionOnDuplicateMapKeys(bool value) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kThrowExceptionOnDuplicateMapKeys,
-         value ? "true" : "false"},
-    });
+    setQueryConfig(
+        core::QueryConfig::kThrowExceptionOnDuplicateMapKeys,
+        value ? "true" : "false");
   }
 
   // Builds flat maps in map() for constant keys, under the given duplicate map
   // key policy.
   void setGenerateConstantMapsAsFlatMaps(
       bool throwExceptionOnDuplicateMapKeys) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kThrowExceptionOnDuplicateMapKeys,
-         throwExceptionOnDuplicateMapKeys ? "true" : "false"},
-        {core::QueryConfig::kGenerateConstantMapsAsFlatMaps, "true"},
-    });
+    setThrowExceptionOnDuplicateMapKeys(throwExceptionOnDuplicateMapKeys);
+    setQueryConfig(core::QueryConfig::kGenerateConstantMapsAsFlatMaps, "true");
   }
 
   // Returns the bit pattern of each element of 'arrays', an ARRAY(DOUBLE)

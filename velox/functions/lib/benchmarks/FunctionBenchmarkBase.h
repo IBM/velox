@@ -31,18 +31,18 @@ class FunctionBenchmarkBase {
   }
 
   void setTimezone(const std::string& value) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kSessionTimezone, value},
-    });
+    setQueryConfig(core::QueryConfig::kSessionTimezone, value);
   }
 
   void setAdjustTimestampToTimezone(const std::string& value) {
-    queryCtx_->testingOverrideConfigUnsafe(
-        {{core::QueryConfig::kAdjustTimestampToTimezone, value}});
+    setQueryConfig(core::QueryConfig::kAdjustTimestampToTimezone, value);
   }
 
+  /// Sets one query config property and keeps the others.
   void setQueryConfig(const std::string& key, const std::string& value) {
-    queryCtx_->testingOverrideConfigUnsafe({{key, value}});
+    auto values = queryCtx_->queryConfig().rawConfigsCopy();
+    values[key] = value;
+    queryCtx_->testingOverrideConfigUnsafe(std::move(values));
   }
 
   exec::ExprSet compileExpressions(

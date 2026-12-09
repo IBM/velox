@@ -113,6 +113,7 @@ add_executable(
   ParsePrestoDataSizeTest.cpp
   PrestoQueryConfigTest.cpp
   ProbabilityTest.cpp
+  QueryConfigSetterTest.cpp
   RandTest.cpp
   ReduceTest.cpp
   RegexpSplitTest.cpp

@@ -86,14 +86,6 @@ void addConstMixedBenchmarks(
   }
 }
 
-/// Extends ExpressionBenchmarkBuilder to allow setting query config.
-class ConfigurableBenchmarkBuilder : public ExpressionBenchmarkBuilder {
- public:
-  void setConfig(const std::string& key, const std::string& value) {
-    queryCtx_->testingOverrideConfigUnsafe({{key, value}});
-  }
-};
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -102,14 +94,14 @@ int main(int argc, char** argv) {
   functions::prestosql::registerAllScalarFunctions();
 
   // Fast path ON (default).
-  ConfigurableBenchmarkBuilder fastPathOn;
+  ExpressionBenchmarkBuilder fastPathOn;
   addArithmeticBenchmarks(fastPathOn, "on");
   addComparisonBenchmarks(fastPathOn, "on");
   addConstMixedBenchmarks(fastPathOn, "on");
 
   // Fast path OFF via config.
-  ConfigurableBenchmarkBuilder fastPathOff;
-  fastPathOff.setConfig(core::QueryConfig::kExprEvalFlatNoNulls, "false");
+  ExpressionBenchmarkBuilder fastPathOff;
+  fastPathOff.setQueryConfig(core::QueryConfig::kExprEvalFlatNoNulls, "false");
   addArithmeticBenchmarks(fastPathOff, "off");
   addComparisonBenchmarks(fastPathOff, "off");
   addConstMixedBenchmarks(fastPathOff, "off");

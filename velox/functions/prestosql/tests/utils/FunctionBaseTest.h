@@ -44,40 +44,39 @@ class FunctionBaseTest : public testing::Test,
       RealType>;
 
   void setLegacyCast(bool value) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kLegacyCast, std::to_string(value)},
-    });
+    setQueryConfig(core::QueryConfig::kLegacyCast, std::to_string(value));
   }
 
   void setCastMatchStructByName(bool value) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kCastMatchStructByName, std::to_string(value)},
-    });
+    setQueryConfig(
+        core::QueryConfig::kCastMatchStructByName, std::to_string(value));
   }
 
   void setCastStringToFloatingPointLenientInfNan(bool value) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kCastStringToFloatingPointLenientInfNan,
-         std::to_string(value)},
-    });
+    setQueryConfig(
+        core::QueryConfig::kCastStringToFloatingPointLenientInfNan,
+        std::to_string(value));
   }
 
   void setTimezone(const std::string& value) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kSessionTimezone, value},
-        {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
-    });
+    setQueryConfig(core::QueryConfig::kSessionTimezone, value);
+    setQueryConfig(core::QueryConfig::kAdjustTimestampToTimezone, "true");
   }
 
   void setSessionStartTimeAndTimeZone(
       const int64_t sessionStartTimeMs,
       const std::string& timeZoneName) {
-    queryCtx_->testingOverrideConfigUnsafe({
-        {core::QueryConfig::kSessionStartTime,
-         std::to_string(sessionStartTimeMs)},
-        {core::QueryConfig::kSessionTimezone, timeZoneName},
-        {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
-    });
+    setQueryConfig(
+        core::QueryConfig::kSessionStartTime,
+        std::to_string(sessionStartTimeMs));
+    setTimezone(timeZoneName);
+  }
+
+  /// Sets one query config property and keeps the others.
+  void setQueryConfig(const std::string& key, const std::string& value) {
+    auto values = queryCtx_->queryConfig().rawConfigsCopy();
+    values[key] = value;
+    queryCtx_->testingOverrideConfigUnsafe(std::move(values));
   }
 
  protected:

@@ -17,6 +17,7 @@ add_executable(
   ArrayRemoveNullsTest.cpp
   CheckNestedNullsTest.cpp
   DateTimeFormatterTest.cpp
+  FunctionBenchmarkBaseTest.cpp
   HllAccumulatorTest.cpp
   IsNullTest.cpp
   IsNotNullTest.cpp
@@ -45,6 +46,7 @@ add_test(
 target_link_libraries(
   velox_functions_lib_test
   velox_functions_lib
+  velox_functions_benchmark_util
   velox_functions_test_lib
   velox_is_null_functions
   velox_exec_test_lib
