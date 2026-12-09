@@ -132,6 +132,29 @@ std::string duplicateKeyMessage(
   return keys.base()->toString(keys.index(entryIndex));
 }
 
+// Returns nulls that are set where every input is null, or null when some
+// input has no nulls, so that no row can have all inputs null.
+BufferPtr allInputsNull(
+    std::span<DecodedVector* const> inputs,
+    const SelectivityVector& rows,
+    memory::MemoryPool* pool) {
+  const auto numRows = rows.end();
+  BufferPtr resultNulls;
+  for (auto* input : inputs) {
+    const auto* nulls = input->nulls(&rows);
+    if (nulls == nullptr) {
+      return nullptr;
+    }
+    if (resultNulls == nullptr) {
+      resultNulls = allocateNulls(numRows, pool);
+      bits::copyBits(nulls, 0, resultNulls->asMutable<uint64_t>(), 0, numRows);
+    } else {
+      bits::orBits(resultNulls->asMutable<uint64_t>(), nulls, 0, numRows);
+    }
+  }
+  return resultNulls;
+}
+
 template <TypeKind kKeyTypeKind>
 MapVectorPtr mapConcatImpl(
     memory::MemoryPool* pool,
@@ -158,6 +181,8 @@ MapVectorPtr mapConcatImpl(
         bits::andBits(newNulls->asMutable<uint64_t>(), nulls, 0, numRows);
       }
     }
+  } else if (config.keepNullIfAllInputsNull) {
+    newNulls = allInputsNull(inputs, rows, pool);
   }
 
   // Step 2: Decode keys for all inputs.
@@ -388,7 +413,9 @@ bool isNullConstant(const DecodedVector& decoded) {
 // type and returns the number of distinct keys of the flat maps plus the number
 // of entries of the regular maps, a rough guess at the result's keys. Unless
 // null maps count as empty, also sets 'resultNulls' to the rows where every map
-// is not null, or leaves it null when no map has nulls.
+// is not null, or leaves it null when no map has nulls. With
+// 'keepNullIfAllInputsNull', sets it to the rows where some map is not null
+// instead.
 vector_size_t estimateKeySizeAndCheckTypes(
     std::span<DecodedVector* const> maps,
     const SelectivityVector& rows,
@@ -405,6 +432,9 @@ vector_size_t estimateKeySizeAndCheckTypes(
         keyType->toString(),
         mapKeyType->toString());
   };
+  if (config.emptyForNull && config.keepNullIfAllInputsNull) {
+    resultNulls = allInputsNull(maps, rows, pool);
+  }
   for (auto* map : maps) {
     if (const auto* regularMap = map->base()->as<MapVector>();
         regularMap != nullptr && !isNullConstant(*map)) {

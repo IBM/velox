@@ -408,6 +408,61 @@ TEST_F(MapConcatTest, emptyForNullAllNull) {
   ASSERT_EQ(result->sizeAt(0), 0);
 }
 
+TEST_F(MapConcatTest, keepNullIfAllInputsNull) {
+  auto map1 = makeNullableMapVector<int64_t, int64_t>({
+      {{{1, 10}}},
+      std::nullopt,
+      std::nullopt,
+  });
+  auto map2 = makeNullableMapVector<int64_t, int64_t>({
+      std::nullopt,
+      {{{2, 20}}},
+      std::nullopt,
+  });
+  const MapConcatConfig config{
+      .emptyForNull = true, .keepNullIfAllInputsNull = true};
+  auto expected = makeNullableMapVector<int64_t, int64_t>({
+      {{{1, 10}}},
+      {{{2, 20}}},
+      std::nullopt,
+  });
+  testFlatMapConcat(
+      {test::withFlatMapBase(map1), test::withFlatMapBase(map2)},
+      {map1, map2},
+      config,
+      expected);
+  testMixedConcat(
+      {test::withFlatMapBase(map1), map2}, SelectivityVector(3), config);
+
+  // An input without nulls leaves no row with all inputs null.
+  {
+    auto noNulls = makeMapVector<int64_t, int64_t>({{{3, 30}}, {}, {}});
+    auto result = concat({map1, noNulls}, SelectivityVector(3), config);
+    test::assertEqualVectors(
+        makeMapVector<int64_t, int64_t>({{{1, 10}, {3, 30}}, {}, {}}), result);
+  }
+
+  // Unselected rows are skipped; the selected all-null row stays null.
+  {
+    SelectivityVector rows(3);
+    rows.setValid(1, false);
+    rows.updateBounds();
+    testMixedConcat({test::withFlatMapBase(map1), map2}, rows, config);
+    auto result = concat({map1, map2}, rows, config);
+    EXPECT_FALSE(result->isNullAt(0));
+    EXPECT_TRUE(result->isNullAt(2));
+  }
+
+  // Without emptyForNull a row with any null input is already null, so the
+  // option changes nothing.
+  test::assertEqualVectors(
+      concat({map1, map2}, SelectivityVector(3), {}),
+      concat(
+          {map1, map2},
+          SelectivityVector(3),
+          {.keepNullIfAllInputsNull = true}));
+}
+
 // Custom type where keys are compared modulo 100.  So 1 and 101 are considered
 // equal, but native int64_t == treats them as different.
 class Mod100Type : public BigintType {
@@ -564,7 +619,10 @@ TEST_F(MapConcatTest, flatMapWithMapNulls) {
   }
 
   for (const auto& config :
-       {MapConcatConfig{}, MapConcatConfig{.emptyForNull = true}}) {
+       {MapConcatConfig{},
+        MapConcatConfig{.emptyForNull = true},
+        MapConcatConfig{
+            .emptyForNull = true, .keepNullIfAllInputsNull = true}}) {
     auto nullMap = BaseVector::wrapInConstant(4, 0, map);
     testMixedConcat({flatMap, nullMap}, rows, config);
     testMixedConcat({nullMap, flatMap, map}, rows, config);
@@ -655,7 +713,10 @@ TEST_F(MapConcatTest, flatMapWithEncodedMap) {
   SelectivityVector rows(kSize);
 
   for (const auto& config :
-       {MapConcatConfig{}, MapConcatConfig{.emptyForNull = true}}) {
+       {MapConcatConfig{},
+        MapConcatConfig{.emptyForNull = true},
+        MapConcatConfig{
+            .emptyForNull = true, .keepNullIfAllInputsNull = true}}) {
     for (vector_size_t index = 0; index < map->size(); ++index) {
       auto constant = BaseVector::wrapInConstant(kSize, index, map);
       testMixedConcat({flatMap, constant}, rows, config);
@@ -1612,6 +1673,8 @@ TEST_F(MapConcatTest, flatMapSparseKeys) {
   for (const auto& config : {
            MapConcatConfig{},
            MapConcatConfig{.emptyForNull = true},
+           MapConcatConfig{
+               .emptyForNull = true, .keepNullIfAllInputsNull = true},
            MapConcatConfig{.throwOnDuplicateKeys = true},
        }) {
     testConcat({first, reversed}, allRows, config);

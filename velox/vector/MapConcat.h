@@ -27,6 +27,11 @@ struct MapConcatConfig {
   /// output row.
   bool emptyForNull{false};
 
+  /// With 'emptyForNull', keeps a row null when every input is null instead of
+  /// making it an empty map. Has no effect without 'emptyForNull', where a row
+  /// with any null input is already null.
+  bool keepNullIfAllInputsNull{false};
+
   /// Throw an exception when duplicate keys are found across inputs.
   bool throwOnDuplicateKeys{false};
 };
