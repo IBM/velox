@@ -44,6 +44,12 @@ class ExprOptimizerTest : public functions::test::FunctionBaseTest {
     expression::ExprRewriteRegistry::instance().clear();
   }
 
+  core::TypedExprPtr optimize(
+      const core::TypedExprPtr& expr,
+      const MakeFailExpr& makeFailExpr = nullptr) {
+    return expression::optimize(expr, queryCtx_.get(), pool(), makeFailExpr);
+  }
+
   /// Validates expression::optimize API. The input expression is optimized and
   /// then evaluated with a randomly generated input vector.
   /// @param input String representation of input SQL expression to be
@@ -63,8 +69,7 @@ class ExprOptimizerTest : public functions::test::FunctionBaseTest {
       const MakeFailExpr& makeFailExpr = nullptr,
       const std::string& evalError = "") {
     const auto typedExpr = makeTypedExpr(input, type);
-    auto optimized =
-        expression::optimize(typedExpr, queryCtx_.get(), pool(), makeFailExpr);
+    auto optimized = optimize(typedExpr, makeFailExpr);
     const auto expectedTypedExpr = makeTypedExpr(expected, type);
     SCOPED_TRACE(
         fmt::format(
@@ -92,8 +97,7 @@ class ExprOptimizerTest : public functions::test::FunctionBaseTest {
       const RowTypePtr& type = ROW({}),
       const MakeFailExpr& makeFailExpr = nullptr,
       const std::string& evalError = "") {
-    auto optimized =
-        expression::optimize(typedExpr, queryCtx_.get(), pool(), makeFailExpr);
+    auto optimized = optimize(typedExpr, makeFailExpr);
     SCOPED_TRACE(
         fmt::format(
             "Input: {}\nOptimized: {}\nExpected: {}",
@@ -227,6 +231,19 @@ TEST_F(ExprOptimizerTest, lambdas) {
       "reduce(c0, 1 - 1, (s, x) -> s + x, s -> coalesce(s, abs(2 - 10)) * (5 * 2))",
       "reduce(c0, 0, (s, x) -> s + x, s -> coalesce(s, 8) * 10)",
       ROW({"c0"}, {ARRAY(SMALLINT())}));
+
+  // A lambda that reads only its parameters is the same function on every row,
+  // so a call whose other inputs are constant folds.
+  testExpression("any_match(array[1, 2, 3], x -> x > 5)", "false");
+  testExpression("cardinality(filter(array[1, 2, 3], x -> x > 1))", "2");
+  testExpression(
+      "any_match(array[1, 2], x -> any_match(array[2, 3], y -> y = x))",
+      "true");
+
+  // A lambda that reads a column differs from row to row.
+  const auto optimized = optimize(makeTypedExpr(
+      "any_match(array[1, 2, 3], x -> x > a)", ROW("a", BIGINT())));
+  EXPECT_FALSE(optimized->isConstantKind()) << optimized->toString();
 }
 
 TEST_F(ExprOptimizerTest, rewritesWithConstantFolding) {
@@ -311,10 +328,9 @@ TEST_F(ExprOptimizerTest, unchanged) {
   inputs.push_back(
       std::make_shared<core::DereferenceTypedExpr>(BIGINT(), row, 0));
 
-  const auto queryCtx = core::QueryCtx::create();
   for (const auto& input : inputs) {
     SCOPED_TRACE(input->toString());
-    const auto optimized = expression::optimize(input, queryCtx.get(), pool());
+    const auto optimized = optimize(input);
     EXPECT_EQ(optimized.get(), input.get()) << optimized->toString();
   }
 }
@@ -323,17 +339,14 @@ TEST_F(ExprOptimizerTest, unchanged) {
 // only the path above it.
 TEST_F(ExprOptimizerTest, idempotent) {
   const auto type = ROW({"a", "b", "c"}, {BIGINT(), BIGINT(), ARRAY(BIGINT())});
-  const auto queryCtx = core::QueryCtx::create();
 
   // A folded leaf leaves its unchanged sibling in place.
   {
     const auto expr =
         makeTypedExpr("if(a > b, a, b) + if(b > a + (1 + 1), b, a)", type);
-    const auto optimized = expression::optimize(expr, queryCtx.get(), pool());
+    const auto optimized = optimize(expr);
     EXPECT_EQ(optimized->inputs()[0].get(), expr->inputs()[0].get());
-    EXPECT_EQ(
-        expression::optimize(optimized, queryCtx.get(), pool()).get(),
-        optimized.get());
+    EXPECT_EQ(optimize(optimized).get(), optimized.get());
   }
 
   // Each rewrite changes its input once, then leaves its own output alone.
@@ -345,23 +358,20 @@ TEST_F(ExprOptimizerTest, idempotent) {
        }) {
     SCOPED_TRACE(sql);
     const auto expr = makeTypedExpr(sql, type);
-    const auto optimized = expression::optimize(expr, queryCtx.get(), pool());
+    const auto optimized = optimize(expr);
     ASSERT_NE(optimized.get(), expr.get());
-    EXPECT_EQ(
-        expression::optimize(optimized, queryCtx.get(), pool()).get(),
-        optimized.get())
+    EXPECT_EQ(optimize(optimized).get(), optimized.get())
         << optimized->toString();
   }
 }
 
 // A shared input is optimized once, so the optimized expression shares it too.
 TEST_F(ExprOptimizerTest, sharedInput) {
-  const auto queryCtx = core::QueryCtx::create();
   const auto shared = makeTypedExpr("a + (1 + 1)", ROW("a", BIGINT()));
   const auto expr = std::make_shared<core::CallTypedExpr>(
       BIGINT(), "multiply", shared, shared);
 
-  const auto optimized = expression::optimize(expr, queryCtx.get(), pool());
+  const auto optimized = optimize(expr);
   ASSERT_NE(optimized->inputs()[0].get(), shared.get());
   EXPECT_EQ(optimized->inputs()[0].get(), optimized->inputs()[1].get());
 }

@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 #include "velox/expression/ExprOptimizer.h"
+
+#include <algorithm>
+
 #include "velox/core/ExprDag.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/Expr.h"
@@ -112,15 +115,15 @@ core::TypedExprPtr optimizeNode(
   }
 
   result = optimizeInputs(result, optimize);
-  bool allInputsConstant = true;
-  for (const auto& input : result->inputs()) {
-    if (!input->isConstantKind()) {
-      allInputsConstant = false;
-      break;
-    }
-  }
+  // A lambda that reads only its parameters is the same on every row. One that
+  // reads a column makes the call read it too, so the fold returns the call
+  // unchanged.
+  const bool foldable =
+      std::ranges::all_of(result->inputs(), [](const auto& input) {
+        return input->isConstantKind() || input->isLambdaKind();
+      });
 
-  if (allInputsConstant) {
+  if (foldable) {
     return tryConstantFold(result, queryCtx, pool, makeFailExpr);
   }
   return ExprRewriteRegistry::instance().rewrite(result);
