@@ -1273,6 +1273,21 @@ TEST_F(PlanNodeToStringTest, stateSource) {
         "-- StateSource[0][state: reach, full] -> id:BIGINT, depth:BIGINT\n",
         plan->toString(true, false));
   }
+
+  // Some of the entry's columns, one under another name.
+  {
+    auto plan = PlanBuilder()
+                    .stateSource(
+                        "reach",
+                        {"depth", "id"},
+                        ROW({"d", "id"}, BIGINT()),
+                        /*delta=*/true)
+                    .planNode();
+    ASSERT_EQ(
+        "-- StateSource[0][state: reach, delta, columns: [depth AS d, id]] "
+        "-> d:BIGINT, id:BIGINT\n",
+        plan->toString(true, false));
+  }
 }
 
 TEST_F(PlanNodeToStringTest, stateHashJoin) {

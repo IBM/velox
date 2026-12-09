@@ -392,7 +392,7 @@ TEST_F(PlanConsistencyCheckerTest, fixedPoint) {
       nextId(),
       Col(BOOLEAN(), "missing"),
       std::make_shared<StateSourceNode>(
-          nextId(), "n", schema, /*delta=*/false));
+          nextId(), "n", schema->names(), /*delta=*/false, schema));
   auto fixedPoint = std::make_shared<FixedPointNode>(
       nextId(),
       std::vector<StateDeclarationPtr>{std::make_shared<VectorStateDeclaration>(
@@ -423,7 +423,7 @@ TEST_F(PlanConsistencyCheckerTest, planNodeIds) {
             std::make_shared<VectorStateDeclaration>(
                 "n", schema, /*initialPlan=*/nullptr, /*append=*/false)},
         std::vector<PlanNodePtr>{std::make_shared<StateSourceNode>(
-            bodyId, "n", schema, /*delta=*/false)},
+            bodyId, "n", schema->names(), /*delta=*/false, schema)},
         ConvergenceConfig{
             .maxIterations = 1, .errorWhenMaxIterationReached = false},
         "n");

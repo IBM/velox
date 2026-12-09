@@ -1321,14 +1321,24 @@ class PlanBuilder {
       core::ConvergenceConfig convergenceConfig,
       std::optional<std::string> outputStateEntry = std::nullopt);
 
-  /// Add a StateSourceNode as the source node, reading the named vector state
-  /// entry of the enclosing fixed point.  `delta` selects an append entry's
-  /// latest delta (the in-loop frontier) over its full accumulation; immaterial
-  /// for a replace entry.  Must be the first node (no input).
+  /// Adds a StateSourceNode as the source node. It reads the columns
+  /// 'stateColumns' names of vector state entry 'stateName' of the enclosing
+  /// fixed point, as the columns of 'outputType'.  'delta' selects an append
+  /// entry's latest delta (the in-loop frontier) over its full accumulation;
+  /// immaterial for a replace entry.  Must be the first node (no input).
+  PlanBuilder& stateSource(
+      const std::string& stateName,
+      std::vector<std::string> stateColumns,
+      const RowTypePtr& outputType,
+      bool delta);
+
+  /// Same as above, reading the state columns 'outputType' names.
   PlanBuilder& stateSource(
       const std::string& stateName,
       const RowTypePtr& outputType,
-      bool delta = true);
+      bool delta = true) {
+    return stateSource(stateName, outputType->names(), outputType, delta);
+  }
 
   /// Add a StateHashJoinNode probing the named HashTable state entry of the
   /// enclosing fixed point with the current plan as the probe input.

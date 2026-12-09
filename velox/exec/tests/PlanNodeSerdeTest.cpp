@@ -1530,12 +1530,14 @@ TEST_F(PlanNodeSerdeTest, fixedPointThreeDegrees) {
                   .stateHashJoin("graph", {"id"}, joinOutput)
                   .project({"dst AS id", "depth + 1 AS depth"})
                   .planNode();
-  // Converged once the last iteration appended no rows.
-  auto convergence = builder.newPlan()
-                         .stateSource("reach", people, /*delta=*/true)
-                         .singleAggregation({}, {"count(1)"})
-                         .project({"a0 = 0 AS converged"})
-                         .planNode();
+  // Converged once the last iteration appended no rows. The read takes only
+  // 'depth', named 'd'.
+  auto convergence =
+      builder.newPlan()
+          .stateSource("reach", {"depth"}, ROW("d", BIGINT()), /*delta=*/true)
+          .singleAggregation({}, {"count(1)"})
+          .project({"a0 = 0 AS converged"})
+          .planNode();
 
   auto plan =
       builder.newPlan()
@@ -1584,6 +1586,15 @@ TEST_F(PlanNodeSerdeTest, fixedPointThreeDegrees) {
       dynamic_cast<const core::StateSourceNode*>(join->sources()[0].get());
   ASSERT_NE(bodySource, nullptr);
   EXPECT_TRUE(bodySource->delta());
+  EXPECT_EQ(bodySource->stateColumns(), people->names());
+
+  // The convergence read's state columns survive.
+  const auto* convergenceSource =
+      core::PlanNode::findFirstNode<core::StateSourceNode>(
+          fixedPoint->convergenceConfig().plan->stages()[0].plan.get());
+  ASSERT_NE(convergenceSource, nullptr);
+  EXPECT_EQ(
+      convergenceSource->stateColumns(), std::vector<std::string>{"depth"});
 }
 
 TEST_F(PlanNodeSerdeTest, fixedPointDistributed) {

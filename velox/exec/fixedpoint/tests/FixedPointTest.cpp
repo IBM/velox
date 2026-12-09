@@ -230,6 +230,39 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
         });
   }
 
+  // A recursive CTE: the vertices reachable from vertex 1 over the edges 1->2,
+  // 2->3, 2->5, 3->4 and 4->6, with their depths, (id, depth). The state
+  // 'result' accumulates every iteration's frontier and is also the frontier
+  // the next iteration reads. 'convergence' decides when it stops.
+  core::PlanNodePtr reachableFromOne(
+      PlanBuilder& builder,
+      ConvergenceConfig convergence) {
+    auto schema = ROW({"id", "depth"}, BIGINT());
+    auto edges = makeRowVector(
+        {"src", "dst"},
+        {makeFlatVector<int64_t>({1, 2, 2, 3, 4}),
+         makeFlatVector<int64_t>({2, 3, 5, 4, 6})});
+    return builder.newPlan()
+        .fixedPoint(
+            std::make_shared<VectorStateDeclaration>(
+                "result",
+                schema,
+                builder.newPlan()
+                    .values(makeKeyValueRow(1, 0, schema->names()))
+                    .planNode(),
+                /*append=*/true),
+            builder.newPlan()
+                .stateSource("result", schema)
+                .hashJoin(
+                    "id = src",
+                    builder.newPlan().values(edges).planNode(),
+                    {"dst", "depth"})
+                .project({"dst AS id", "depth + 1 AS depth"}),
+            std::move(convergence),
+            /*outputStateEntry=*/"result")
+        .planNode();
+  }
+
   // Convergence with one verdict for every worker: each driver of each worker
   // aggregates its share of state "values", and worker 0 sums the results as
   // 'total' and stops the loop when 'condition' holds.
@@ -1017,18 +1050,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
 // The FixedPointNode is driven through TaskCursor and emits result --
 // the union of every iteration's frontier.
 TEST_F(FixedPointTest, recursiveCte) {
-  auto schema = ROW({"id", "depth"}, BIGINT());
   PlanBuilder builder;
-
-  // Base case seed: {(id=1, depth=0)}.
-  auto seed = makeKeyValueRow(1, 0, schema->names());
-
-  // Static edges: 1->2, 2->3, 2->5, 3->4, 4->6.
-  auto edges = makeRowVector(
-      {"src", "dst"},
-      {makeFlatVector<int64_t>({1, 2, 2, 3, 4}),
-       makeFlatVector<int64_t>({2, 3, 5, 4, 6})});
-
   // The exact 6-row union both verifies reachability and proves the iteration
   // terminated at the empty frontier (a wrong convergence would diverge or
   // hit maxIterations).
@@ -1041,42 +1063,77 @@ TEST_F(FixedPointTest, recursiveCte) {
       {6, 4},
   };
   expectBothModes(
-      builder.newPlan()
-          .fixedPoint(
-              // result accumulates every iteration's frontier (an append-mode
-              // entry) and also provides the frontier each iteration reads;
-              // seeded with the base case.
-              std::make_shared<VectorStateDeclaration>(
-                  "result",
-                  schema,
-                  builder.newPlan().values(seed).planNode(),
-                  /*append=*/true),
-              // A single body plan: read the frontier (an in-loop StateSource
-              // over the append-mode result entry returns the rows appended
-              // last iteration), probe the edges, and append the next depth
-              // back to result.  The frontier read and the accumulation are
-              // the same entry, and the iteration is one local pipeline (no
-              // shuffle), so it is a single plan -- no state-chained second
-              // plan.
+      reachableFromOne(
+          builder,
+          ConvergenceConfig::converging(
+              // Converged when the last iteration appended no rows (the
+              // frontier is empty).
               builder.newPlan()
-                  .stateSource("result", schema)
-                  .hashJoin(
-                      "id = src",
-                      builder.newPlan().values(edges).planNode(),
-                      {"dst", "depth"})
-                  .project({"dst AS id", "depth + 1 AS depth"}),
-              ConvergenceConfig::converging(
-                  // Converged when the last iteration appended no rows (the
-                  // frontier is empty).
-                  builder.newPlan()
-                      .stateSource("result", schema)
-                      .singleAggregation({}, {"count(1)"})
-                      .project({"a0 = 0 AS converged"})
-                      .planNode(),
-                  100),
-              /*outputStateEntry=*/"result")
-          .planNode(),
+                  .stateSource("result", ROW({"id", "depth"}, BIGINT()))
+                  .singleAggregation({}, {"count(1)"})
+                  .project({"a0 = 0 AS converged"})
+                  .planNode(),
+              100)),
       expected);
+}
+
+// A StateSource reads any of its entry's columns, in any order, under names of
+// its own. Each case stops the recursive CTE with a convergence plan that reads
+// some of the columns of (id, depth).
+TEST_F(FixedPointTest, stateSourceReadsSomeColumns) {
+  PlanBuilder builder;
+  // Converged once 'condition' holds for a row of the last iteration's
+  // frontier, read as 'columns' named as in 'outputType'.
+  const auto stopWhen = [&](std::vector<std::string> columns,
+                            const RowTypePtr& outputType,
+                            const std::string& condition) {
+    return ConvergenceConfig::converging(
+        builder.newPlan()
+            .stateSource(
+                "result", std::move(columns), outputType, /*delta=*/true)
+            .project({condition + " AS stop"})
+            .singleAggregation({}, {"count_if(stop)"})
+            .project({"a0 > 0 AS converged"})
+            .planNode(),
+        100);
+  };
+  using Rows = std::vector<std::pair<int64_t, int64_t>>;
+  const Rows upToDepth2{{1, 0}, {2, 1}, {3, 2}, {5, 2}};
+
+  {
+    SCOPED_TRACE("one column, renamed");
+    expectBothModes(
+        reachableFromOne(
+            builder, stopWhen({"depth"}, ROW("d", BIGINT()), "d >= 2")),
+        upToDepth2);
+  }
+  {
+    // Stops at the first frontier with a vertex of id 3 or more at depth 2 or
+    // more. With the columns swapped it would stop at depth 3.
+    SCOPED_TRACE("two columns, reordered");
+    expectBothModes(
+        reachableFromOne(
+            builder,
+            stopWhen(
+                {"depth", "id"},
+                ROW({"d", "i"}, BIGINT()),
+                "d >= 2 AND i >= 3")),
+        upToDepth2);
+  }
+  {
+    SCOPED_TRACE("no columns");
+    expectBothModes(
+        reachableFromOne(
+            builder,
+            ConvergenceConfig::converging(
+                builder.newPlan()
+                    .stateSource("result", {}, ROW({}, {}), /*delta=*/true)
+                    .singleAggregation({}, {"count(1)"})
+                    .project({"a0 = 0 AS converged"})
+                    .planNode(),
+                100)),
+        Rows{{1, 0}, {2, 1}, {3, 2}, {5, 2}, {4, 3}, {6, 4}});
+  }
 }
 
 // The same recursive CTE, terminated by whenDeltaEmpty instead of a
@@ -1084,17 +1141,7 @@ TEST_F(FixedPointTest, recursiveCte) {
 // the delta row count is an equivalent verdict, reached without running a
 // convergence sub-task per iteration.
 TEST_F(FixedPointTest, whenDeltaEmptyRecursiveCte) {
-  auto schema = ROW({"id", "depth"}, BIGINT());
   PlanBuilder builder;
-
-  auto seed = makeKeyValueRow(1, 0, schema->names());
-
-  // Static edges: 1->2, 2->3, 2->5, 3->4, 4->6.
-  auto edges = makeRowVector(
-      {"src", "dst"},
-      {makeFlatVector<int64_t>({1, 2, 2, 3, 4}),
-       makeFlatVector<int64_t>({2, 3, 5, 4, 6})});
-
   std::vector<std::pair<int64_t, int64_t>> expected{
       {1, 0},
       {2, 1},
@@ -1104,23 +1151,7 @@ TEST_F(FixedPointTest, whenDeltaEmptyRecursiveCte) {
       {6, 4},
   };
   expectBothModes(
-      builder.newPlan()
-          .fixedPoint(
-              std::make_shared<VectorStateDeclaration>(
-                  "result",
-                  schema,
-                  builder.newPlan().values(seed).planNode(),
-                  /*append=*/true),
-              builder.newPlan()
-                  .stateSource("result", schema)
-                  .hashJoin(
-                      "id = src",
-                      builder.newPlan().values(edges).planNode(),
-                      {"dst", "depth"})
-                  .project({"dst AS id", "depth + 1 AS depth"}),
-              ConvergenceConfig::whenDeltaEmpty(100),
-              /*outputStateEntry=*/"result")
-          .planNode(),
+      reachableFromOne(builder, ConvergenceConfig::whenDeltaEmpty(100)),
       expected);
 }
 
@@ -3145,7 +3176,7 @@ TEST_F(FixedPointTest, partitionedOutputAboveLoop) {
       });
 
   PlanBuilder builder;
-  auto fixedPoint =
+  auto plan =
       builder.newPlan()
           .fixedPoint(
               std::make_shared<VectorStateDeclaration>(
@@ -3154,14 +3185,8 @@ TEST_F(FixedPointTest, partitionedOutputAboveLoop) {
                   .stateSource("values", schema)
                   .project({"key", "val + 1 AS val"}),
               ConvergenceConfig::withMaxIterations(2))
+          .partitionedOutput({}, 1)
           .planNode();
-  auto plan = builder.newPlan()
-                  .addNode([&](const core::PlanNodeId& /*id*/,
-                               const core::PlanNodePtr& /*input*/) {
-                    return fixedPoint;
-                  })
-                  .partitionedOutput({}, 1)
-                  .planNode();
 
   auto task = makeTask(plan, exec::Task::ExecutionMode::kParallel, "output");
   task->start(/*maxDrivers=*/1);
@@ -4012,7 +4037,8 @@ TEST_F(FixedPointTest, statsSurviveFailure) {
 TEST_F(FixedPointTest, stageDrivers) {
   auto schema = ROW({"key", "val"}, BIGINT());
   PlanBuilder builder;
-  auto fixedPoint =
+  std::shared_ptr<const FixedPointNode> fixedPoint;
+  auto plan =
       builder.newPlan()
           .fixedPoint(
               std::vector<
@@ -4028,19 +4054,15 @@ TEST_F(FixedPointTest, stageDrivers) {
                   builder.newPlan().exchange(schema, "Presto").planNode()},
               ConvergenceConfig::withMaxIterations(1),
               /*outputStateEntry=*/"values")
+          .capturePlanNode(fixedPoint)
+          .project({"key", "val"})
           .planNode();
 
   auto options = localOptions();
   options.iterationMaxDrivers = 5;
   std::shared_ptr<exec::Task> task;
   EXPECT_EQ(
-      AssertQueryBuilder(builder.newPlan()
-                             .addNode([&](const core::PlanNodeId& /*id*/,
-                                          const core::PlanNodePtr& /*input*/) {
-                               return fixedPoint;
-                             })
-                             .project({"key", "val"})
-                             .planNode())
+      AssertQueryBuilder(plan)
           .maxDrivers(5)
           .fixedPointOptions(&options)
           .split(fixedPoint->id(), workersSplit({"w0"}))
@@ -4048,7 +4070,7 @@ TEST_F(FixedPointTest, stageDrivers) {
       4);
 
   const auto planStats = toPlanStats(task->taskStats());
-  const auto& stages = fixedPoint->as<FixedPointNode>()->body().stages();
+  const auto& stages = fixedPoint->body().stages();
   ASSERT_EQ(stages.size(), 2);
   EXPECT_EQ(planStats.at(stages[0].plan->id()).numDrivers, 3);
   EXPECT_EQ(planStats.at(stages[1].plan->id()).numDrivers, 2);
@@ -5017,18 +5039,15 @@ TEST_F(FixedPointTest, stepTableScan) {
   auto lookupTable = [&](bool needsIndexSplit) {
     auto lookup = std::static_pointer_cast<const core::TableScanNode>(
         builder.newPlan()
-            .addNode([&](const core::PlanNodeId& id,
-                         const core::PlanNodePtr& /*source*/) {
-              return std::make_shared<core::TableScanNode>(
-                  id,
-                  tableSchema,
-                  std::make_shared<test::TestIndexTableHandle>(
-                      "test-index",
-                      /*indexTable=*/nullptr,
-                      /*asyncLookup=*/false,
-                      needsIndexSplit),
-                  connector::ColumnHandleMap{});
-            })
+            .startTableScan()
+            .tableHandle(
+                std::make_shared<test::TestIndexTableHandle>(
+                    "test-index",
+                    /*indexTable=*/nullptr,
+                    /*asyncLookup=*/false,
+                    needsIndexSplit))
+            .outputType(tableSchema)
+            .endTableScan()
             .planNode());
     return builder.newPlan()
         .stateSource("n", schema)
@@ -5123,7 +5142,7 @@ TEST_F(FixedPointTest, trailingNodes) {
 
   auto seed = makeKeyValueRow(0, 0);
 
-  auto fixedPoint =
+  auto plan =
       builder.newPlan()
           .fixedPoint(
               std::make_shared<VectorStateDeclaration>(
@@ -5138,17 +5157,7 @@ TEST_F(FixedPointTest, trailingNodes) {
                       .planNode(),
                   100),
               /*outputStateEntry=*/"values")
-          .planNode();
-
-  // Trailing Project sitting on top of the fixed point: scale val by 10.
-  auto plan =
-      builder.newPlan()
-          .addNode(
-              [fixedPoint](
-                  const core::PlanNodeId& /*id*/,
-                  const core::PlanNodePtr& /*input*/) -> core::PlanNodePtr {
-                return fixedPoint;
-              })
+          // Trailing Project on top of the fixed point: scale val by 10.
           .project({"key", "val * 10 AS val"})
           .planNode();
 

@@ -1469,11 +1469,12 @@ PlanBuilder& PlanBuilder::fixedPoint(
 
 PlanBuilder& PlanBuilder::stateSource(
     const std::string& stateName,
+    std::vector<std::string> stateColumns,
     const RowTypePtr& outputType,
     bool delta) {
   VELOX_CHECK_NULL(planNode_, "StateSource must be the source node");
   planNode_ = std::make_shared<core::StateSourceNode>(
-      nextPlanNodeId(), stateName, outputType, delta);
+      nextPlanNodeId(), stateName, std::move(stateColumns), delta, outputType);
   return *this;
 }
 

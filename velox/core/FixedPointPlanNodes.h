@@ -586,6 +586,10 @@ class FixedPointNode : public PlanNode {
 using FixedPointNodePtr = std::shared_ptr<const FixedPointNode>;
 
 /// Reads a Vector persistent state entry as row batches into the pipeline.
+/// A read may output any of the entry's columns, in any order, under names of
+/// its own.
+/// For an entry (vertex, label), output ROW(l) with stateColumns {"label"}
+/// reads only the labels.
 ///
 /// Always a leaf node (no sources).  Used as the first operator in a plan
 /// within a FixedPointNode iteration.  Reads from the named state entry in the
@@ -595,15 +599,17 @@ using FixedPointNodePtr = std::shared_ptr<const FixedPointNode>;
 /// accumulation.  For a replace entry the two are identical.
 class StateSourceNode : public PlanNode {
  public:
+  /// @param stateColumns For each output column, the name of the entry column
+  /// it reads, which must have the output column's type. FixedPointNode checks
+  /// them against the entry's declared schema.
+  /// @param outputType The output columns, under any names, one per entry of
+  /// 'stateColumns': output column i reads state column 'stateColumns[i]'.
   StateSourceNode(
       PlanNodeId id,
       std::string stateName,
-      RowTypePtr outputType,
-      bool delta)
-      : PlanNode{std::move(id)},
-        stateName_{std::move(stateName)},
-        outputType_{std::move(outputType)},
-        delta_{delta} {}
+      std::vector<std::string> stateColumns,
+      bool delta,
+      RowTypePtr outputType);
 
   const RowTypePtr& outputType() const override {
     return outputType_;
@@ -624,6 +630,15 @@ class StateSourceNode : public PlanNode {
     return stateName_;
   }
 
+  const std::vector<std::string>& stateColumns() const {
+    return stateColumns_;
+  }
+
+  /// The channel of 'schema', the entry's schema, that each output column
+  /// reads. Throws a user error if 'schema' lacks a column 'stateColumns'
+  /// names, or has it with another type than the output column.
+  std::vector<column_index_t> stateChannels(const RowType& schema) const;
+
   /// When true, an in-loop read yields the append entry's latest delta (the
   /// frontier); when false, its full accumulation.  Immaterial for a replace
   /// entry, where the two coincide.
@@ -636,9 +651,7 @@ class StateSourceNode : public PlanNode {
   static PlanNodePtr create(const folly::dynamic& obj, void* context);
 
  protected:
-  void addDetails(std::stringstream& stream) const override {
-    stream << "state: " << stateName_ << (delta_ ? ", delta" : ", full");
-  }
+  void addDetails(std::stringstream& stream) const override;
 
  private:
   static inline const std::vector<PlanNodePtr> kEmptySources{};
@@ -647,6 +660,9 @@ class StateSourceNode : public PlanNode {
   std::string stateName_;
 
   RowTypePtr outputType_;
+
+  // The entry columns read, aligned with the output columns.
+  std::vector<std::string> stateColumns_;
 
   // Whether an in-loop read yields the append entry's latest delta (frontier)
   // or its full accumulation.  Immaterial for a replace entry.

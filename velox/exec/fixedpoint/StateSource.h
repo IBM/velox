@@ -22,13 +22,15 @@ namespace facebook::velox::exec {
 
 class FixedPointLoop;
 
-/// Emits the batches of a Vector persistent state entry, snapshotted when the
-/// operator is created so later writes to the same entry do not affect this
-/// read.  A delta source reads what an iteration consumes -- an append entry's
-/// latest delta (the frontier) or a replace entry's full contents; a non-delta
-/// source reads the entry's whole contents (the fixed point's output, an append
-/// entry's whole accumulation).  The drivers of a pipeline split the batches
-/// between them, so together they emit each batch once.
+/// Emits, from each batch of a Vector persistent state entry, the columns a
+/// StateSourceNode reads (every column for a FixedPointNode leaf). The batches
+/// are snapshotted when the operator is created so later writes to the same
+/// entry do not affect this read.  A delta source reads what an iteration
+/// consumes -- an append entry's latest delta (the frontier) or a replace
+/// entry's full contents; a non-delta source reads the entry's whole contents
+/// (the fixed point's output, an append entry's whole accumulation).  The
+/// drivers of a pipeline split the batches between them, so together they emit
+/// each batch once.
 class StateSource : public SourceOperator {
  public:
   /// Reads the entry 'node' names in the state of the loop that created this
@@ -56,23 +58,48 @@ class StateSource : public SourceOperator {
   void close() override;
 
  private:
-  // With 'loop' set, reads the loop's output once it finishes, or, with
-  // 'emits' false, waits for it and then emits nothing.
+  // A Vector state entry's schema and the batches a read takes from it.
+  struct Entry {
+    RowTypePtr schema;
+    std::vector<RowVectorPtr> batches;
+  };
+
+  // The entry 'node' reads, from the state of 'driverCtx's task.
+  static Entry readEntry(
+      const DriverCtx* driverCtx,
+      const core::StateSourceNode& node);
+
+  // Emits the columns 'node' reads of 'entry'.
+  StateSource(
+      int32_t operatorId,
+      DriverCtx* driverCtx,
+      const core::StateSourceNode& node,
+      Entry entry);
+
+  // Emits 'channels' of 'batches', rows of 'entryType'. With 'loop' set,
+  // 'batches' is empty, and this reads the loop's output once it finishes,
+  // or, with 'emits' false, waits for it and then emits nothing.
   StateSource(
       int32_t operatorId,
       DriverCtx* driverCtx,
       const core::PlanNodeId& planNodeId,
       std::string stateName,
       RowTypePtr outputType,
-      bool delta,
+      const RowType& entryType,
+      std::vector<column_index_t> channels,
+      std::vector<RowVectorPtr> batches,
       FixedPointLoop* loop,
       bool emits);
 
-  const std::string stateName_;
+  // The channels of the entry's batches that make up an output batch, in
+  // output order.
+  const std::vector<column_index_t> channels_;
 
-  // Whether to read the per-iteration delta (an append entry's frontier) or the
-  // entry's full contents (the output).
-  const bool delta_;
+  // Whether 'channels_' are every column of the entry, in order, so a batch is
+  // emitted as is.
+  const bool readsWholeEntry_;
+
+  const std::string stateName_;
 
   // Snapshot of the state entry, taken at construction or, for a loop's
   // output, once the loop finishes.

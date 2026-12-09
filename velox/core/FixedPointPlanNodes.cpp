@@ -784,11 +784,8 @@ void FixedPointNode::resolveAndValidateStateReferences() const {
           "FixedPointNode: StateSource references no declared vector state "
           "entry: {}",
           source->stateName());
-      VELOX_USER_CHECK(
-          source->outputType()->equivalent(*entry->schema()),
-          "FixedPointNode: StateSource output type must match the state entry "
-          "schema for entry: {}",
-          source->stateName());
+      // Called for its checks of the state columns; the channels are unused.
+      source->stateChannels(*entry->schema());
     }
 
     std::vector<const StateHashJoinNode*> joins;
@@ -1187,10 +1184,86 @@ PlanNodePtr FixedPointNode::create(const folly::dynamic& obj, void* context) {
       obj.getDefault("outputOnWorkerZero", false).asBool());
 }
 
+StateSourceNode::StateSourceNode(
+    PlanNodeId id,
+    std::string stateName,
+    std::vector<std::string> stateColumns,
+    bool delta,
+    RowTypePtr outputType)
+    : PlanNode{std::move(id)},
+      stateName_{std::move(stateName)},
+      outputType_{std::move(outputType)},
+      stateColumns_{std::move(stateColumns)},
+      delta_{delta} {
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType_, "StateSource output type must not be null: {}", stateName_);
+  VELOX_USER_CHECK_EQ(
+      stateColumns_.size(),
+      outputType_->size(),
+      "StateSource must name one state column per output column: {}",
+      stateName_);
+}
+
+std::vector<column_index_t> StateSourceNode::stateChannels(
+    const RowType& schema) const {
+  std::vector<column_index_t> channels;
+  channels.reserve(stateColumns_.size());
+  for (column_index_t i = 0; i < stateColumns_.size(); ++i) {
+    const auto& name = stateColumns_[i];
+    const auto channel = schema.getChildIdxIfExists(name);
+    VELOX_USER_CHECK(
+        channel.has_value(),
+        "StateSource reads a column its state entry lacks: {}.{}",
+        stateName_,
+        name);
+    VELOX_USER_CHECK(
+        outputType_->childAt(i)->equivalent(*schema.childAt(*channel)),
+        "StateSource output column type must match its state column: {}.{}, "
+        "{} vs. {}",
+        stateName_,
+        name,
+        outputType_->childAt(i)->toString(),
+        schema.childAt(*channel)->toString());
+    channels.push_back(*channel);
+  }
+  return channels;
+}
+
+namespace {
+
+// Renders each of 'columns' as its name, or as "column AS output" when the
+// output column at its position in 'outputType' has another name.
+std::vector<std::string> renamedColumns(
+    const std::vector<std::string>& columns,
+    const RowType& outputType) {
+  std::vector<std::string> renamed;
+  renamed.reserve(columns.size());
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& outputName = outputType.nameOf(i);
+    renamed.push_back(
+        columns[i] == outputName
+            ? outputName
+            : fmt::format("{} AS {}", columns[i], outputName));
+  }
+  return renamed;
+}
+
+} // namespace
+
+void StateSourceNode::addDetails(std::stringstream& stream) const {
+  stream << "state: " << stateName_ << (delta_ ? ", delta" : ", full");
+  if (stateColumns_ != outputType_->names()) {
+    stream << ", columns: ["
+           << folly::join(", ", renamedColumns(stateColumns_, *outputType_))
+           << "]";
+  }
+}
+
 folly::dynamic StateSourceNode::serialize() const {
   auto obj = PlanNode::serialize();
   obj["stateName"] = stateName_;
   obj["outputType"] = outputType_->serialize();
+  obj["stateColumns"] = ISerializable::serialize(stateColumns_);
   obj["delta"] = delta_;
   return obj;
 }
@@ -1202,8 +1275,9 @@ PlanNodePtr StateSourceNode::create(
   return std::make_shared<StateSourceNode>(
       obj["id"].asString(),
       obj["stateName"].asString(),
-      ISerializable::deserialize<RowType>(obj["outputType"]),
-      obj["delta"].asBool());
+      ISerializable::deserialize<std::vector<std::string>>(obj["stateColumns"]),
+      obj["delta"].asBool(),
+      ISerializable::deserialize<RowType>(obj["outputType"]));
 }
 
 StateHashJoinNode::StateHashJoinNode(

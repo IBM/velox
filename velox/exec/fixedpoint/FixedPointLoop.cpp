@@ -646,9 +646,10 @@ folly::coro::Task<void> FixedPointLoop::finalize() {
 folly::coro::Task<void> FixedPointLoop::initializeState() {
   for (const auto& declaration : node_->stateDeclarations()) {
     if (const auto* vector = declaration->as<VectorStateDeclaration>()) {
-      // Register the entry's append mode (from the declaration) so writing it
-      // accumulates or replaces accordingly.
-      state_->declareVector(vector->name(), vector->append());
+      // Register the entry's schema, which StateSource resolves column names
+      // against, and its append mode, so writing it accumulates or replaces
+      // accordingly.
+      state_->declareVector(vector->name(), vector->schema(), vector->append());
       if (vector->initialPlan() == nullptr) {
         state_->setVector(vector->name(), {});
         continue;

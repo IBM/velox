@@ -61,9 +61,32 @@ std::vector<RowVectorPtr> copyBatches(
 
 } // namespace
 
-void PersistentState::declareVector(std::string_view name, bool append) {
-  vectors_.withWLock(
-      [&](auto& map) { map[std::string{name}].append = append; });
+void PersistentState::declareVector(
+    std::string_view name,
+    RowTypePtr schema,
+    bool append) {
+  VELOX_CHECK_NOT_NULL(
+      schema, "Vector state entry schema must not be null: {}", name);
+  vectors_.withWLock([&](auto& map) {
+    auto& entry = map[std::string{name}];
+    entry.schema = std::move(schema);
+    entry.append = append;
+  });
+}
+
+RowTypePtr PersistentState::vectorSchema(std::string_view name) const {
+  return vectors_.withRLock([&](const auto& map) {
+    const auto it = map.find(name);
+    VELOX_CHECK(
+        it != map.end(),
+        "The fixed point declares no vector state entry: {}",
+        name);
+    VELOX_CHECK_NOT_NULL(
+        it->second.schema,
+        "Vector state entry has no declared schema: {}",
+        name);
+    return it->second.schema;
+  });
 }
 
 void PersistentState::setVector(
@@ -155,11 +178,6 @@ std::optional<HashTableEntry> PersistentState::getHashTable(
         }
         return it->second;
       });
-}
-
-bool PersistentState::hasVector(std::string_view name) const {
-  return vectors_.withRLock(
-      [&](const auto& map) { return map.count(name) > 0; });
 }
 
 bool PersistentState::hasHashTable(std::string_view name) const {

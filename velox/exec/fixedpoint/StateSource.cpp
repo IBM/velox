@@ -15,6 +15,8 @@
  */
 #include "velox/exec/fixedpoint/StateSource.h"
 
+#include <numeric>
+
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/fixedpoint/FixedPointLoop.h"
@@ -30,19 +32,58 @@ FixedPointLoop* loopOf(const DriverCtx* driverCtx) {
   return loop;
 }
 
+// The columns of 'batch' that 'channels' names, in order.
+std::vector<VectorPtr> childrenOf(
+    const RowVector& batch,
+    const std::vector<column_index_t>& channels) {
+  std::vector<VectorPtr> children;
+  children.reserve(channels.size());
+  for (auto channel : channels) {
+    children.push_back(batch.childAt(channel));
+  }
+  return children;
+}
+
+// Every channel of a row of 'type', in order.
+std::vector<column_index_t> allChannels(const RowType& type) {
+  std::vector<column_index_t> channels(type.size());
+  std::iota(channels.begin(), channels.end(), 0);
+  return channels;
+}
+
 } // namespace
 
 StateSource::StateSource(
     int32_t operatorId,
     DriverCtx* driverCtx,
     const core::StateSourceNodePtr& node)
+    : StateSource(operatorId, driverCtx, *node, readEntry(driverCtx, *node)) {}
+
+// static
+StateSource::Entry StateSource::readEntry(
+    const DriverCtx* driverCtx,
+    const core::StateSourceNode& node) {
+  const auto state = PersistentState::ofSubTask(*driverCtx->task);
+  const auto& name = node.stateName();
+  return {
+      state->vectorSchema(name),
+      node.delta() ? state->readVector(name) : state->getVector(name)};
+}
+
+StateSource::StateSource(
+    int32_t operatorId,
+    DriverCtx* driverCtx,
+    const core::StateSourceNode& node,
+    Entry entry)
     : StateSource(
           operatorId,
           driverCtx,
-          node->id(),
-          node->stateName(),
-          node->outputType(),
-          node->delta(),
+          node.id(),
+          node.stateName(),
+          node.outputType(),
+          *entry.schema,
+          node.stateChannels(*entry.schema),
+          std::move(entry.batches),
           /*loop=*/nullptr,
           /*emits=*/true) {}
 
@@ -56,7 +97,9 @@ StateSource::StateSource(
           node->id(),
           node->outputStateEntry(),
           node->outputType(),
-          /*delta=*/false,
+          *node->outputType(),
+          allChannels(*node->outputType()),
+          /*batches=*/{},
           loopOf(driverCtx),
           /*emits=*/!node->outputOnWorkerZero() ||
               driverCtx->task->destination() == 0) {}
@@ -67,7 +110,9 @@ StateSource::StateSource(
     const core::PlanNodeId& planNodeId,
     std::string stateName,
     RowTypePtr outputType,
-    bool delta,
+    const RowType& entryType,
+    std::vector<column_index_t> channels,
+    std::vector<RowVectorPtr> batches,
     FixedPointLoop* loop,
     bool emits)
     : SourceOperator(
@@ -76,23 +121,14 @@ StateSource::StateSource(
           operatorId,
           planNodeId,
           OperatorType::kFixedPointStateSource),
+      channels_{std::move(channels)},
+      readsWholeEntry_{channels_ == allChannels(entryType)},
       stateName_{std::move(stateName)},
-      delta_{delta},
+      batches_{std::move(batches)},
+      snapshotTaken_{loop == nullptr},
       loop_{loop},
       emits_{emits},
-      driverIndex_{driverCtx->partitionId} {
-  if (loop_ != nullptr) {
-    return;
-  }
-  const auto state = PersistentState::ofSubTask(*driverCtx->task);
-  VELOX_CHECK(
-      state->hasVector(stateName_),
-      "The fixed point declares no vector state entry '{}'",
-      stateName_);
-  batches_ =
-      delta_ ? state->readVector(stateName_) : state->getVector(stateName_);
-  snapshotTaken_ = true;
-}
+      driverIndex_{driverCtx->partitionId} {}
 
 void StateSource::initialize() {
   Operator::initialize();
@@ -112,7 +148,7 @@ RowVectorPtr StateSource::getOutput() {
           outputType_,
           batch->nulls(),
           batch->size(),
-          batch->children(),
+          readsWholeEntry_ ? batch->children() : childrenOf(*batch, channels_),
           batch->getNullCount());
     }
   }
