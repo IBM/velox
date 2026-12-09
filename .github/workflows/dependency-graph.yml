@@ -44,7 +44,7 @@ concurrency:
 jobs:
   generate-graph:
     runs-on: 8-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:adapters
+    container: ghcr.io/velox-foundation/velox-dev:adapters
     env:
       VELOX_DEPENDENCY_SOURCE: SYSTEM
     steps:

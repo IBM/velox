@@ -117,7 +117,7 @@ jobs:
     # check prevents errors when forks fast-forward their main branch.
     if: ${{ !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:adapters
+    container: ghcr.io/velox-foundation/velox-dev:adapters
     defaults:
       run:
         shell: bash
@@ -583,7 +583,7 @@ jobs:
     name: Linux release with FAISS GPU
     if: ${{ inputs.is-full-mode && ! inputs.use-clang && !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:adapters
+    container: ghcr.io/velox-foundation/velox-dev:adapters
     defaults:
       run:
         shell: bash
@@ -667,7 +667,7 @@ jobs:
 
   ubuntu-debug:
     runs-on: 32-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:ubuntu-22.04
+    container: ghcr.io/velox-foundation/velox-dev:ubuntu-22.04
     # Runs in both modes. It is the only Linux debug build, and
     # DEBUG_ONLY_TEST tests run only in debug builds.
     if: ${{ !github.event.repository.fork }}
@@ -957,7 +957,7 @@ jobs:
 
   fedora-debug:
     runs-on: 32-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:fedora
+    container: ghcr.io/velox-foundation/velox-dev:fedora
     # Gated on is-full-mode so this build-only job runs only after the PR
     # is approved (or on push to main).
     if: ${{ inputs.is-full-mode && !github.event.repository.fork }}
@@ -1098,7 +1098,7 @@ jobs:
     if: ${{ inputs.is-full-mode && !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
     container:
-      image: ghcr.io/facebookincubator/velox-dev:adapters
+      image: ghcr.io/velox-foundation/velox-dev:adapters
       volumes:
         - /usr:/host_usr
         - /opt:/host_opt

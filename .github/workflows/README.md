@@ -4,7 +4,7 @@ Velox CI validates builds and tests across Linux (GCC and optionally Clang) and 
 
 ### Why Docker containers?
 
-Velox has a [large dependency footprint](../../CMake/resolve_dependency_modules/README.md) — over 20 third-party libraries. Installing and version-pinning these on bare runners would be fragile and slow. Instead, the `docker.yml` workflow builds pre-configured Docker images (`ghcr.io/facebookincubator/velox-dev`) with all dependencies pre-installed. CI build jobs run inside these containers, ensuring reproducible environments and fast startup. The images come in several variants:
+Velox has a [large dependency footprint](../../CMake/resolve_dependency_modules/README.md) — over 20 third-party libraries. Installing and version-pinning these on bare runners would be fragile and slow. Instead, the `docker.yml` workflow builds pre-configured Docker images (`ghcr.io/velox-foundation/velox-dev`) with all dependencies pre-installed. CI build jobs run inside these containers, ensuring reproducible environments and fast startup. The images come in several variants:
 
 - **`centos9`** — Base CentOS Stream 9 environment used by fuzzer workflows
 - **`adapters`** — Full environment with cloud storage adapters (S3, GCS, ABFS, HDFS) and GPU support

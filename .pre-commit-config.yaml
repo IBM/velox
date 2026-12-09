@@ -74,10 +74,10 @@ repos:
         name: check-workflow-images
         description: >-
           Workflow container images must use the official Velox namespace
-          (ghcr.io/facebookincubator/...), not personal or test images.
+          (ghcr.io/velox-foundation/...), not personal or test images.
         language: pygrep
         files: ^\.github/workflows/.*\.yml$
-        entry: ^[ \t]*(?:container|image):[ \t]*["']?(?!\$\{\{)(?!ghcr\.io/facebookincubator/)\S
+        entry: ^[ \t]*(?:container|image):[ \t]*["']?(?!\$\{\{)(?!ghcr\.io/velox-foundation/)\S
 
       - id: license-header
         name: license-header

@@ -41,7 +41,7 @@ jobs:
     # failing since late 2025. Re-enable once a replacement service is set up.
     if: false #${{ github.repository == 'facebookincubator/velox' }}
     runs-on: ${{ matrix.runner }}
-    container: ghcr.io/facebookincubator/velox-dev:adapters
+    container: ghcr.io/velox-foundation/velox-dev:adapters
     strategy:
       fail-fast: false
       matrix:
