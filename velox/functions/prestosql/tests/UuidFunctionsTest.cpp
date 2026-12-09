@@ -151,6 +151,22 @@ TEST_F(UuidFunctionsTest, varbinaryCastRoundTrip) {
   velox::test::assertEqualVectors(uuids, uuidsCopy);
 }
 
+TEST_F(UuidFunctionsTest, varbinaryCastInvalidLength) {
+  // Values short enough to be stored inline, and longer ones.
+  for (const auto& binary :
+       {std::string(),
+        std::string("\x01"),
+        std::string(15, 'a'),
+        std::string(17, 'a')}) {
+    SCOPED_TRACE(fmt::format("length: {}", binary.size()));
+    const auto input =
+        makeRowVector({makeFlatVector<std::string>({binary}, VARBINARY())});
+    VELOX_ASSERT_USER_THROW(
+        evaluate("cast(c0 as uuid)", input), "Invalid UUID binary length");
+    EXPECT_TRUE(evaluate("try(cast(c0 as uuid))", input)->isNullAt(0));
+  }
+}
+
 TEST_F(UuidFunctionsTest, unsupportedCast) {
   auto input = makeRowVector(ROW({}), 10);
   VELOX_ASSERT_THROW(

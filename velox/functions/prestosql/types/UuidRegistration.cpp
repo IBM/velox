@@ -44,8 +44,10 @@ struct UuidParser<TypeKind::VARCHAR> {
 template <>
 struct UuidParser<TypeKind::VARBINARY> {
   static int128_t parse(const StringView& uuidValue) {
+    VELOX_USER_CHECK_EQ(
+        uuidValue.size(), sizeof(int128_t), "Invalid UUID binary length");
     int128_t u;
-    memcpy(&u, uuidValue.data(), 16);
+    memcpy(&u, uuidValue.data(), sizeof(int128_t));
     return u;
   }
 };
