@@ -536,7 +536,7 @@ VectorPtr CastExpr::applyDecimalToIntegralCast(
     applyToSelectedNoThrowLocal(context, rows, result, [&](vector_size_t row) {
       auto value = simpleInput->valueAt(row);
       auto integralPart = value / scaleFactor;
-      if (hooks_->getPolicy() != SparkTryCastPolicy) {
+      if (hooks_->getPolicy() != SparkAnsiCastPolicy) {
         auto fractionPart = value % scaleFactor;
         auto sign = value >= 0 ? 1 : -1;
         bool needsRoundUp =
@@ -698,9 +698,9 @@ void CastExpr::applyCastPrimitives(
             row, context, inputSimpleVector, resultFlatVector);
       });
       break;
-    case SparkTryCastPolicy:
+    case SparkAnsiCastPolicy:
       applyToSelectedNoThrowLocal(context, rows, result, [&](int row) {
-        applyCastKernel<ToKind, FromKind, util::SparkTryCastPolicy>(
+        applyCastKernel<ToKind, FromKind, util::SparkAnsiCastPolicy>(
             row, context, inputSimpleVector, resultFlatVector);
       });
       break;

@@ -48,7 +48,7 @@ struct SparkCastPolicy {
   static constexpr bool throwOnUnicode = false;
 };
 
-struct SparkTryCastPolicy {
+struct SparkAnsiCastPolicy {
   static constexpr bool truncate = false;
   static constexpr bool legacyCast = false;
   static constexpr bool throwOnUnicode = false;
@@ -92,7 +92,7 @@ Expected<bool> castToBoolean(const char* data, size_t len) {
     }
     if constexpr (
         std::is_same_v<TPolicy, SparkCastPolicy> ||
-        std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+        std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
       if (character == 'Y') {
         return true;
       }
@@ -116,7 +116,7 @@ Expected<bool> castToBoolean(const char* data, size_t len) {
 
   if constexpr (
       std::is_same_v<TPolicy, SparkCastPolicy> ||
-      std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+      std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
     // Case-insensitive 'yes'.
     if ((len == 3) && (TU(data[0]) == 'Y') && (TU(data[1]) == 'E') &&
         (TU(data[2]) == 'S')) {
@@ -452,7 +452,7 @@ struct Converter<
   //
   // - Non-ANSI (TPolicy::truncate): out-of-range inputs saturate to the target
   //   type's min/max and NaN becomes 0, matching Spark's non-ANSI behavior.
-  // - ANSI cast / try_cast (SparkTryCastPolicy): the truncated value is
+  // - ANSI cast / try_cast (SparkAnsiCastPolicy): the truncated value is
   //   range-checked; out-of-range inputs return a UserError, which the cast
   //   framework surfaces as a throw for ANSI CAST and NULL for TRY_CAST.
   //   Spark compares the truncated value against the double-rounded limit, so a
@@ -481,7 +481,7 @@ struct Converter<
         return folly::makeUnexpected(
             Status::UserError("Cannot cast NaN to an integral value."));
       }
-      if constexpr (std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+      if constexpr (std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
         // int128_t is only used by Spark for decimals, which are handled by the
         // dedicated decimal cast path, so it never reaches this branch.
         if constexpr (std::is_same_v<T, int128_t>) {
@@ -556,7 +556,7 @@ struct Converter<
     // including try_cast. It rounds to the nearest float: values at least half
     // an ulp beyond FLT_MAX become +/-Infinity, closer ones round to FLT_MAX.
     if constexpr (
-        TPolicy::truncate || std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+        TPolicy::truncate || std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
       return T(v);
     } else {
       return tryCast<double>(v);
