@@ -194,10 +194,8 @@ TEST_F(DynamicFilterPushdownTest, bloomFilter) {
        {"a3", makeFlatVector<int64_t>(2 * numBuildRows, [](auto i) {
           return (i / 2) % 10;
         })}});
-  createDuckDbTable("t", {probe});
-  createDuckDbTable("u", {build});
-  const auto probeFile = writeToFile(probe);
-  const auto buildFile = writeToFile(build);
+  const auto probeFile = writeToFileAndDuckDb("t", probe);
+  const auto buildFile = writeToFileAndDuckDb("u", build);
 
   struct {
     std::string condition;
@@ -301,6 +299,76 @@ TEST_F(DynamicFilterPushdownTest, bloomFilter) {
   }
 }
 
+// With a single build key with unique values, an exact pushed filter and no
+// build columns in the output, the filter alone decides the output of an inner
+// or left semi join, so the probe skips the hash table. Other joins that push
+// a filter still probe it.
+TEST_F(DynamicFilterPushdownTest, replaceProbeWithFilter) {
+  auto probe = makeNamedRowVector(
+      {{"a", makeFlatVector<int64_t>({1, 1, 2, 3, 1, 2, 2, 4})}});
+  auto build = makeNamedRowVector({{"b", makeFlatVector<int64_t>({1, 2, 9})}});
+  const auto probeFile = writeToFileAndDuckDb("t", probe);
+  const auto buildFile = writeToFileAndDuckDb("u", build);
+
+  // Counts the rows of a join of 't' and 'u' on 'a = b', checks the count
+  // against 'sql', and returns whether the probe was replaced with the filter.
+  const auto probeReplaced = [&](core::JoinType joinType,
+                                 const std::string& sql) {
+    // A right semi project join must output its match column.
+    const std::vector<std::string> outputLayout =
+        joinType == core::JoinType::kRightSemiProject
+        ? std::vector<std::string>{"match"}
+        : std::vector<std::string>{};
+    core::PlanNodeId probeScanId;
+    core::PlanNodeId buildScanId;
+    core::PlanNodeId joinId;
+    PlanBuilder planBuilder;
+    const auto plan = planBuilder.tableScan(ROW("a", BIGINT()))
+                          .capturePlanNodeId(probeScanId)
+                          .hashJoin(
+                              {"a"},
+                              {"b"},
+                              planBuilder.newPlan()
+                                  .tableScan(ROW("b", BIGINT()))
+                                  .capturePlanNodeId(buildScanId)
+                                  .planNode(),
+                              /*filter=*/"",
+                              outputLayout,
+                              joinType)
+                          .capturePlanNodeId(joinId)
+                          .singleAggregation({}, {"count(1)"})
+                          .planNode();
+    const auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                          .split(probeScanId, makeHiveConnectorSplit(probeFile))
+                          .split(buildScanId, makeHiveConnectorSplit(buildFile))
+                          .assertResults(sql);
+    const auto stats = PlanNodeStats::extract(task->taskStats(), joinId);
+    EXPECT_EQ(stats.customSum(DriverStats::kDynamicFiltersProduced), 1);
+    return stats.hasCustomStat(
+        HashProbeStatNames::kReplacedWithDynamicFilterRows);
+  };
+
+  EXPECT_TRUE(probeReplaced(
+      core::JoinType::kInner, "SELECT count(*) FROM t JOIN u ON a = b"));
+  EXPECT_TRUE(probeReplaced(
+      core::JoinType::kLeftSemiFilter,
+      "SELECT count(*) FROM t WHERE a IN (SELECT b FROM u)"));
+
+  EXPECT_FALSE(probeReplaced(
+      core::JoinType::kCountingLeftSemiFilter,
+      "SELECT count(*) FROM u WHERE b IN (SELECT a FROM t)"));
+  EXPECT_FALSE(probeReplaced(
+      core::JoinType::kRight, "SELECT count(*) FROM t RIGHT JOIN u ON a = b"));
+  EXPECT_FALSE(probeReplaced(
+      core::JoinType::kRightSemiFilter,
+      "SELECT count(*) FROM u WHERE b IN (SELECT a FROM t)"));
+  EXPECT_FALSE(probeReplaced(
+      core::JoinType::kRightSemiProject, "SELECT count(*) FROM u"));
+  EXPECT_FALSE(probeReplaced(
+      core::JoinType::kRightAnti,
+      "SELECT count(*) FROM u WHERE b NOT IN (SELECT a FROM t)"));
+}
+
 // A join that matches null keys to each other keeps the probe rows with null
 // keys, so it pushes no filter, which would drop them. Covers an exact filter
 // (few keys) and a bloom filter (more keys than an exact filter holds).
@@ -315,10 +383,8 @@ TEST_F(DynamicFilterPushdownTest, nullAsValue) {
         "b",
         makeFlatVector<int64_t>(
             numRows, [](auto i) { return 2 * i; }, nullEvery(100)));
-    createDuckDbTable("t", {probe});
-    createDuckDbTable("u", {build});
-    const auto probeFile = writeToFile(probe);
-    const auto buildFile = writeToFile(build);
+    const auto probeFile = writeToFileAndDuckDb("t", probe);
+    const auto buildFile = writeToFileAndDuckDb("u", build);
 
     const JoinCase joinCases[] = {
         {

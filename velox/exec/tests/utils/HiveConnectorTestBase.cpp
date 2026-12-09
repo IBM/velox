@@ -109,6 +109,13 @@ std::vector<std::shared_ptr<TempFilePath>> HiveConnectorTestBase::writeToFiles(
   return files;
 }
 
+std::shared_ptr<TempFilePath> HiveConnectorTestBase::writeToFileAndDuckDb(
+    std::string_view name,
+    const RowVectorPtr& data) {
+  createDuckDbTable(std::string(name), {data});
+  return writeToFile(data);
+}
+
 void HiveConnectorTestBase::writeToFile(
     const std::string& filePath,
     RowVectorPtr vector) {

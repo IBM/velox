@@ -189,13 +189,15 @@ columns support filter pushdown (e.g. which columns come unmodified from an
 operator which accepts dynamic filters) and generates filters only for such
 columns.
 
-In cases when the join has a single join key and no dependent columns and all
-join key values on the build side are unique it is possible to replace the join
-completely with the pushed down filter. Velox detects such opportunities and
-turns the join into a no-op after pushing the filter down.
+In cases when an inner or left semi filter join has a single join key and no
+dependent columns and all join key values on the build side are unique it is
+possible to replace the join completely with the pushed down filter. Velox
+detects such opportunities and turns the join into a no-op after pushing the
+filter down. Other join types emit rows other than the matching probe rows, so
+they keep probing the hash table.
 
-Dynamic filter pushdown optimization is enabled for inner, left semi, right semi
-and right joins.
+Dynamic filter pushdown optimization is enabled for inner, left semi, counting
+left semi, right semi, right semi project, right anti and right joins.
 
 Broadcast Join
 ~~~~~~~~~~~~~~

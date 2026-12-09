@@ -372,10 +372,8 @@ class MergeJoinTest : public HiveConnectorTestBase {
   void testJoinTwoKeysWithNulls(
       RowVectorPtr& leftVectors,
       RowVectorPtr& rightVectors) {
-    auto leftFile = writeToFile(leftVectors);
-    createDuckDbTable("t", {leftVectors});
-    auto rightFile = writeToFile(rightVectors);
-    createDuckDbTable("u", {rightVectors});
+    auto leftFile = writeToFileAndDuckDb("t", leftVectors);
+    auto rightFile = writeToFileAndDuckDb("u", rightVectors);
 
     auto joinTypes = {
         core::JoinType::kInner,
@@ -958,11 +956,9 @@ TEST_F(MergeJoinTest, lazyVectors) {
           makeFlatVector<int64_t>(10'000, [](auto row) { return row % 31; }),
       });
 
-  auto leftFile = writeToFile(leftVectors);
-  createDuckDbTable("t", {leftVectors});
+  auto leftFile = writeToFileAndDuckDb("t", leftVectors);
 
-  auto rightFile = writeToFile(rightVectors);
-  createDuckDbTable("u", {rightVectors});
+  auto rightFile = writeToFileAndDuckDb("u", rightVectors);
 
   auto joinTypes = {
       core::JoinType::kInner,
@@ -2297,11 +2293,9 @@ TEST_F(MergeJoinTest, barrier) {
       {makeFlatVector<int32_t>(1'024, [](auto row) { return row / 6; }),
        makeFlatVector<int32_t>(1'024, [](auto row) { return row; })});
 
-  auto leftFile = writeToFile(left);
-  auto rightFile = writeToFile(right);
+  auto leftFile = writeToFileAndDuckDb("t", left);
+  auto rightFile = writeToFileAndDuckDb("u", right);
 
-  createDuckDbTable("t", {left});
-  createDuckDbTable("u", {right});
   struct {
     bool hasBarrier;
     bool serialExecution;

@@ -445,11 +445,16 @@ void HashProbe::pushdownDynamicFilters() {
       });
   // The join can be completely replaced with a pushed down filter when the
   // following conditions are met:
+  //  * the join emits exactly the probe rows that have a match, each once
+  //    (inner and left semi filter joins),
   //  * hash table has a single key with unique values,
-  //  * build side has no dependent columns.
-  if (keyChannels_.size() == 1 && !table_->hasDuplicateKeys() &&
+  //  * build side has no dependent columns,
+  //  * there is no extra join filter,
+  //  * the pushed filter is exact: a bloom filter lets non-matching rows pass.
+  if ((isInnerJoin(joinType_) || isLeftSemiFilterJoin(joinType_)) &&
+      keyChannels_.size() == 1 && !table_->hasDuplicateKeys() &&
       tableOutputProjections_.empty() && !filter_ && numFilters > 0 &&
-      !table_->hashers()[0]->getBloomFilter() && !isRightJoin(joinType_)) {
+      !table_->hashers()[0]->getBloomFilter()) {
     canReplaceWithDynamicFilter_ = true;
   }
 }

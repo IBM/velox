@@ -3482,12 +3482,9 @@ TEST_F(HashJoinTest, nullAwareRightSemiProjectOverScan) {
   for (int i = 0; i < probes.size(); i++) {
     RowVectorPtr& probe = probes[i];
     RowVectorPtr& build = builds[i];
-    auto probeFile = writeToFile(probe);
+    auto probeFile = writeToFileAndDuckDb("t", probe);
 
-    auto buildFile = writeToFile(build);
-
-    createDuckDbTable("t", {probe});
-    createDuckDbTable("u", {build});
+    auto buildFile = writeToFileAndDuckDb("u", build);
 
     core::PlanNodeId probeScanId;
     core::PlanNodeId buildScanId;
@@ -5004,36 +5001,17 @@ TEST_F(HashJoinTest, DISABLED_lazyVectors) {
                  10'000, [](auto row) { return row % 31; })});
       });
 
-  std::vector<std::shared_ptr<TempFilePath>> tempFiles;
-
-  for (const auto& probeVector : probeVectors) {
-    tempFiles.push_back(writeToFile(probeVector));
-  }
+  const auto probeFiles = writeToFiles(probeVectors);
   createDuckDbTable("t", probeVectors);
 
-  for (const auto& buildVector : buildVectors) {
-    tempFiles.push_back(writeToFile(buildVector));
-  }
+  const auto buildFiles = writeToFiles(buildVectors);
   createDuckDbTable("u", buildVectors);
 
   auto makeInputSplits = [&](const core::PlanNodeId& probeScanId,
                              const core::PlanNodeId& buildScanId) {
     return [&] {
-      std::vector<exec::Split> probeSplits;
-      for (int i = 0; i < probeVectors.size(); ++i) {
-        probeSplits.push_back(
-            exec::Split(makeHiveConnectorSplit(tempFiles[i]->getPath())));
-      }
-      std::vector<exec::Split> buildSplits;
-      for (int i = 0; i < buildVectors.size(); ++i) {
-        buildSplits.push_back(
-            exec::Split(makeHiveConnectorSplit(
-                tempFiles[probeSplits.size() + i]->getPath())));
-      }
-      SplitInput splits;
-      splits.emplace(probeScanId, probeSplits);
-      splits.emplace(buildScanId, buildSplits);
-      return splits;
+      return makeSplitInput(
+          {probeScanId, buildScanId}, {probeFiles, buildFiles});
     };
   };
 
