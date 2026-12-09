@@ -30,7 +30,7 @@ function HomepageHeader() {
           </Link>
           <Link
             className={clsx('button', styles.secondaryButton)}
-            to="https://github.com/facebookincubator/velox"
+            to="https://github.com/velox-foundation/velox"
           >
             GitHub
           </Link>
@@ -88,7 +88,7 @@ function WhatIsVeloxSection() {
               <img src={useBaseUrl('img/logo-nvidia.png')} alt="NVIDIA cuDF" />
               <h3>NVIDIA cuDF</h3>
               <p>Hardware-accelerated query execution with Velox + GPU acceleration.</p>
-              <a href="https://github.com/facebookincubator/velox/tree/main/velox/experimental/cudf" target="_blank" rel="noopener">
+              <a href="https://github.com/velox-foundation/velox/tree/main/velox/experimental/cudf" target="_blank" rel="noopener">
                 Learn More →
               </a>
             </div>

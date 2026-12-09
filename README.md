@@ -1,7 +1,7 @@
 <img src="static/logo.svg" alt="Velox logo" width="50%" align="center" />
 
-[![Linux Build using GCC](https://github.com/facebookincubator/velox/actions/workflows/linux-build.yml/badge.svg)](https://github.com/facebookincubator/velox/actions/workflows/linux-build.yml)
-[![macOS Build](https://github.com/facebookincubator/velox/actions/workflows/macos.yml/badge.svg)](https://github.com/facebookincubator/velox/actions/workflows/macos.yml)
+[![Linux Build using GCC](https://github.com/velox-foundation/velox/actions/workflows/linux-build.yml/badge.svg)](https://github.com/velox-foundation/velox/actions/workflows/linux-build.yml)
+[![macOS Build](https://github.com/velox-foundation/velox/actions/workflows/macos.yml/badge.svg)](https://github.com/velox-foundation/velox/actions/workflows/macos.yml)
 
 Velox is a composable execution engine distributed as an open source C++
 library. It provides reusable, extensible, and high-performance data processing
@@ -92,7 +92,7 @@ Velox-OSS Slack workspace](http://velox-oss.slack.com), github Issues, and
 Discussions.
 
 For access to the Velox Slack workspace, please add a comment [to this
-Discussion](https://github.com/facebookincubator/velox/discussions/11348)
+Discussion](https://github.com/velox-foundation/velox/discussions/11348)
 
 ## Contributing
 
@@ -109,7 +109,7 @@ Velox is licensed under the Apache 2.0 License. A copy of the license
 
 ### Get the Velox Source
 ```
-git clone https://github.com/facebookincubator/velox.git
+git clone https://github.com/velox-foundation/velox.git
 cd velox
 ```
 Once Velox is checked out, the first step is to install the dependencies.

@@ -1,4 +1,8 @@
 # Redirecting to /docs/ instead would loop, because Netlify matches /docs and
 # /docs/ alike. Relative links in the pages need a URL inside /docs/.
 /docs    /docs/index.html                                  301
+# Community page URLs that older links still point to.
+/docs/community/technical-governance/design-philosophy           /docs/community/design-philosophy/     301
+/docs/community/components-and-maintainers/design-philosophy     /docs/community/design-philosophy/     301
+/docs/community/components-and-maintainers/technical-governance  /docs/community/technical-governance/ 301
 /docs/*  https://velox-foundation.github.io/velox/:splat  200

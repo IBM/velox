@@ -33,7 +33,7 @@ and advocate for improvements in component design, tests, CI health, and
 developer documentation.
 
 Before working on a new feature or optimization, please review our
-[CONTRIBUTING.md](https://github.com/facebookincubator/velox/blob/main/CONTRIBUTING.md)
+[CONTRIBUTING.md](https://github.com/velox-foundation/velox/blob/main/CONTRIBUTING.md)
 guide and initiate a discussion on Github with the people listed as
 maintainers of that component.
 
