@@ -2067,10 +2067,8 @@ DEBUG_ONLY_TEST_F(TableScanTest, tableScanSplitsAndWeights) {
 
   // Prepare leaf task for the remote exchange node to pull data from.
   auto leafTaskId = "local://leaf-0";
-  auto leafPlan = PlanBuilder()
-                      .values(vectors)
-                      .partitionedOutput({}, 1, {"c0", "c1", "c2"}, "Presto")
-                      .planNode();
+  auto leafPlan =
+      PlanBuilder().values(vectors).gather({"c0", "c1", "c2"}).planNode();
 
   core::PlanFragment planFragment{leafPlan};
   Consumer consumer = nullptr;
@@ -2092,7 +2090,7 @@ DEBUG_ONLY_TEST_F(TableScanTest, tableScanSplitsAndWeights) {
                       .hashJoin(
                           "t0 = u0",
                           builder.newPlan()
-                              .exchange(leafPlan->outputType(), "Presto")
+                              .exchange(leafPlan->outputType())
                               .capturePlanNodeId(exchangeNodeId)
                               .project({"c0 AS u0", "c1 AS u1", "c2 AS u2"})
                               .planNode(),

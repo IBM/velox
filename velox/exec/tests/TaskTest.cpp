@@ -949,7 +949,8 @@ TEST_F(TaskTest, errorsOnUnregisteredExchangeTransport) {
   ASSERT_EQ(ExchangeTransportRegistry::tryGet(transportKind), nullptr);
 
   auto plan = PlanBuilder()
-                  .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .exchange(ROW("a", BIGINT()))
                   .planFragment();
 
   auto task = Task::create(
@@ -1028,7 +1029,8 @@ TEST_F(TaskTest, customExchangeTransportLifecycle) {
   queryRegistry->insert(transportKind, entry);
 
   auto plan = PlanBuilder()
-                  .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .exchange(ROW("a", BIGINT()))
                   .planFragment();
   const auto exchangeNodeId = plan.planNode->id();
   auto task = Task::create(
@@ -1115,10 +1117,10 @@ TEST_F(TaskTest, customExchangeTransportMergeUsesTaskClient) {
                 operatorId, ctx, node);
           }));
 
-  auto plan =
-      PlanBuilder()
-          .mergeExchange(ROW("a", BIGINT()), {"a"}, "Presto", transportKind)
-          .planFragment();
+  auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .mergeExchange(ROW("a", BIGINT()), {"a"})
+                  .planFragment();
   const auto mergeNodeId = plan.planNode->id();
   auto task = Task::create(
       "task-custom-merge-exchange",
@@ -1199,7 +1201,8 @@ TEST_F(TaskTest, customExchangeTransportContext) {
   auto task = Task::create(
       "task-exchange-context",
       PlanBuilder()
-          .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+          .setShuffleOptions({.transportKind = transportKind})
+          .exchange(ROW("a", BIGINT()))
           .planFragment(),
       /*destination=*/2,
       queryCtx,
@@ -1312,7 +1315,8 @@ DEBUG_ONLY_TEST_F(
     PlanBuilder builder;
     core::PlanNodeId exchangeNodeId;
     auto plan = builder.newPlan()
-                    .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                    .setShuffleOptions({.transportKind = transportKind})
+                    .exchange(ROW("a", BIGINT()))
                     .capturePlanNodeId(exchangeNodeId)
                     .hashJoin(
                         "a = b",
@@ -1417,7 +1421,8 @@ DEBUG_ONLY_TEST_F(TaskTest, groupedSplitDuringStartupWaitsForDrivers) {
           }));
 
   auto plan = PlanBuilder()
-                  .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .exchange(ROW("a", BIGINT()))
                   .planFragment();
   const auto exchangeNodeId = plan.planNode->id();
   plan.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -1467,7 +1472,8 @@ TEST_F(TaskTest, errorsOnNullExchangeOperator) {
   auto task = Task::create(
       "task-null-exchange-operator",
       PlanBuilder()
-          .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+          .setShuffleOptions({.transportKind = transportKind})
+          .exchange(ROW("a", BIGINT()))
           .planFragment(),
       0,
       queryCtx,
@@ -1500,10 +1506,10 @@ TEST_F(TaskTest, errorsOnExchangeTransportWithoutMergeSupport) {
     ExchangeTransportRegistry::global().erase(transportKind);
   };
 
-  auto plan =
-      PlanBuilder()
-          .mergeExchange(ROW("a", BIGINT()), {"a"}, "Presto", transportKind)
-          .planFragment();
+  auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .mergeExchange(ROW("a", BIGINT()), {"a"})
+                  .planFragment();
 
   auto task = Task::create(
       "task-exchange-transport-without-merge",
@@ -2023,7 +2029,7 @@ TEST_F(TaskTest, supportSerialExecutionMode) {
   auto plan = PlanBuilder()
                   .tableScan(ROW({"c0"}, {BIGINT()}))
                   .project({"c0 % 10"})
-                  .partitionedOutput({}, 1, std::vector<std::string>{"p0"})
+                  .gather(std::vector<std::string>{"p0"})
                   .planFragment();
   // PartitionedOutput does not support serial execution mode, therefore the
   // task doesn't support it either.
@@ -2089,8 +2095,7 @@ TEST_F(TaskTest, updateBroadCastOutputBuffers) {
 TEST_F(TaskTest, executionEndsBeforeOutputIsConsumed) {
   auto data = makeRowVector({makeFlatVector<int64_t>({0, 1, 10})});
   CursorParameters params;
-  params.planNode =
-      PlanBuilder().values(data).partitionedOutput({}, 1).planNode();
+  params.planNode = PlanBuilder().values(data).gather().planNode();
   params.queryCtx = core::QueryCtx::create(executor_.get());
   auto cursor = TaskCursor::create(params);
   auto task = cursor->task();
@@ -2137,8 +2142,7 @@ TEST_F(TaskTest, taskStatsPreserveFinalOutputBufferStats) {
     dataBatches.push_back(makeRowVector({makeFlatVector<int64_t>({0, 1, 10})}));
   }
 
-  auto plan =
-      PlanBuilder().values(dataBatches).partitionedOutput({}, 1).planNode();
+  auto plan = PlanBuilder().values(dataBatches).gather().planNode();
 
   CursorParameters params;
   params.planNode = plan;
@@ -2350,8 +2354,7 @@ TEST_F(TaskTest, outputBufferSize) {
     dataBatches.push_back(makeRowVector({makeFlatVector<int64_t>({0, 1, 10})}));
   }
 
-  auto plan =
-      PlanBuilder().values(dataBatches).partitionedOutput({}, 1).planNode();
+  auto plan = PlanBuilder().values(dataBatches).gather().planNode();
 
   CursorParameters params;
   params.planNode = plan;
@@ -3181,11 +3184,10 @@ DEBUG_ONLY_TEST_F(TaskTest, taskReclaimStats) {
       makeFlatIdentityVector<int64_t>(50),
       makeFlatIdentityVector<int64_t>(50),
   });
-  const auto plan =
-      PlanBuilder()
-          .values(data)
-          .partitionedOutput({}, 1, std::vector<std::string>{"c0"})
-          .planFragment();
+  const auto plan = PlanBuilder()
+                        .values(data)
+                        .gather(std::vector<std::string>{"c0"})
+                        .planFragment();
 
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Task::requestPauseLocked",
@@ -3252,11 +3254,10 @@ DEBUG_ONLY_TEST_F(TaskTest, taskPauseTime) {
     valueInputs.push_back(fuzzer.fuzzRow(rowType));
   }
 
-  const auto plan =
-      PlanBuilder()
-          .values(valueInputs)
-          .partitionedOutput({}, 1, std::vector<std::string>{"c0"})
-          .planFragment();
+  const auto plan = PlanBuilder()
+                        .values(valueInputs)
+                        .gather(std::vector<std::string>{"c0"})
+                        .planFragment();
 
   std::atomic_bool taskPauseWaitFlag{true};
   folly::EventCount taskPauseWait;
@@ -3326,11 +3327,10 @@ TEST_F(TaskTest, updateStatsWhileCloseOffThreadDriver) {
       makeFlatIdentityVector<int64_t>(50),
       makeFlatIdentityVector<int64_t>(50),
   });
-  const auto plan =
-      PlanBuilder()
-          .tableScan(data->rowType())
-          .partitionedOutput({}, 1, std::vector<std::string>{"c0"})
-          .planFragment();
+  const auto plan = PlanBuilder()
+                        .tableScan(data->rowType())
+                        .gather(std::vector<std::string>{"c0"})
+                        .planFragment();
   auto task = Task::create(
       "task",
       std::move(plan),

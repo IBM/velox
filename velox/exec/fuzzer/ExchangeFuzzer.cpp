@@ -146,9 +146,9 @@ class ExchangeFuzzer : public VectorTestBase {
     }
     auto partialAggPlan =
         exec::test::PlanBuilder()
-            .exchange(leafPlan->outputType(), "Presto")
+            .exchange(leafPlan->outputType())
             .partialAggregation({}, makeAggregates(rowType, 1))
-            .partitionedOutput({}, 1)
+            .gather()
             .planNode();
 
     std::vector<std::string> partialAggTaskIds;
@@ -162,7 +162,7 @@ class ExchangeFuzzer : public VectorTestBase {
     }
 
     auto plan = exec::test::PlanBuilder()
-                    .exchange(partialAggPlan->outputType(), "Presto")
+                    .exchange(partialAggPlan->outputType())
                     .finalAggregation(
                         {},
                         makeAggregates(*partialAggPlan->outputType(), 0),

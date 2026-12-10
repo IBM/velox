@@ -61,7 +61,8 @@ class FixedPointPlanNodesTest : public testing::Test,
   }
 
   PlanNodePtr exchange(const std::string& id, const RowTypePtr& type) const {
-    return std::make_shared<ExchangeNode>(id, type, "Presto");
+    return std::make_shared<ExchangeNode>(
+        id, type, ShuffleOptions{.serdeKind = "Presto"});
   }
 
   PlanNodePtr exchange(const std::string& id) const {
@@ -82,8 +83,9 @@ class FixedPointPlanNodesTest : public testing::Test,
         /*replicateNullsAndAny=*/false,
         std::make_shared<GatherPartitionFunctionSpec>(),
         type,
-        "Presto",
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{
+            .transportKind = std::string(TransportKind::kInMemory),
+            .serdeKind = "Presto"},
         source);
   }
 
@@ -440,7 +442,8 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
         source);
   };
   auto broadcastOut = [&](const std::string& id, const PlanNodePtr& source) {
-    return PartitionedOutputNode::broadcast(id, 1, schema, "Presto", source);
+    return PartitionedOutputNode::broadcast(
+        id, 1, schema, ShuffleOptions{.serdeKind = "Presto"}, source);
   };
 
   // A two-plan chain shuffling across two workers is the valid baseline each
@@ -466,7 +469,8 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   // which writes every worker's state only when there is one.
   {
     auto gather = [&](const std::string& id, const PlanNodePtr& source) {
-      return PartitionedOutputNode::single(id, schema, "Presto", source);
+      return PartitionedOutputNode::single(
+          id, schema, ShuffleOptions{.serdeKind = "Presto"}, source);
     };
     auto node = fixedPoint(
         {gather("p", stateSource()), exchange("e")}, noConvergence());
@@ -591,7 +595,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
             MultiStagePlan({
                 {.id = 1,
                  .plan = PartitionedOutputNode::single(
-                     "g1", schema, "Presto", stateSource("b1"))},
+                     "g1",
+                     schema,
+                     ShuffleOptions{.serdeKind = "Presto"},
+                     stateSource("b1"))},
                 {.id = 2,
                  .type = StageType::kSingle,
                  .plan = (beside("lp", stateSource(), nested)),
@@ -616,7 +623,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
           MultiStagePlan({
               {.id = 1,
                .plan = (PartitionedOutputNode::single(
-                   "g", schema, "Presto", stateSource("b0")))},
+                   "g",
+                   schema,
+                   ShuffleOptions{.serdeKind = "Presto"},
+                   stateSource("b0")))},
               {.id = 2,
                .type = StageType::kSingle,
                .plan = (broadcastOut(
@@ -650,7 +660,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
         MultiStagePlan({
             {.id = 1,
              .plan = (PartitionedOutputNode::single(
-                 "g", schema, "Presto", stateSource("b0")))},
+                 "g",
+                 schema,
+                 ShuffleOptions{.serdeKind = "Presto"},
+                 stateSource("b0")))},
             {.id = 2,
              .type = StageType::kSingle,
              .plan = (broadcastOut("bo", exchange("ge"))),
@@ -672,7 +685,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
         {shuffleOut(
              "cp", readAll("cs", "n", schema, /*delta=*/false), 3, schema),
          PartitionedOutputNode::single(
-             "cg", schema, "Presto", exchange("ce", schema))},
+             "cg",
+             schema,
+             ShuffleOptions{.serdeKind = "Presto"},
+             exchange("ce", schema))},
         verdict("cv", exchange("cx", schema)),
         5);
     VELOX_ASSERT_USER_THROW(
@@ -750,7 +766,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
             {shuffleOut("p", stateSource(), 2, schema), exchange("e", schema)},
             ConvergenceConfig::globalVerdict(
                 {PartitionedOutputNode::single(
-                    "cg", schema, "Presto", convergenceSource)},
+                    "cg",
+                    schema,
+                    ShuffleOptions{.serdeKind = "Presto"},
+                    convergenceSource)},
                 verdict(
                     "cv",
                     beside(
@@ -818,7 +837,10 @@ TEST_F(FixedPointPlanNodesTest, sizeStagesToShuffles) {
     const auto stages = FixedPointNode::sizeStagesToShuffles({
         {.id = 1,
          .plan = PartitionedOutputNode::single(
-             "p", schema_, "Presto", stateSource())},
+             "p",
+             schema_,
+             ShuffleOptions{.serdeKind = "Presto"},
+             stateSource())},
         reader(2, "e", 1),
     });
     EXPECT_EQ(
@@ -833,7 +855,11 @@ TEST_F(FixedPointPlanNodesTest, sizeStagesToShuffles) {
     const auto stages = FixedPointNode::sizeStagesToShuffles({
         {.id = 1,
          .plan = PartitionedOutputNode::broadcast(
-             "p", 1, schema_, "Presto", stateSource())},
+             "p",
+             1,
+             schema_,
+             ShuffleOptions{.serdeKind = "Presto"},
+             stateSource())},
         reader(2, "e", 1),
     });
     EXPECT_EQ(
@@ -868,7 +894,8 @@ TEST_F(FixedPointPlanNodesTest, deltaEmptyValidation) {
   VELOX_ASSERT_USER_THROW(
       fixedPoint(
           {shuffleOut("p", stateSource("b")),
-           std::make_shared<ExchangeNode>("e", schema, "Presto")},
+           std::make_shared<ExchangeNode>(
+               "e", schema, ShuffleOptions{.serdeKind = "Presto"})},
           ConvergenceConfig::whenDeltaEmpty(10)),
       "non-shuffling fixed point");
 
@@ -880,7 +907,8 @@ TEST_F(FixedPointPlanNodesTest, deltaEmptyValidation) {
           "m", schema, /*initialPlan=*/nullptr, /*append=*/true)},
       std::vector<PlanNodePtr>{
           shuffleOut("ip", readAll("is", "m", schema, /*delta=*/true)),
-          std::make_shared<ExchangeNode>("ie", schema, "Presto")},
+          std::make_shared<ExchangeNode>(
+              "ie", schema, ShuffleOptions{.serdeKind = "Presto"})},
       ConvergenceConfig{
           .maxIterations = 5, .errorWhenMaxIterationReached = false},
       "m");
@@ -926,7 +954,8 @@ TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
               shuffleOut("p", stateSource("b", "n"), 2),
               beside(
                   "g",
-                  std::make_shared<ExchangeNode>("e", schema, "Presto"),
+                  std::make_shared<ExchangeNode>(
+                      "e", schema, ShuffleOptions{.serdeKind = "Presto"}),
                   shufflingFixedPoint("in", 3))},
           noConvergence(),
           "n"),
@@ -954,8 +983,9 @@ TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
         /*replicateNullsAndAny=*/false,
         std::make_shared<GatherPartitionFunctionSpec>(),
         verdictSchema,
-        "Presto",
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{
+            .transportKind = std::string(TransportKind::kInMemory),
+            .serdeKind = "Presto"},
         verdictSource(id + "s", "v"));
     return std::make_shared<FixedPointNode>(
         id,
@@ -964,7 +994,10 @@ TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
                 "v", verdictSchema, /*initialPlan=*/nullptr, /*append=*/true)},
         std::vector<PlanNodePtr>{
             out,
-            std::make_shared<ExchangeNode>(id + "e", verdictSchema, "Presto")},
+            std::make_shared<ExchangeNode>(
+                id + "e",
+                verdictSchema,
+                ShuffleOptions{.serdeKind = "Presto"})},
         noConvergence(),
         "v");
   };

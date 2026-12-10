@@ -533,8 +533,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
         true, // replicateNullsAndAny
         nullptr, // partitionFunctionSpec
         rowType_,
-        serdeKind,
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{.serdeKind = serdeKind},
         source);
     // Attempting to dereference the nullptr should fail.
     ASSERT_EQ(node.partitionFunctionSpecPtr(), nullptr);
@@ -553,8 +552,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
         true, // replicateNullsAndAny
         partitionFunctionSpec,
         rowType_,
-        serdeKind,
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{.serdeKind = serdeKind},
         source);
     // We should be able to dereference the partition function spec.
     ASSERT_EQ(node.partitionFunctionSpecPtr(), partitionFunctionSpec);
@@ -573,8 +571,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           partitionFunctionSpec,
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "");
 
@@ -589,8 +586,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           partitionFunctionSpec,
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "Non-empty partitioning keys require more than one partition");
 
@@ -605,8 +601,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           nullptr, // partitionFunctionSpec
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "Partition function spec must be specified when the number of destinations is more than 1.");
 
@@ -621,10 +616,26 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
           true, // replicateNullsAndAny
           partitionFunctionSpec,
           rowType_,
-          serdeKind,
-          std::string(TransportKind::kInMemory),
+          ShuffleOptions{.serdeKind = serdeKind},
           source),
       "partitioning doesn't allow for partitioning keys");
+}
+
+// Transport options configure the output side of a shuffle; an exchange that
+// carries them fails.
+TEST_F(PlanNodeTest, exchangeRejectsTransportOptions) {
+  const ShuffleOptions options{.transportOptions = "{\"rootDir\": \"/tmp\"}"};
+  VELOX_ASSERT_USER_THROW(
+      ExchangeNode("exchange", rowType_, options),
+      "Exchange transport options must be empty: {\"rootDir\": \"/tmp\"}");
+  VELOX_ASSERT_USER_THROW(
+      MergeExchangeNode(
+          "merge",
+          rowType_,
+          {std::make_shared<FieldAccessTypedExpr>(BIGINT(), "c0")},
+          {SortOrder(true, true)},
+          options),
+      "Exchange transport options must be empty: {\"rootDir\": \"/tmp\"}");
 }
 
 TEST_F(PlanNodeTest, aggregationNodeNoGroupsSpanBatches) {

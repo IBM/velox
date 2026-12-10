@@ -660,11 +660,11 @@ TEST_F(PlanNodeToStringTest, partitionedOutput) {
   for (auto serdeKind :
        std::vector<std::string>{"Presto", "CompactRow", "UnsafeRow"}) {
     SCOPED_TRACE(fmt::format("serdeKind: {}", serdeKind));
-    auto plan =
-        PlanBuilder()
-            .values(data_)
-            .partitionedOutput({"c0"}, 4, /*outputLayout=*/{}, serdeKind)
-            .planNode();
+    auto plan = PlanBuilder()
+                    .setShuffleOptions({.serdeKind = serdeKind})
+                    .values(data_)
+                    .partitionedOutput({"c0"}, 4)
+                    .planNode();
 
     ASSERT_EQ("-- PartitionedOutput[1]\n", plan->toString());
     ASSERT_EQ(
@@ -674,8 +674,9 @@ TEST_F(PlanNodeToStringTest, partitionedOutput) {
         plan->toString(true, false));
 
     plan = PlanBuilder()
+               .setShuffleOptions({.serdeKind = serdeKind})
                .values(data_)
-               .partitionedOutputBroadcast(/*outputLayout=*/{}, serdeKind)
+               .partitionedOutputBroadcast()
                .planNode();
 
     ASSERT_EQ("-- PartitionedOutput[1]\n", plan->toString());
@@ -686,8 +687,9 @@ TEST_F(PlanNodeToStringTest, partitionedOutput) {
         plan->toString(true, false));
 
     plan = PlanBuilder()
+               .setShuffleOptions({.serdeKind = serdeKind})
                .values(data_)
-               .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind)
+               .gather()
                .planNode();
 
     ASSERT_EQ("-- PartitionedOutput[1]\n", plan->toString());
@@ -698,9 +700,9 @@ TEST_F(PlanNodeToStringTest, partitionedOutput) {
         plan->toString(true, false));
 
     plan = PlanBuilder()
+               .setShuffleOptions({.serdeKind = serdeKind})
                .values(data_)
-               .partitionedOutput(
-                   {"c1", "c2"}, 5, true, /*outputLayout=*/{}, serdeKind)
+               .partitionedOutput({"c1", "c2"}, 5, true)
                .planNode();
 
     ASSERT_EQ("-- PartitionedOutput[1]\n", plan->toString());
@@ -718,14 +720,9 @@ TEST_F(PlanNodeToStringTest, partitionedOutput) {
             std::vector<VectorPtr>{});
 
     plan = PlanBuilder()
+               .setShuffleOptions({.serdeKind = serdeKind})
                .values(data_)
-               .partitionedOutput(
-                   {"c1", "c2"},
-                   2,
-                   false,
-                   hiveSpec,
-                   /*outputLayout=*/{},
-                   serdeKind)
+               .partitionedOutput({"c1", "c2"}, 2, false, hiveSpec)
                .planNode();
     ASSERT_EQ("-- PartitionedOutput[1]\n", plan->toString());
     ASSERT_EQ(
@@ -766,7 +763,8 @@ TEST_F(PlanNodeToStringTest, exchange) {
     SCOPED_TRACE(fmt::format("serdeKind: {}", serdeKind));
 
     auto plan = PlanBuilder()
-                    .exchange(ROW({"a", "b"}, {BIGINT(), VARCHAR()}), serdeKind)
+                    .setShuffleOptions({.serdeKind = serdeKind})
+                    .exchange(ROW({"a", "b"}, {BIGINT(), VARCHAR()}))
                     .planNode();
 
     ASSERT_EQ("-- Exchange[0]\n", plan->toString());
@@ -784,8 +782,8 @@ TEST_F(PlanNodeToStringTest, mergeExchange) {
 
     auto plan =
         PlanBuilder()
-            .mergeExchange(
-                ROW({"a", "b"}, {BIGINT(), VARCHAR()}), {"a"}, serdeKind)
+            .setShuffleOptions({.serdeKind = serdeKind})
+            .mergeExchange(ROW({"a", "b"}, {BIGINT(), VARCHAR()}), {"a"})
             .planNode();
 
     ASSERT_EQ("-- MergeExchange[0]\n", plan->toString());
@@ -1432,7 +1430,7 @@ TEST_F(PlanNodeToStringTest, fixedPointDistributed) {
                    .partitionedOutput({"key"}, 2)
                    .planNode(),
                builder.newPlan()
-                   .exchange(schema, "Presto")
+                   .exchange(schema)
                    .singleAggregation({"key"}, {"sum(val)"})
                    .project({"key", "a0 AS val"})
                    .planNode()},
@@ -1477,7 +1475,7 @@ TEST_F(PlanNodeToStringTest, fixedPointOnWorkerZero) {
                            .partitionedOutputBroadcast()
                            .planNode(),
                        builder.newPlan()
-                           .exchange(schema, "Presto")
+                           .exchange(schema)
                            .singleAggregation({}, {"sum(val)"})
                            .project({"CAST(0 AS BIGINT) AS key", "a0 AS val"})
                            .planNode()},

@@ -102,7 +102,14 @@ class MultiFragmentTest : public HiveConnectorTestBase,
   // Returns a builder for a plan that starts with an exchange of 'type' rows,
   // using the serde under test.
   static PlanBuilder exchange(const RowTypePtr& type) {
-    return PlanBuilder().exchange(type, serdeKind());
+    return planBuilder().exchange(type);
+  }
+
+  // Returns a builder whose shuffles use the serde under test.
+  static PlanBuilder planBuilder() {
+    PlanBuilder builder;
+    builder.setShuffleOptions({.serdeKind = serdeKind()});
+    return builder;
   }
 
   // Returns the name of the serde kind under test.
@@ -143,10 +150,7 @@ class MultiFragmentTest : public HiveConnectorTestBase,
   std::shared_ptr<Task> startLeafTask(
       const std::string& taskId,
       const std::vector<RowVectorPtr>& data) {
-    auto plan = PlanBuilder()
-                    .values(data)
-                    .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-                    .planNode();
+    auto plan = planBuilder().values(data).gather().planNode();
     auto task = makeTask(taskId, plan, 0);
     task->start(1);
     return task;
@@ -353,14 +357,13 @@ TEST_P(MultiFragmentTest, aggregationSingleKey) {
   core::PlanNodeId partitionNodeId;
   std::shared_ptr<Task> leafTask;
   {
-    partialAggPlan =
-        PlanBuilder()
-            .tableScan(rowType_)
-            .project({"c0 % 10 AS c0", "c1"})
-            .partialAggregation({"c0"}, {"sum(c1)"})
-            .partitionedOutput({"c0"}, 3, /*outputLayout=*/{}, serdeKind())
-            .capturePlanNodeId(partitionNodeId)
-            .planNode();
+    partialAggPlan = planBuilder()
+                         .tableScan(rowType_)
+                         .project({"c0 % 10 AS c0", "c1"})
+                         .partialAggregation({"c0"}, {"sum(c1)"})
+                         .partitionedOutput({"c0"}, 3)
+                         .capturePlanNodeId(partitionNodeId)
+                         .planNode();
 
     leafTask = makeTask(leafTaskId, partialAggPlan, 0);
     tasks.push_back(leafTask);
@@ -373,12 +376,11 @@ TEST_P(MultiFragmentTest, aggregationSingleKey) {
   core::PlanNodeId exchangeNodeId;
   std::vector<std::shared_ptr<Task>> finalTasks;
   for (int i = 0; i < 3; i++) {
-    finalAggPlan =
-        exchange(partialAggPlan)
-            .capturePlanNodeId(exchangeNodeId)
-            .finalAggregation({"c0"}, {"sum(a0)"}, {{BIGINT()}})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .planNode();
+    finalAggPlan = exchange(partialAggPlan)
+                       .capturePlanNodeId(exchangeNodeId)
+                       .finalAggregation({"c0"}, {"sum(a0)"}, {{BIGINT()}})
+                       .gather()
+                       .planNode();
 
     finalAggTaskIds.push_back(makeTaskId("final-agg", i));
     auto task = makeTask(finalAggTaskIds.back(), finalAggPlan, i);
@@ -455,12 +457,11 @@ TEST_P(MultiFragmentTest, aggregationMultiKey) {
   auto leafTaskId = makeTaskId("leaf", 0);
   core::PlanNodePtr partialAggPlan;
   {
-    partialAggPlan = PlanBuilder()
+    partialAggPlan = planBuilder()
                          .tableScan(rowType_)
                          .project({"c0 % 10 AS c0", "c1 % 2 AS c1", "c2"})
                          .partialAggregation({"c0", "c1"}, {"sum(c2)"})
-                         .partitionedOutput(
-                             {"c0", "c1"}, 3, /*outputLayout=*/{}, serdeKind())
+                         .partitionedOutput({"c0", "c1"}, 3)
                          .planNode();
 
     auto leafTask = makeTask(leafTaskId, partialAggPlan, 0);
@@ -475,7 +476,7 @@ TEST_P(MultiFragmentTest, aggregationMultiKey) {
     finalAggPlan =
         exchange(partialAggPlan)
             .finalAggregation({"c0", "c1"}, {"sum(a0)"}, {{BIGINT()}})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+            .gather()
             .planNode();
 
     finalAggTaskIds.push_back(makeTaskId("final-agg", i));
@@ -500,12 +501,11 @@ TEST_P(MultiFragmentTest, distributedTableScan) {
   for (int i = 0; i < 3; ++i) {
     auto leafTaskId = makeTaskId("leaf", 0);
 
-    auto leafPlan =
-        PlanBuilder()
-            .tableScan(rowType_)
-            .project({"c0 % 10", "c1 % 2", "c2"})
-            .partitionedOutput({}, 1, {"c2", "p1", "p0"}, serdeKind())
-            .planNode();
+    auto leafPlan = planBuilder()
+                        .tableScan(rowType_)
+                        .project({"c0 % 10", "c1 % 2", "c2"})
+                        .gather({"c2", "p1", "p0"})
+                        .planNode();
 
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(4);
@@ -555,18 +555,17 @@ TEST_P(MultiFragmentTest, abortMergeExchange) {
   for (int i = 0; i < 2; ++i) {
     auto sortTaskId = makeTaskId("orderby", static_cast<int>(tasks.size()));
     partialSortTaskIds.push_back(sortTaskId);
-    PlanBuilder builder;
-    auto partialSortPlan =
-        builder.newPlan()
-            .localMerge(
-                {"c0"},
-                {builder.newPlan()
-                     .tableScan(rowType_)
-                     .orderBy({"c0"}, true)
-                     .planNode()})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .capturePlanNodeId(partitionNodeId)
-            .planNode();
+    auto builder = planBuilder();
+    auto partialSortPlan = builder.newPlan()
+                               .localMerge(
+                                   {"c0"},
+                                   {builder.newPlan()
+                                        .tableScan(rowType_)
+                                        .orderBy({"c0"}, true)
+                                        .planNode()})
+                               .gather()
+                               .capturePlanNodeId(partitionNodeId)
+                               .planNode();
 
     auto sortTask = makeTask(
         sortTaskId,
@@ -583,12 +582,11 @@ TEST_P(MultiFragmentTest, abortMergeExchange) {
 
   auto finalSortTaskId = makeTaskId("orderby", static_cast<int>(tasks.size()));
   core::PlanNodeId mergeExchangeId;
-  auto finalSortPlan =
-      PlanBuilder()
-          .mergeExchange(outputType, {"c0"}, serdeKind())
-          .capturePlanNodeId(mergeExchangeId)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto finalSortPlan = planBuilder()
+                           .mergeExchange(outputType, {"c0"})
+                           .capturePlanNodeId(mergeExchangeId)
+                           .gather()
+                           .planNode();
   auto mergeTask = makeTask(finalSortTaskId, finalSortPlan, 0);
   tasks.push_back(mergeTask);
   mergeTask->start(1);
@@ -635,7 +633,7 @@ TEST_P(MultiFragmentTest, mergeExchange) {
        ++numPartialSortTasks) {
     auto sortTaskId = makeTaskId("orderby", tasks.size());
     partialSortTaskIds.push_back(sortTaskId);
-    PlanBuilder builder;
+    auto builder = planBuilder();
     std::vector<std::shared_ptr<const core::PlanNode>> sources;
     sources.reserve(5);
     std::vector<std::string> scanNodeIds;
@@ -651,12 +649,11 @@ TEST_P(MultiFragmentTest, mergeExchange) {
       scanNodeIds.push_back(scanNodeId);
     }
 
-    auto partialSortPlan =
-        builder.newPlan()
-            .localMerge({"c0"}, std::move(sources))
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .capturePlanNodeId(partitionNodeId)
-            .planNode();
+    auto partialSortPlan = builder.newPlan()
+                               .localMerge({"c0"}, std::move(sources))
+                               .gather()
+                               .capturePlanNodeId(partitionNodeId)
+                               .planNode();
     auto sortTask = makeTask(sortTaskId, partialSortPlan, tasks.size());
     tasks.push_back(sortTask);
     sortTask->start(4);
@@ -680,12 +677,11 @@ TEST_P(MultiFragmentTest, mergeExchange) {
 
   auto finalSortTaskId = makeTaskId("orderby", tasks.size());
   core::PlanNodeId mergeExchangeId;
-  auto finalSortPlan =
-      PlanBuilder()
-          .mergeExchange(outputType, {"c0"}, serdeKind())
-          .capturePlanNodeId(mergeExchangeId)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto finalSortPlan = planBuilder()
+                           .mergeExchange(outputType, {"c0"})
+                           .capturePlanNodeId(mergeExchangeId)
+                           .gather()
+                           .planNode();
 
   auto mergeTask = makeTask(finalSortTaskId, finalSortPlan, 0);
   tasks.push_back(mergeTask);
@@ -720,10 +716,8 @@ TEST_P(MultiFragmentTest, partitionedOutput) {
   // Test dropping columns only
   {
     auto leafTaskId = makeTaskId("leaf", 0);
-    auto leafPlan = PlanBuilder()
-                        .values(vectors_)
-                        .partitionedOutput({}, 1, {"c0", "c1"}, serdeKind())
-                        .planNode();
+    auto leafPlan =
+        planBuilder().values(vectors_).gather({"c0", "c1"}).planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(4);
     auto op = exchange(leafPlan).planNode();
@@ -740,10 +734,7 @@ TEST_P(MultiFragmentTest, partitionedOutput) {
   {
     auto leafTaskId = makeTaskId("leaf", 0);
     auto leafPlan =
-        PlanBuilder()
-            .values(vectors_)
-            .partitionedOutput({}, 1, {"c3", "c0", "c2"}, serdeKind())
-            .planNode();
+        planBuilder().values(vectors_).gather({"c3", "c0", "c2"}).planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(4);
     auto op = exchange(leafPlan).planNode();
@@ -760,13 +751,9 @@ TEST_P(MultiFragmentTest, partitionedOutput) {
   {
     auto leafTaskId = makeTaskId("leaf", 0);
     auto leafPlan =
-        PlanBuilder()
+        planBuilder()
             .values(vectors_)
-            .partitionedOutput(
-                {},
-                1,
-                {"c0", "c1", "c2", "c3", "c4", "c3", "c2", "c1", "c0"},
-                serdeKind())
+            .gather({"c0", "c1", "c2", "c3", "c4", "c3", "c2", "c1", "c0"})
             .planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(4);
@@ -784,18 +771,15 @@ TEST_P(MultiFragmentTest, partitionedOutput) {
   {
     constexpr int32_t kFanout = 4;
     auto leafTaskId = makeTaskId("leaf", 0);
-    auto leafPlan =
-        PlanBuilder()
-            .values(vectors_)
-            .partitionedOutput({"c5"}, kFanout, {"c2", "c0", "c3"}, serdeKind())
-            .planNode();
+    auto leafPlan = planBuilder()
+                        .values(vectors_)
+                        .partitionedOutput({"c5"}, kFanout, {"c2", "c0", "c3"})
+                        .planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(4);
 
     auto intermediatePlan =
-        exchange(leafPlan)
-            .partitionedOutput({}, 1, {"c3", "c0", "c2"}, serdeKind())
-            .planNode();
+        exchange(leafPlan).gather({"c3", "c0", "c2"}).planNode();
     std::vector<std::string> intermediateTaskIds;
     for (auto i = 0; i < kFanout; ++i) {
       intermediateTaskIds.push_back(makeTaskId("intermediate", i));
@@ -820,20 +804,24 @@ TEST_P(MultiFragmentTest, partitionedOutput) {
   // Test dropping all columns.
   {
     auto leafTaskId = makeTaskId("leaf", 0);
-    auto leafPlan = PlanBuilder()
-                        .values(vectors_)
-                        .addNode(
-                            [](std::string nodeId,
-                               core::PlanNodePtr source) -> core::PlanNodePtr {
-                              return core::PartitionedOutputNode::broadcast(
-                                  nodeId,
-                                  1,
-                                  ROW({}),
-                                  serdeKind(),
-                                  std::string{core::TransportKind::kInMemory},
-                                  source);
-                            })
-                        .planNode();
+    auto leafPlan =
+        planBuilder()
+            .values(vectors_)
+            .addNode(
+                [](std::string nodeId,
+                   core::PlanNodePtr source) -> core::PlanNodePtr {
+                  return core::PartitionedOutputNode::broadcast(
+                      nodeId,
+                      1,
+                      ROW({}),
+                      core::ShuffleOptions{
+                          .transportKind =
+                              std::string{core::TransportKind::kInMemory},
+                          .transportOptions = /*transportOptions=*/"",
+                          .serdeKind = serdeKind()},
+                      source);
+                })
+            .planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(4);
     leafTask->updateOutputBuffers(1, true);
@@ -857,10 +845,8 @@ TEST_P(MultiFragmentTest, partitionedOutput) {
   // Test asynchronously deleting task buffer (due to abort from downstream).
   {
     auto leafTaskId = makeTaskId("leaf", 0);
-    auto leafPlan = PlanBuilder()
-                        .values(vectors_)
-                        .partitionedOutput({}, 1, {"c0", "c1"}, serdeKind())
-                        .planNode();
+    auto leafPlan =
+        planBuilder().values(vectors_).gather({"c0", "c1"}).planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(4);
     // Delete the results asynchronously to simulate abort from downstream.
@@ -894,7 +880,7 @@ TEST_P(MultiFragmentTest, mergeExchangeWithSpill) {
        ++numPartialSortTasks) {
     auto sortTaskId = makeTaskId("orderby", tasks.size());
     partialSortTaskIds.push_back(sortTaskId);
-    PlanBuilder builder;
+    auto builder = planBuilder();
     std::vector<std::shared_ptr<const core::PlanNode>> sources;
     sources.reserve(5);
     std::vector<std::string> scanNodeIds;
@@ -911,13 +897,12 @@ TEST_P(MultiFragmentTest, mergeExchangeWithSpill) {
     }
 
     core::PlanNodeId localMergeNodeId;
-    auto partialSortPlan =
-        builder.newPlan()
-            .localMerge({"c0"}, std::move(sources))
-            .capturePlanNodeId(localMergeNodeId)
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .capturePlanNodeId(partitionNodeId)
-            .planNode();
+    auto partialSortPlan = builder.newPlan()
+                               .localMerge({"c0"}, std::move(sources))
+                               .capturePlanNodeId(localMergeNodeId)
+                               .gather()
+                               .capturePlanNodeId(partitionNodeId)
+                               .planNode();
     localMergeNodeIds.push_back(localMergeNodeId);
     spillDirectories.push_back(TempDirectoryPath::create());
     common::SpillDiskOptions spillOpts;
@@ -952,12 +937,11 @@ TEST_P(MultiFragmentTest, mergeExchangeWithSpill) {
 
   auto finalSortTaskId = makeTaskId("orderby", tasks.size());
   core::PlanNodeId mergeExchangeId;
-  auto finalSortPlan =
-      PlanBuilder()
-          .mergeExchange(outputType, {"c0"}, serdeKind())
-          .capturePlanNodeId(mergeExchangeId)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto finalSortPlan = planBuilder()
+                           .mergeExchange(outputType, {"c0"})
+                           .capturePlanNodeId(mergeExchangeId)
+                           .gather()
+                           .planNode();
 
   auto mergeTask = makeTask(finalSortTaskId, finalSortPlan, 0);
   tasks.push_back(mergeTask);
@@ -1006,9 +990,9 @@ TEST_P(MultiFragmentTest, noHashPartitionSkew) {
   const int numPartitions{8};
   auto producerTaskId = makeTaskId("producer", 0);
   auto producerPlan =
-      PlanBuilder()
+      planBuilder()
           .values(vectors_)
-          .partitionedOutput({"c0"}, numPartitions, {"c0", "c1"}, serdeKind())
+          .partitionedOutput({"c0"}, numPartitions, {"c0", "c1"})
           .planNode();
   auto producerTask = makeTask(producerTaskId, producerPlan, 0);
   producerTask->start(1);
@@ -1077,7 +1061,7 @@ TEST_P(MultiFragmentTest, noHivePartitionSkew) {
   const int numPartitions{8};
   auto producerTaskId = makeTaskId("producer", 0);
   auto producerPlan =
-      PlanBuilder()
+      planBuilder()
           .values(vectors_)
           .partitionedOutput(
               {"c0"},
@@ -1087,8 +1071,7 @@ TEST_P(MultiFragmentTest, noHivePartitionSkew) {
                   numBuckets,
                   std::vector<column_index_t>{0},
                   std::vector<VectorPtr>{}),
-              {"c0", "c1"},
-              serdeKind())
+              {"c0", "c1"})
           .planNode();
   auto producerTask = makeTask(producerTaskId, producerPlan, 0);
   producerTask->start(1);
@@ -1149,10 +1132,9 @@ TEST_P(MultiFragmentTest, partitionedOutputWithLargeInput) {
   // Single Partition
   {
     auto leafTaskId = makeTaskId("leaf", 0);
-    auto leafPlan = PlanBuilder()
+    auto leafPlan = planBuilder()
                         .values(vectors_)
-                        .partitionedOutput(
-                            {}, 1, {"c0", "c1", "c2", "c3", "c4"}, serdeKind())
+                        .gather({"c0", "c1", "c2", "c3", "c4"})
                         .planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0, nullptr, 4 << 20);
     leafTask->start(1);
@@ -1172,24 +1154,20 @@ TEST_P(MultiFragmentTest, partitionedOutputWithLargeInput) {
     constexpr int32_t kFanout = 2;
     auto leafTaskId = makeTaskId("leaf", 0);
     auto leafPlan =
-        PlanBuilder()
+        planBuilder()
             .values(vectors_)
             .partitionedOutput(
                 {},
                 kFanout,
                 false,
                 std::make_shared<exec::RoundRobinPartitionFunctionSpec>(),
-                {"c0", "c1", "c2", "c3", "c4"},
-                serdeKind())
+                {"c0", "c1", "c2", "c3", "c4"})
             .planNode();
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(1);
 
     auto intermediatePlan =
-        exchange(leafPlan)
-            .partitionedOutput(
-                {}, 1, {"c0", "c1", "c2", "c3", "c4"}, serdeKind())
-            .planNode();
+        exchange(leafPlan).gather({"c0", "c1", "c2", "c3", "c4"}).planNode();
     std::vector<std::string> intermediateTaskIds;
     for (auto i = 0; i < kFanout; ++i) {
       intermediateTaskIds.push_back(makeTaskId("intermediate", i));
@@ -1217,10 +1195,10 @@ TEST_P(MultiFragmentTest, broadcast) {
   // Make leaf task: Values -> Repartitioning (broadcast)
   std::vector<std::shared_ptr<Task>> tasks;
   auto leafTaskId = makeTaskId("leaf", 0);
-  auto leafPlan = PlanBuilder()
+  auto leafPlan = planBuilder()
                       .values(data)
                       .partitionedOutputBroadcast(
-                          /*outputLayout=*/{}, serdeKind())
+                          /*outputLayout=*/{})
                       .planNode();
   auto leafTask = makeTask(leafTaskId, leafPlan, 0);
   tasks.emplace_back(leafTask);
@@ -1230,11 +1208,10 @@ TEST_P(MultiFragmentTest, broadcast) {
   core::PlanNodePtr finalAggPlan;
   std::vector<std::string> finalAggTaskIds;
   for (int i = 0; i < 3; i++) {
-    finalAggPlan =
-        exchange(leafPlan)
-            .singleAggregation({}, {"count(1)"})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .planNode();
+    finalAggPlan = exchange(leafPlan)
+                       .singleAggregation({}, {"count(1)"})
+                       .gather()
+                       .planNode();
 
     finalAggTaskIds.push_back(makeTaskId("final-agg", i));
     auto task = makeTask(finalAggTaskIds.back(), finalAggPlan, i);
@@ -1277,15 +1254,13 @@ TEST_P(MultiFragmentTest, roundRobinPartition) {
   // Make leaf task: Values -> Round-robin repartitioning (2-way).
   auto leafTaskId = makeTaskId("leaf", 0);
   auto leafPlan =
-      PlanBuilder()
+      planBuilder()
           .values(data)
           .partitionedOutput(
               {},
               2,
               false,
-              std::make_shared<exec::RoundRobinPartitionFunctionSpec>(),
-              /*outputLayout=*/{},
-              serdeKind())
+              std::make_shared<exec::RoundRobinPartitionFunctionSpec>())
           .planNode();
   auto leafTask = makeTask(leafTaskId, leafPlan, 0);
 
@@ -1305,10 +1280,7 @@ TEST_P(MultiFragmentTest, roundRobinPartition) {
   core::PlanNodePtr collectPlan;
   std::vector<std::string> collectTaskIds;
   for (int i = 0; i < 2; i++) {
-    collectPlan =
-        exchange(leafPlan)
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .planNode();
+    collectPlan = exchange(leafPlan).gather().planNode();
 
     collectTaskIds.push_back(makeTaskId("collect", i));
     auto task = makeTask(collectTaskIds.back(), collectPlan, i);
@@ -1344,11 +1316,10 @@ TEST_P(MultiFragmentTest, constantKeys) {
 
   // Make leaf task: Values -> Repartitioning (3-way)
   auto leafTaskId = makeTaskId("leaf", 0);
-  auto leafPlan =
-      PlanBuilder()
-          .values(data)
-          .partitionedOutput({"c0", "123"}, 3, true, {"c0"}, serdeKind())
-          .planNode();
+  auto leafPlan = planBuilder()
+                      .values(data)
+                      .partitionedOutput({"c0", "123"}, 3, true, {"c0"})
+                      .planNode();
   auto leafTask = makeTask(leafTaskId, leafPlan, 0);
   addTask(leafTask, {});
 
@@ -1360,7 +1331,7 @@ TEST_P(MultiFragmentTest, constantKeys) {
         exchange(leafPlan)
             .project({"c0 is null AS co_is_null"})
             .partialAggregation({}, {"count_if(co_is_null)", "count(1)"})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+            .gather()
             .planNode();
 
     finalAggTaskIds.push_back(makeTaskId("final-agg", i));
@@ -1400,10 +1371,7 @@ TEST_P(MultiFragmentTest, replicateNullsAndAny) {
   // Make leaf task: Values -> Repartitioning (3-way)
   auto leafTaskId = makeTaskId("leaf", 0);
   auto leafPlan =
-      PlanBuilder()
-          .values(data)
-          .partitionedOutput({"c0"}, 3, true, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+      planBuilder().values(data).partitionedOutput({"c0"}, 3, true).planNode();
   auto leafTask = makeTask(leafTaskId, leafPlan, 0);
   addTask(leafTask, {});
 
@@ -1415,7 +1383,7 @@ TEST_P(MultiFragmentTest, replicateNullsAndAny) {
         exchange(leafPlan)
             .project({"c0 is null AS co_is_null"})
             .partialAggregation({}, {"count_if(co_is_null)", "count(1)"})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+            .gather()
             .planNode();
 
     finalAggTaskIds.push_back(makeTaskId("final-agg", i));
@@ -1447,12 +1415,11 @@ TEST_P(MultiFragmentTest, limit) {
 
   // Make leaf task: Values -> PartialLimit(10) -> Repartitioning(0).
   auto leafTaskId = makeTaskId("leaf", 0);
-  auto leafPlan =
-      PlanBuilder()
-          .tableScan(data->rowType())
-          .limit(0, 10, true)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto leafPlan = planBuilder()
+                      .tableScan(data->rowType())
+                      .limit(0, 10, true)
+                      .gather()
+                      .planNode();
   auto leafTask = makeTask(leafTaskId, leafPlan, 0);
   leafTask->start(1);
 
@@ -1484,10 +1451,7 @@ TEST_P(MultiFragmentTest, mergeExchangeOverEmptySources) {
   for (int i = 0; i < 2; ++i) {
     auto taskId = makeTaskId("leaf-", i);
     leafTaskIds.push_back(taskId);
-    auto plan = PlanBuilder()
-                    .values(data)
-                    .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-                    .planNode();
+    auto plan = planBuilder().values(data).gather().planNode();
 
     auto task = makeTask(taskId, plan, tasks.size());
     tasks.push_back(task);
@@ -1495,8 +1459,8 @@ TEST_P(MultiFragmentTest, mergeExchangeOverEmptySources) {
   }
 
   auto exchangeTaskId = makeTaskId("exchange-", 0);
-  auto plan = PlanBuilder()
-                  .mergeExchange(rowType_, {"c0"}, serdeKind())
+  auto plan = planBuilder()
+                  .mergeExchange(rowType_, {"c0"})
                   .singleAggregation({"c0"}, {"count(1)"})
                   .planNode();
 
@@ -1520,10 +1484,7 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, mergeExchangeFailureOnStart) {
   for (int i = 0; i < 2; ++i) {
     auto taskId = makeTaskId("leaf-", i);
     leafTaskIds.push_back(taskId);
-    auto plan = PlanBuilder()
-                    .values(data)
-                    .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-                    .planNode();
+    auto plan = planBuilder().values(data).gather().planNode();
 
     auto task = makeTask(taskId, plan, tasks.size());
     tasks.push_back(task);
@@ -1531,8 +1492,8 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, mergeExchangeFailureOnStart) {
   }
 
   auto exchangeTaskId = makeTaskId("exchange-", 0);
-  auto plan = PlanBuilder()
-                  .mergeExchange(rowType_, {"c0"}, serdeKind())
+  auto plan = planBuilder()
+                  .mergeExchange(rowType_, {"c0"})
                   .singleAggregation({"c0"}, {"count(1)"})
                   .planNode();
 
@@ -1549,11 +1510,12 @@ core::PlanNodePtr makeJoinOverExchangePlan(
     const RowVectorPtr& buildData,
     std::string serdeKind) {
   PlanBuilder builder;
+  builder.setShuffleOptions({.serdeKind = std::move(serdeKind)});
   return builder.newPlan()
-      .exchange(exchangeType, serdeKind)
+      .exchange(exchangeType)
       .hashJoin(
           "c0 = u_c0", builder.newPlan().values(buildData).planNode(), {"c0"})
-      .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind)
+      .gather()
       .planNode();
 }
 } // namespace
@@ -1583,11 +1545,10 @@ TEST_P(MultiFragmentTest, earlyCompletion) {
   auto data = makeRowVector({makeFlatIdentityVector<int64_t>(10'000)});
 
   auto leafTaskId = makeTaskId("leaf", 0);
-  auto plan =
-      PlanBuilder()
-          .values({data, data, data, data})
-          .partitionedOutput({"c0"}, 2, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto plan = planBuilder()
+                  .values({data, data, data, data})
+                  .partitionedOutput({"c0"}, 2)
+                  .planNode();
 
   auto task = makeTask(leafTaskId, plan, tasks.size());
   tasks.push_back(task);
@@ -1645,10 +1606,10 @@ TEST_P(MultiFragmentTest, earlyCompletionBroadcast) {
   auto data = makeRowVector({makeFlatIdentityVector<int64_t>(10'000)});
 
   auto leafTaskId = makeTaskId("leaf", 0);
-  auto plan = PlanBuilder()
+  auto plan = planBuilder()
                   .values({data, data, data, data})
                   .partitionedOutputBroadcast(
-                      /*outputLayout=*/{}, serdeKind())
+                      /*outputLayout=*/{})
                   .planNode();
 
   auto leafTask = makeTask(leafTaskId, plan, tasks.size());
@@ -1709,11 +1670,10 @@ TEST_P(MultiFragmentTest, earlyCompletionMerge) {
   auto data = makeRowVector({makeFlatIdentityVector<int64_t>(10'000)});
 
   auto leafTaskId = makeTaskId("leaf", 0);
-  auto plan =
-      PlanBuilder()
-          .values({data, data, data, data})
-          .partitionedOutput({"c0"}, 2, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto plan = planBuilder()
+                  .values({data, data, data, data})
+                  .partitionedOutput({"c0"}, 2)
+                  .planNode();
 
   auto task = makeTask(leafTaskId, plan, tasks.size());
   tasks.push_back(task);
@@ -1731,16 +1691,15 @@ TEST_P(MultiFragmentTest, earlyCompletionMerge) {
           "u_c0", makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6}));
     }
 
-    PlanBuilder builder;
-    auto joinPlan =
-        builder.newPlan()
-            .mergeExchange(data->rowType(), {"c0"}, serdeKind())
-            .hashJoin(
-                "c0 = u_c0",
-                builder.newPlan().values(buildData).planNode(),
-                {"c0"})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .planNode();
+    auto builder = planBuilder();
+    auto joinPlan = builder.newPlan()
+                        .mergeExchange(data->rowType(), {"c0"})
+                        .hashJoin(
+                            "c0 = u_c0",
+                            builder.newPlan().values(buildData).planNode(),
+                            {"c0"})
+                        .gather()
+                        .planNode();
 
     joinOutputType = joinPlan->outputType();
 
@@ -1857,10 +1816,10 @@ TEST_P(MultiFragmentTest, exchangeDestruction) {
   auto leafTaskId = makeTaskId("leaf", 0);
   core::PlanNodePtr leafPlan;
 
-  leafPlan = PlanBuilder()
+  leafPlan = planBuilder()
                  .tableScan(rowType_)
                  .project({"c0 % 10 AS c0", "c1"})
-                 .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+                 .gather()
                  .planNode();
 
   auto leafTask = makeTask(leafTaskId, leafPlan, 0);
@@ -1872,7 +1831,7 @@ TEST_P(MultiFragmentTest, exchangeDestruction) {
           .addNode([&leafPlan](std::string id, core::PlanNodePtr node) {
             return std::make_shared<SlowNode>(id, std::move(node));
           })
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+          .gather()
           .planNode();
 
   auto rootTask = makeTask("root-task", rootPlan, 0);
@@ -1892,17 +1851,15 @@ TEST_P(MultiFragmentTest, exchangeDestruction) {
 
 TEST_P(MultiFragmentTest, cancelledExchange) {
   // Create a source fragment borrow the output type from it.
-  auto planFragment = exec::test::PlanBuilder()
+  auto planFragment = planBuilder()
                           .tableScan(rowType_)
                           .filter("c0 % 5 = 1")
-                          .partitionedOutput({}, 1, {"c0", "c1"}, serdeKind())
+                          .gather({"c0", "c1"})
                           .planFragment();
 
   // Create task with exchange.
   auto planFragmentWithExchange =
-      exchange(planFragment.planNode)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planFragment();
+      exchange(planFragment.planNode).gather().planFragment();
   auto exchangeTask =
       makeTask("output.0.0.1", planFragmentWithExchange.planNode, 0);
   // Start the task and abort it straight away.
@@ -1971,8 +1928,10 @@ class TestCustomExchange : public exec::Exchange {
             std::make_shared<core::ExchangeNode>(
                 customExchangeNode->id(),
                 customExchangeNode->outputType(),
-                customExchangeNode->serdeKind(),
-                std::string{core::TransportKind::kInMemory}),
+                core::ShuffleOptions{
+                    .transportKind =
+                        std::string{core::TransportKind::kInMemory},
+                    .serdeKind = customExchangeNode->serdeKind()}),
             std::move(exchangeClient)) {}
 
   RowVectorPtr getOutput() override {
@@ -2006,7 +1965,7 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, lateNoMoreSplits) {
   auto leafTaskId = makeTaskId("leaf", 0);
   auto leafTask = startLeafTask(leafTaskId, {data});
 
-  PlanBuilder builder;
+  auto builder = planBuilder();
   core::PlanNodeId exchangeId;
   auto joinPlan =
       builder.newPlan()
@@ -2014,7 +1973,7 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, lateNoMoreSplits) {
           .hashJoin(
               "c0 = u_c0",
               builder.newPlan()
-                  .exchange(data->rowType(), serdeKind())
+                  .exchange(data->rowType())
                   .capturePlanNodeId(exchangeId)
                   .planNode(),
               {"c0"},
@@ -2162,7 +2121,7 @@ TEST_P(MultiFragmentTest, customPlanNodeWithExchangeClient) {
 
     core::PlanNodeId testNodeId;
     auto plan =
-        PlanBuilder()
+        planBuilder()
             .addNode(
                 [&leafPlan](std::string id, core::PlanNodePtr /* input */) {
                   return std::make_shared<TestCustomExchangeNode>(
@@ -2210,12 +2169,11 @@ DEBUG_ONLY_TEST_P(
     raceBetweenTaskTerminateAndTaskNoMoreSplits) {
   setupSources(10, 1000);
   auto leafTaskId = makeTaskId("leaf", 0);
-  core::PlanNodePtr leafPlan =
-      PlanBuilder()
-          .tableScan(rowType_)
-          .project({"c0 % 10 AS c0", "c1"})
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  core::PlanNodePtr leafPlan = planBuilder()
+                                   .tableScan(rowType_)
+                                   .project({"c0 % 10 AS c0", "c1"})
+                                   .gather()
+                                   .planNode();
   auto leafTask = makeTask(leafTaskId, leafPlan, 0);
   leafTask->start(1);
   addHiveSplits(leafTask, filePaths_);
@@ -2276,10 +2234,7 @@ TEST_P(MultiFragmentTest, taskTerminateWithPendingOutputBuffers) {
   setupSources(8, 1000);
   auto taskId = makeTaskId("task", 0);
   core::PlanNodePtr leafPlan;
-  leafPlan = PlanBuilder()
-                 .tableScan(rowType_)
-                 .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-                 .planNode();
+  leafPlan = planBuilder().tableScan(rowType_).gather().planNode();
 
   auto task = makeTask(taskId, leafPlan, 0);
   task->start(1);
@@ -2372,18 +2327,18 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, terminateWithBadSplit) {
   // Start the task with 2 drivers.
   auto probeData =
       makeNamedRowVector("p_c0", makeFlatVector<int64_t>({1, 2, 3}));
-  PlanBuilder builder;
+  auto builder = planBuilder();
   core::PlanNodeId exchangeNodeId;
   auto plan = builder.newPlan()
                   .values({probeData}, true)
                   .hashJoin(
                       "p_c0 = c0",
                       builder.newPlan()
-                          .mergeExchange(rowType_, {"c0"}, serdeKind())
+                          .mergeExchange(rowType_, {"c0"})
                           .capturePlanNodeId(exchangeNodeId)
                           .planNode(),
                       {"c0"})
-                  .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+                  .gather()
                   .planNode();
   auto taskId = makeTaskId("final", 0);
   auto task = makeTask(taskId, plan, 0);
@@ -2444,17 +2399,16 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, mergeWithEarlyTermination) {
   std::vector<std::string> partialSortTaskIds;
   auto sortTaskId = makeTaskId("orderby", 0);
   partialSortTaskIds.push_back(sortTaskId);
-  PlanBuilder builder;
-  auto partialSortPlan =
-      builder.newPlan()
-          .localMerge(
-              {"c0"},
-              {builder.newPlan()
-                   .tableScan(rowType_)
-                   .orderBy({"c0"}, true)
-                   .planNode()})
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto builder = planBuilder();
+  auto partialSortPlan = builder.newPlan()
+                             .localMerge(
+                                 {"c0"},
+                                 {builder.newPlan()
+                                      .tableScan(rowType_)
+                                      .orderBy({"c0"}, true)
+                                      .planNode()})
+                             .gather()
+                             .planNode();
 
   auto partialSortTask = makeTask(sortTaskId, partialSortPlan, 1);
   partialSortTask->start(1);
@@ -2478,11 +2432,10 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, mergeWithEarlyTermination) {
       }));
 
   auto finalSortTaskId = makeTaskId("orderby", 1);
-  auto finalSortPlan =
-      PlanBuilder()
-          .mergeExchange(partialSortPlan->outputType(), {"c0"}, serdeKind())
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto finalSortPlan = planBuilder()
+                           .mergeExchange(partialSortPlan->outputType(), {"c0"})
+                           .gather()
+                           .planNode();
   auto finalSortTask = makeTask(finalSortTaskId, finalSortPlan, 0);
   finalSortTask->start(1);
   addRemoteSplits(finalSortTask, partialSortTaskIds);
@@ -2662,9 +2615,9 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, maxBytes) {
   });
 
   core::PlanNodeId outputNodeId;
-  auto plan = PlanBuilder()
+  auto plan = planBuilder()
                   .values({data}, false, 100)
-                  .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+                  .gather()
                   .capturePlanNodeId(outputNodeId)
                   .planNode();
 
@@ -2755,10 +2708,7 @@ DEBUG_ONLY_TEST_P(MultiFragmentTest, exchangeStatsOnFailure) {
   });
 
   auto producerPlan =
-      PlanBuilder()
-          .values({data}, false, 30)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+      planBuilder().values({data}, false, 30).gather().planNode();
 
   auto producerTaskId = makeTaskId("producer", 0);
   auto producerTask = makeTask(producerTaskId, producerPlan, 0);
@@ -2787,17 +2737,16 @@ TEST_P(MultiFragmentTest, earlyTaskFailure) {
   setupSources(1, 10);
 
   const auto partialSortTaskId = makeTaskId("partialSortBy", 0);
-  PlanBuilder builder;
-  auto partialSortPlan =
-      builder.newPlan()
-          .localMerge(
-              {"c0"},
-              {builder.newPlan()
-                   .tableScan(rowType_)
-                   .orderBy({"c0"}, true)
-                   .planNode()})
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto builder = planBuilder();
+  auto partialSortPlan = builder.newPlan()
+                             .localMerge(
+                                 {"c0"},
+                                 {builder.newPlan()
+                                      .tableScan(rowType_)
+                                      .orderBy({"c0"}, true)
+                                      .planNode()})
+                             .gather()
+                             .planNode();
   for (bool internalFailure : {false, true}) {
     SCOPED_TRACE(fmt::format("internalFailure: {}", internalFailure));
 
@@ -2807,10 +2756,8 @@ TEST_P(MultiFragmentTest, earlyTaskFailure) {
     auto outputType = partialSortPlan->outputType();
 
     auto finalSortTaskId = makeTaskId("finalSortBy", 0);
-    auto finalSortPlan = PlanBuilder()
-                             .mergeExchange(outputType, {"c0"}, serdeKind())
-                             .partitionedOutput({}, 1)
-                             .planNode();
+    auto finalSortPlan =
+        planBuilder().mergeExchange(outputType, {"c0"}).gather().planNode();
 
     auto finalSortTask = makeTask(finalSortTaskId, finalSortPlan, 0);
     if (internalFailure) {
@@ -2843,13 +2790,9 @@ TEST_P(MultiFragmentTest, mergeSmallBatchesInExchange) {
   auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
 
   const int32_t numPartitions = 100;
-  auto producerPlan = test::PlanBuilder()
+  auto producerPlan = planBuilder()
                           .values(data)
-                          .partitionedOutput(
-                              {"c0"},
-                              numPartitions,
-                              /*outputLayout=*/{},
-                              serdeKind())
+                          .partitionedOutput({"c0"}, numPartitions)
                           .planNode();
   const auto producerTaskId = "local://t1";
 
@@ -2931,11 +2874,7 @@ TEST_P(MultiFragmentTest, exchangeOutputBatchRows) {
   const auto exchangeBatchSizes = [&](uint32_t outputBatchRows) {
     const auto producerTaskId = fmt::format("local://t{}", outputBatchRows);
     auto producerTask = makeTask(
-        producerTaskId,
-        test::PlanBuilder()
-            .values(page)
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-            .planNode());
+        producerTaskId, planBuilder().values(page).gather().planNode());
     bufferManager_->initializeTask(
         producerTask, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
     auto cleanupGuard = folly::makeGuard([&]() {
@@ -3005,18 +2944,17 @@ TEST_P(MultiFragmentTest, splitLargeCompactRowsInExchange) {
   // row estimated to be 100 * 8b = 800b.
   auto data = makeRowVector(columns);
 
-  auto producerPlan = test::PlanBuilder()
+  auto producerPlan = PlanBuilder()
+                          .setShuffleOptions({.serdeKind = "CompactRow"})
                           .values(data)
-                          .partitionedOutput(
-                              {"c0"},
-                              kNumPartitions,
-                              /*outputLayout=*/{},
-                              "CompactRow")
+                          .partitionedOutput({"c0"}, kNumPartitions)
                           .planNode();
   const auto producerTaskId = "local://t1";
 
-  auto plan =
-      test::PlanBuilder().exchange(data->rowType(), "CompactRow").planNode();
+  auto plan = PlanBuilder()
+                  .setShuffleOptions({.serdeKind = "CompactRow"})
+                  .exchange(data->rowType())
+                  .planNode();
 
   auto expected = makeRowVector(columns);
 
@@ -3064,10 +3002,7 @@ TEST_P(MultiFragmentTest, compression) {
   const auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
 
   const auto producerPlan =
-      test::PlanBuilder()
-          .values({data}, false, kNumRepeats)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+      planBuilder().values({data}, false, kNumRepeats).gather().planNode();
 
   const auto plan =
       exchange(data->rowType()).singleAggregation({}, {"sum(c0)"}).planNode();
@@ -3157,11 +3092,7 @@ TEST_P(MultiFragmentTest, compressionPageSizeSkip) {
 
   const auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
 
-  const auto producerPlan =
-      test::PlanBuilder()
-          .values(data)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  const auto producerPlan = planBuilder().values(data).gather().planNode();
 
   const auto plan =
       exchange(data->rowType()).singleAggregation({}, {"sum(c0)"}).planNode();
@@ -3237,12 +3168,12 @@ TEST_P(MultiFragmentTest, scaledTableScan) {
         std::to_string(testData.scaleUpMemoryUsageRatio);
 
     const auto leafPlan =
-        PlanBuilder()
+        planBuilder()
             .tableScan(rowType_)
             .capturePlanNodeId(scanNodeId)
             .partialAggregation(
                 {"c5"}, {"max(c0)", "sum(c1)", "sum(c2)", "sum(c3)", "sum(c4)"})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+            .gather()
             .planNode();
 
     const auto leafTaskId = "local://leaf-0";
@@ -3257,7 +3188,7 @@ TEST_P(MultiFragmentTest, scaledTableScan) {
                 {"c5"},
                 {"max(a0)", "sum(a1)", "sum(a2)", "sum(a3)", "sum(a4)"},
                 {{BIGINT()}, {INTEGER()}, {SMALLINT()}, {REAL()}, {DOUBLE()}})
-            .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
+            .gather()
             .planNode();
 
     const auto finalAggTaskId = "local://final-agg-0";
@@ -3311,11 +3242,7 @@ TEST_P(MultiFragmentTest, emptySchema) {
   auto leafTaskId = makeTaskId("leaf", 0);
 
   // Leaf task: Values -> PartitionedOutput
-  auto leafPlan =
-      PlanBuilder()
-          .values(data)
-          .partitionedOutput({}, 1, /*outputLayout=*/{}, serdeKind())
-          .planNode();
+  auto leafPlan = planBuilder().values(data).gather().planNode();
 
   auto leafTask = makeTask(leafTaskId, leafPlan, tasks.size());
   tasks.push_back(leafTask);
@@ -3372,10 +3299,7 @@ TEST_P(MultiFragmentTest, batchBytes) {
 
     auto leafTaskId = makeTaskId("leaf", 0);
     auto leafPlan =
-        PlanBuilder()
-            .values(batches)
-            .partitionedOutput({}, 1, {"c0", "c1", "c2"}, serdeKind())
-            .planNode();
+        planBuilder().values(batches).gather({"c0", "c1", "c2"}).planNode();
 
     auto leafTask = makeTask(leafTaskId, leafPlan, 0);
     leafTask->start(1);

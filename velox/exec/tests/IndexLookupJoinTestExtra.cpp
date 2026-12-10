@@ -1943,7 +1943,7 @@ TEST_P(IndexLookupJoinTest, groupedExecution) {
                     .joinType(joinType)
                     .endIndexLookupJoin()
                     .capturePlanNodeId(joinNodeId_)
-                    .partitionedOutput({}, 1, outputLayout)
+                    .gather(outputLayout)
                     .planFragment();
 
     plan.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -2059,7 +2059,7 @@ TEST_P(IndexLookupJoinTest, groupedExecutionWithEmptyIndexSplits) {
                     .joinType(joinType)
                     .endIndexLookupJoin()
                     .capturePlanNodeId(joinNodeId_)
-                    .partitionedOutput({}, 1, outputLayout)
+                    .gather(outputLayout)
                     .planFragment();
 
     plan.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -2149,7 +2149,7 @@ TEST_P(IndexLookupJoinTest, groupedExecutionLeafValidation) {
                   .joinType(core::JoinType::kInner)
                   .endIndexLookupJoin()
                   .capturePlanNodeId(joinNodeId_)
-                  .partitionedOutput({}, 1, outputLayout)
+                  .gather(outputLayout)
                   .planFragment();
 
   plan.executionStrategy = core::ExecutionStrategy::kGrouped;

@@ -1395,15 +1395,15 @@ const std::vector<PlanNodePtr>& ExchangeNode::sources() const {
 }
 
 void ExchangeNode::addDetails(std::stringstream& stream) const {
-  addVectorSerdeKind(serdeKind_, stream);
-  stream << " " << transportKind_;
+  addVectorSerdeKind(serdeKind(), stream);
+  stream << " " << transportKind();
 }
 
 folly::dynamic ExchangeNode::serialize() const {
   auto obj = PlanNode::serialize();
   obj["outputType"] = ExchangeNode::outputType()->serialize();
-  obj["serdeKind"] = serdeKind_;
-  obj["transportKind"] = transportKind_;
+  obj["serdeKind"] = serdeKind();
+  obj["transportKind"] = transportKind();
   return obj;
 }
 
@@ -1413,14 +1413,30 @@ void ExchangeNode::accept(
   visitor.visit(*this, context);
 }
 
+ExchangeNode::ExchangeNode(
+    const PlanNodeId& id,
+    RowTypePtr type,
+    ShuffleOptions shuffleOptions)
+    : PlanNode(id),
+      outputType_(std::move(type)),
+      shuffleOptions_(std::move(shuffleOptions)) {
+  VELOX_USER_CHECK(
+      shuffleOptions_.transportOptions.empty(),
+      "Exchange transport options must be empty: {}",
+      shuffleOptions_.transportOptions);
+}
+
 // static
 PlanNodePtr ExchangeNode::create(const folly::dynamic& obj, void* context) {
   return std::make_shared<ExchangeNode>(
       deserializePlanNodeId(obj),
       deserializeRowType(obj["outputType"]),
-      obj["serdeKind"].asString(),
-      obj.getDefault("transportKind", std::string{TransportKind::kInMemory})
-          .asString());
+      ShuffleOptions{
+          .transportKind =
+              obj.getDefault(
+                     "transportKind", std::string{TransportKind::kInMemory})
+                  .asString(),
+          .serdeKind = obj["serdeKind"].asString()});
 }
 
 UnnestNode::UnnestNode(
@@ -3564,9 +3580,8 @@ MergeExchangeNode::MergeExchangeNode(
     const RowTypePtr& type,
     const std::vector<FieldAccessTypedExprPtr>& sortingKeys,
     const std::vector<SortOrder>& sortingOrders,
-    std::string serdeKind,
-    std::string transportKind)
-    : ExchangeNode(id, type, std::move(serdeKind), std::move(transportKind)),
+    ShuffleOptions shuffleOptions)
+    : ExchangeNode(id, type, std::move(shuffleOptions)),
       sortingKeys_(sortingKeys),
       sortingOrders_(sortingOrders) {}
 
@@ -3609,8 +3624,7 @@ PlanNodePtr MergeExchangeNode::create(
       outputType,
       sortingKeys,
       sortingOrders,
-      serdeKind,
-      transportKind);
+      ShuffleOptions{.transportKind = transportKind, .serdeKind = serdeKind});
 }
 
 void LocalPartitionNode::addDetails(std::stringstream& stream) const {
@@ -3674,9 +3688,7 @@ PartitionedOutputNode::PartitionedOutputNode(
     bool replicateNullsAndAny,
     PartitionFunctionSpecPtr partitionFunctionSpec,
     RowTypePtr outputType,
-    std::string serdeKind,
-    std::string transportKind,
-    std::string transportOptions,
+    ShuffleOptions shuffleOptions,
     PlanNodePtr source)
     : PlanNode(id),
       kind_(kind),
@@ -3685,9 +3697,7 @@ PartitionedOutputNode::PartitionedOutputNode(
       numPartitions_(numPartitions),
       replicateNullsAndAny_(replicateNullsAndAny),
       partitionFunctionSpec_(std::move(partitionFunctionSpec)),
-      serdeKind_(std::move(serdeKind)),
-      transportKind_(std::move(transportKind)),
-      transportOptions_(std::move(transportOptions)),
+      shuffleOptions_(std::move(shuffleOptions)),
       outputType_(std::move(outputType)) {
   VELOX_USER_CHECK_GT(numPartitions_, 0);
   if (numPartitions_ == 1) {
@@ -3712,8 +3722,7 @@ std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::broadcast(
     const PlanNodeId& id,
     int numPartitions,
     RowTypePtr outputType,
-    std::string serdeKind,
-    std::string transportKind,
+    ShuffleOptions shuffleOptions,
     PlanNodePtr source) {
   std::vector<TypedExprPtr> noKeys;
   return std::make_shared<PartitionedOutputNode>(
@@ -3724,8 +3733,7 @@ std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::broadcast(
       false,
       std::make_shared<GatherPartitionFunctionSpec>(),
       std::move(outputType),
-      serdeKind,
-      std::move(transportKind),
+      std::move(shuffleOptions),
       std::move(source));
 }
 
@@ -3733,8 +3741,7 @@ std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::broadcast(
 std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::arbitrary(
     const PlanNodeId& id,
     RowTypePtr outputType,
-    std::string serdeKind,
-    std::string transportKind,
+    ShuffleOptions shuffleOptions,
     PlanNodePtr source) {
   std::vector<TypedExprPtr> noKeys;
   return std::make_shared<PartitionedOutputNode>(
@@ -3745,8 +3752,7 @@ std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::arbitrary(
       false,
       std::make_shared<GatherPartitionFunctionSpec>(),
       std::move(outputType),
-      serdeKind,
-      std::move(transportKind),
+      std::move(shuffleOptions),
       std::move(source));
 }
 
@@ -3754,8 +3760,7 @@ std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::arbitrary(
 std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::single(
     const PlanNodeId& id,
     RowTypePtr outputType,
-    std::string serdeKind,
-    std::string transportKind,
+    ShuffleOptions shuffleOptions,
     PlanNodePtr source) {
   std::vector<TypedExprPtr> noKeys;
   return std::make_shared<PartitionedOutputNode>(
@@ -3766,8 +3771,7 @@ std::shared_ptr<PartitionedOutputNode> PartitionedOutputNode::single(
       false,
       std::make_shared<GatherPartitionFunctionSpec>(),
       std::move(outputType),
-      serdeKind,
-      std::move(transportKind),
+      std::move(shuffleOptions),
       std::move(source));
 }
 
@@ -3828,8 +3832,8 @@ void PartitionedOutputNode::addDetails(std::stringstream& stream) const {
   }
 
   stream << " ";
-  addVectorSerdeKind(serdeKind_, stream);
-  stream << " " << transportKind_;
+  addVectorSerdeKind(serdeKind(), stream);
+  stream << " " << transportKind();
 }
 
 folly::dynamic PartitionedOutputNode::serialize() const {
@@ -3839,9 +3843,9 @@ folly::dynamic PartitionedOutputNode::serialize() const {
   obj["keys"] = ISerializable::serialize(keys_);
   obj["replicateNullsAndAny"] = replicateNullsAndAny_;
   obj["partitionFunctionSpec"] = partitionFunctionSpec_->serialize();
-  obj["serdeKind"] = serdeKind_;
-  obj["transportKind"] = transportKind_;
-  obj["transportOptions"] = transportOptions_;
+  obj["serdeKind"] = serdeKind();
+  obj["transportKind"] = transportKind();
+  obj["transportOptions"] = transportOptions();
   obj["outputType"] = outputType_->serialize();
   return obj;
 }
@@ -3865,10 +3869,13 @@ PlanNodePtr PartitionedOutputNode::create(
       ISerializable::deserialize<PartitionFunctionSpec>(
           obj["partitionFunctionSpec"], context),
       deserializeRowType(obj["outputType"]),
-      obj["serdeKind"].asString(),
-      obj.getDefault("transportKind", std::string{TransportKind::kInMemory})
-          .asString(),
-      obj.getDefault("transportOptions", "").asString(),
+      ShuffleOptions{
+          .transportKind =
+              obj.getDefault(
+                     "transportKind", std::string{TransportKind::kInMemory})
+                  .asString(),
+          .transportOptions = obj.getDefault("transportOptions", "").asString(),
+          .serdeKind = obj["serdeKind"].asString()},
       deserializeSingleSource(obj, context));
 }
 

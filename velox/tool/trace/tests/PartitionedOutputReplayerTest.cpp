@@ -91,13 +91,13 @@ class PartitionedOutputReplayerTest
       uint32_t numPartitions,
       std::string& capturedPlanNodeId) {
     VELOX_CHECK(capturedPlanNodeId.empty());
-    auto plan =
-        PlanBuilder()
-            .values(inputs, false)
-            .partitionedOutput(
-                partitionKeys, numPartitions, false, outputLayout, GetParam())
-            .capturePlanNodeId(capturedPlanNodeId)
-            .planNode();
+    auto plan = PlanBuilder()
+                    .setShuffleOptions({.serdeKind = GetParam()})
+                    .values(inputs, false)
+                    .partitionedOutput(
+                        partitionKeys, numPartitions, false, outputLayout)
+                    .capturePlanNodeId(capturedPlanNodeId)
+                    .planNode();
     auto task = Task::create(
         taskId,
         core::PlanFragment{plan},

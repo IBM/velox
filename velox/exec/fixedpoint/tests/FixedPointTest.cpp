@@ -282,10 +282,10 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
         {builder.newPlan()
              .stateSource("values", schema)
              .singleAggregation({}, {std::string(partial)})
-             .partitionedOutput({}, 1)
+             .gather()
              .planNode()},
         builder.newPlan()
-            .exchange(ROW("a0", BIGINT()), "Presto")
+            .exchange(ROW("a0", BIGINT()))
             .singleAggregation({}, {"sum(a0) AS total"})
             .project({std::string(condition)})
             .planNode(),
@@ -347,7 +347,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
                 "values",
                 schema,
                 builder.newPlan()
-                    .exchange(schema, "Presto")
+                    .exchange(schema)
                     .capturePlanNodeId(exchangeId)
                     .planNode()),
             builder.newPlan().stateSource("values", schema),
@@ -496,7 +496,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
   // Starts an upstream task of one row, in a query of its own.
   exec::TaskPtr startOneRowUpstream() {
     return startUpstreamTask(
-        PlanBuilder().values({makeKeyValueRow(0, 0)}).partitionedOutput({}, 1),
+        PlanBuilder().values({makeKeyValueRow(0, 0)}).gather(),
         core::QueryCtx::create(cpuExecutor_.get()));
   }
 
@@ -653,7 +653,10 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
     }
     const auto outputType = node->outputType();
     core::PlanFragment fragment{core::PartitionedOutputNode::single(
-        "worker-output", outputType, "Presto", std::move(node))};
+        "worker-output",
+        outputType,
+        core::ShuffleOptions{.serdeKind = "Presto"},
+        std::move(node))};
     fragment.taskUniqueId = destination;
     auto task = exec::Task::create(
         workerTaskId(queryCtx->queryId(), destination),
@@ -670,7 +673,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
     core::PlanNodeId exchangeId;
     auto reader = TaskCursor::create({
         .planNode = PlanBuilder()
-                        .exchange(outputType, "Presto")
+                        .exchange(outputType)
                         .capturePlanNodeId(exchangeId)
                         .planNode(),
         .queryCtx = queryCtx,
@@ -1525,9 +1528,9 @@ TEST_F(FixedPointTest, serialModeRejectsShuffle) {
                           builder.newPlan().values(seed).planNode())},
                       {builder.newPlan()
                            .stateSource("frontier", schema)
-                           .partitionedOutput({}, 1)
+                           .gather()
                            .planNode(),
-                       builder.newPlan().exchange(schema, "Presto").planNode()},
+                       builder.newPlan().exchange(schema).planNode()},
                       ConvergenceConfig::withMaxIterations(3),
                       /*outputStateEntry=*/"frontier")
                   .planNode()},
@@ -1576,12 +1579,12 @@ TEST_F(FixedPointTest, shuffleBetweenSubplans) {
                    // (producer task).
                    builder.newPlan()
                        .stateSource("frontier", schema)
-                       .partitionedOutput({}, 1)
+                       .gather()
                        .planNode(),
                    // Plan 1: receive via exchange, halve values, write back
                    // (consumer task).
                    builder.newPlan()
-                       .exchange(schema, "Presto")
+                       .exchange(schema)
                        .project({"id", "val / 2 AS val"})
                        .planNode()},
                   ConvergenceConfig::converging(
@@ -1630,19 +1633,19 @@ TEST_F(FixedPointTest, shuffleDuringIteration) {
                   {// Plan 0: gather the frontier (producer).
                    builder.newPlan()
                        .stateSource("frontier", schema)
-                       .partitionedOutput({}, 1)
+                       .gather()
                        .planNode(),
                    // Plan 1: receive, halve, gather again (consumer +
                    // producer).
                    builder.newPlan()
-                       .exchange(schema, "Presto")
+                       .exchange(schema)
                        .project({"id", "val / 2 AS val"})
-                       .partitionedOutput({}, 1)
+                       .gather()
                        .planNode(),
                    // Plan 2: receive, halve again, write the frontier back
                    // (consumer).
                    builder.newPlan()
-                       .exchange(schema, "Presto")
+                       .exchange(schema)
                        .project({"id", "val / 2 AS val"})
                        .planNode()},
                   ConvergenceConfig::converging(
@@ -1709,7 +1712,7 @@ TEST_F(FixedPointTest, shuffleByKey) {
                            .partitionedOutput({"key"}, 2)
                            .planNode(),
                        builder.newPlan()
-                           .exchange(schema, "Presto")
+                           .exchange(schema)
                            .singleAggregation({"key"}, {"sum(val)"})
                            .project({"key", "a0 AS val"})
                            .planNode()},
@@ -1759,7 +1762,7 @@ TEST_F(FixedPointTest, convergenceTwoWorkers) {
                        std::make_shared<ModuloPartitionFunctionSpec>())
                    .planNode(),
                builder.newPlan()
-                   .exchange(schema, "Presto")
+                   .exchange(schema)
                    .singleAggregation({"key"}, {"sum(val)"})
                    .project({"key", "a0 / 2 AS val"})
                    .planNode()},
@@ -1823,7 +1826,7 @@ TEST_F(FixedPointTest, allReduceOverReplicatedState) {
                        // Sums every peer's contribution: the same total on
                        // every worker.
                        builder.newPlan()
-                           .exchange(schema, "Presto")
+                           .exchange(schema)
                            .singleAggregation({}, {"sum(val)"})
                            .project({"CAST(0 AS BIGINT) AS key", "a0 AS val"})
                            .planNode()},
@@ -1880,11 +1883,11 @@ TEST_F(FixedPointTest, shuffleThenBroadcast) {
                    .planNode(),
                // On each key's owner: sums every worker's row for the key.
                builder.newPlan()
-                   .exchange(schema, "Presto")
+                   .exchange(schema)
                    .singleAggregation({"key"}, {"sum(val) AS val"})
                    .partitionedOutputBroadcast()
                    .planNode(),
-               builder.newPlan().exchange(schema, "Presto").planNode()},
+               builder.newPlan().exchange(schema).planNode()},
               ConvergenceConfig::converging(
                   builder.newPlan()
                       .stateSource("totals", schema)
@@ -1936,7 +1939,7 @@ TEST_F(FixedPointTest, fixedStageOnSomeWorkers) {
                            .partitionedOutput({"key"}, 2)
                            .planNode(),
                        builder.newPlan()
-                           .exchange(schema, "Presto")
+                           .exchange(schema)
                            .singleAggregation({"key"}, {"sum(val) AS val"})
                            .partitionedOutput(
                                {"key"},
@@ -1944,7 +1947,7 @@ TEST_F(FixedPointTest, fixedStageOnSomeWorkers) {
                                /*replicateNullsAndAny=*/false,
                                std::make_shared<ModuloPartitionFunctionSpec>())
                            .planNode(),
-                       builder.newPlan().exchange(schema, "Presto").planNode()},
+                       builder.newPlan().exchange(schema).planNode()},
                       ConvergenceConfig::withMaxIterations(1),
                       /*outputStateEntry=*/"values")
                   .planNode();
@@ -2002,7 +2005,7 @@ TEST_F(FixedPointTest, assignUniqueIdInBody) {
                    .partitionedOutput({"key"}, kNumWorkers)
                    .planNode(),
                builder.newPlan()
-                   .exchange(schema, "Presto")
+                   .exchange(schema)
                    .assignUniqueId("id")
                    .project({"key", "id AS val"})
                    .planNode()},
@@ -2052,11 +2055,11 @@ TEST_F(FixedPointTest, bodyFragments) {
   auto partialTotals = builder.newPlan()
                            .stateSource("values", schema)
                            .singleAggregation({}, {"sum(val) AS total"})
-                           .partitionedOutput({}, 1)
+                           .gather()
                            .planNode();
   core::PlanNodeId partialsExchange;
   auto total = builder.newPlan()
-                   .exchange(ROW("total", BIGINT()), "Presto")
+                   .exchange(ROW("total", BIGINT()))
                    .capturePlanNodeId(partialsExchange)
                    .singleAggregation({}, {"sum(total) AS total"})
                    .partitionedOutputBroadcast()
@@ -2064,11 +2067,11 @@ TEST_F(FixedPointTest, bodyFragments) {
   core::PlanNodeId neighborsExchange;
   core::PlanNodeId totalExchange;
   auto newValues = builder.newPlan()
-                       .exchange(schema, "Presto")
+                       .exchange(schema)
                        .capturePlanNodeId(neighborsExchange)
                        .nestedLoopJoin(
                            builder.newPlan()
-                               .exchange(ROW("total", BIGINT()), "Presto")
+                               .exchange(ROW("total", BIGINT()))
                                .capturePlanNodeId(totalExchange)
                                .planNode(),
                            {"key", "val", "total"})
@@ -2176,12 +2179,12 @@ TEST_F(FixedPointTest, verdictEndsBeforePeerProducer) {
                           {
                               builder.newPlan()
                                   .stateSource("values", schema)
-                                  .partitionedOutput({}, 1)
+                                  .gather()
                                   .capturePlanNodeId(gatherId)
                                   .planNode(),
                           },
                           builder.newPlan()
-                              .exchange(schema, "Presto")
+                              .exchange(schema)
                               .limit(0, 1, false)
                               .project({"true AS converged"})
                               .planNode(),
@@ -2250,11 +2253,11 @@ TEST_F(FixedPointTest, verdictRequestOrder) {
                           {
                               builder.newPlan()
                                   .stateSource("values", schema)
-                                  .partitionedOutput({}, 1)
+                                  .gather()
                                   .planNode(),
                           },
                           builder.newPlan()
-                              .exchange(schema, "Presto")
+                              .exchange(schema)
                               .singleAggregation({}, {"max(val) AS m"})
                               .project({"m >= 2 AS converged"})
                               .planNode(),
@@ -2349,11 +2352,11 @@ core::PlanNodePtr firstUnconvergedRowPlan() {
                       .stateSource("values", schema)
                       .filter("val < 5")
                       .limit(0, 1, /*isPartial=*/true)
-                      .partitionedOutput({}, 1)
+                      .gather()
                       .planNode(),
               },
               builder.newPlan()
-                  .exchange(schema, "Presto")
+                  .exchange(schema)
                   .limit(0, 1, /*isPartial=*/false)
                   .singleAggregation({}, {"count(1) AS n"})
                   .project({"n = 0 AS converged"})
@@ -2424,22 +2427,22 @@ TEST_F(FixedPointTest, convergenceFragments) {
   auto totals = builder.newPlan()
                     .stateSource("values", schema)
                     .singleAggregation({}, {"sum(val) AS total"})
-                    .partitionedOutput({}, 1)
+                    .gather()
                     .planNode();
   auto counts = builder.newPlan()
                     .stateSource("values", schema)
                     .singleAggregation({}, {"count(1) AS n"})
-                    .partitionedOutput({}, 1)
+                    .gather()
                     .planNode();
   core::PlanNodeId totalsExchange;
   core::PlanNodeId countsExchange;
   auto verdict = builder.newPlan()
-                     .exchange(ROW("total", BIGINT()), "Presto")
+                     .exchange(ROW("total", BIGINT()))
                      .capturePlanNodeId(totalsExchange)
                      .singleAggregation({}, {"sum(total) AS total"})
                      .nestedLoopJoin(
                          builder.newPlan()
-                             .exchange(ROW("n", BIGINT()), "Presto")
+                             .exchange(ROW("n", BIGINT()))
                              .capturePlanNodeId(countsExchange)
                              .singleAggregation({}, {"sum(n) AS n"})
                              .planNode(),
@@ -2501,10 +2504,10 @@ TEST_F(FixedPointTest, nestedInVerdict) {
                        ConvergenceConfig::globalVerdict(
                            {builder.newPlan()
                                 .stateSource("inner", schema)
-                                .partitionedOutput({}, 1)
+                                .gather()
                                 .planNode()},
                            builder.newPlan()
-                               .exchange(schema, "Presto")
+                               .exchange(schema)
                                .project({"val >= 3 AS converged"})
                                .planNode(),
                            /*maxIterations=*/100))
@@ -2522,10 +2525,10 @@ TEST_F(FixedPointTest, nestedInVerdict) {
                   {builder.newPlan()
                        .stateSource("values", schema)
                        .singleAggregation({}, {"sum(val)"})
-                       .partitionedOutput({}, 1)
+                       .gather()
                        .planNode()},
                   builder.newPlan()
-                      .exchange(ROW("a0", BIGINT()), "Presto")
+                      .exchange(ROW("a0", BIGINT()))
                       .singleAggregation({}, {"sum(a0) AS total"})
                       .nestedLoopJoin(inner, {"total", "val"})
                       .project({"total >= 16 AND val = 3"})
@@ -2551,23 +2554,22 @@ TEST_F(FixedPointTest, nestedShuffleInVerdict) {
   auto schema = ROW({"key", "val"}, BIGINT());
 
   PlanBuilder builder;
-  auto inner =
-      builder.newPlan()
-          .fixedPoint(
-              {std::make_shared<VectorStateDeclaration>(
-                  "inner",
-                  schema,
-                  builder.newPlan()
-                      .values({makeKeyValueRow(0, 0)})
-                      .planNode())},
-              {builder.newPlan()
-                   .stateSource("inner", schema)
-                   .partitionedOutput({"key"}, 2)
-                   .planNode(),
-               builder.newPlan().exchange(schema, "Presto").planNode()},
-              ConvergenceConfig::withMaxIterations(3),
-              /*outputStateEntry=*/"inner")
-          .planNode();
+  auto inner = builder.newPlan()
+                   .fixedPoint(
+                       {std::make_shared<VectorStateDeclaration>(
+                           "inner",
+                           schema,
+                           builder.newPlan()
+                               .values({makeKeyValueRow(0, 0)})
+                               .planNode())},
+                       {builder.newPlan()
+                            .stateSource("inner", schema)
+                            .partitionedOutput({"key"}, 2)
+                            .planNode(),
+                        builder.newPlan().exchange(schema).planNode()},
+                       ConvergenceConfig::withMaxIterations(3),
+                       /*outputStateEntry=*/"inner")
+                   .planNode();
 
   VELOX_ASSERT_THROW(
       builder.newPlan().fixedPoint(
@@ -2578,10 +2580,10 @@ TEST_F(FixedPointTest, nestedShuffleInVerdict) {
               {builder.newPlan()
                    .stateSource("values", schema)
                    .singleAggregation({}, {"sum(val)"})
-                   .partitionedOutput({}, 1)
+                   .gather()
                    .planNode()},
               builder.newPlan()
-                  .exchange(ROW("a0", BIGINT()), "Presto")
+                  .exchange(ROW("a0", BIGINT()))
                   .nestedLoopJoin(inner, {"a0", "val"})
                   .project({"a0 >= val"})
                   .planNode(),
@@ -2622,7 +2624,7 @@ TEST_F(FixedPointTest, shuffleInBodyAndConvergence) {
                           std::make_shared<ModuloPartitionFunctionSpec>())
                       .planNode(),
                   builder.newPlan()
-                      .exchange(schema, "Presto")
+                      .exchange(schema)
                       .singleAggregation({"key"}, {"sum(val)"})
                       .project({"key", "a0 / 2 AS val"})
                       .planNode(),
@@ -2672,7 +2674,7 @@ TEST_F(FixedPointTest, walkAcrossWorkers) {
                           /*replicateNullsAndAny=*/false,
                           std::make_shared<ModuloPartitionFunctionSpec>())
                       .planNode(),
-                  builder.newPlan().exchange(schema, "Presto").planNode(),
+                  builder.newPlan().exchange(schema).planNode(),
               },
               sumVerdict(builder, schema, "count(*)", "total = 0"),
               /*outputStateEntry=*/"values")
@@ -2726,10 +2728,10 @@ TEST_F(FixedPointTest, verdictFailures) {
           {builder.newPlan()
                .stateSource("values", schema)
                .singleAggregation({}, {"sum(val)"})
-               .partitionedOutput({}, 1)
+               .gather()
                .planNode()},
           builder.newPlan()
-              .exchange(ROW("a0", BIGINT()), "Presto")
+              .exchange(ROW("a0", BIGINT()))
               .filter("a0 < 0")
               .project({"a0 >= 0"})
               .planNode(),
@@ -2994,7 +2996,7 @@ TEST_F(FixedPointTest, kMeansTwoWorkers) {
                   // each worker -- then install the new centroids, keeping the
                   // old one where a slot drew no points anywhere.
                   builder.newPlan()
-                      .exchange(shuffleType, "Presto")
+                      .exchange(shuffleType)
                       .singleAggregation(
                           {"slot"},
                           {"sum(sx) AS gsx",
@@ -3087,29 +3089,28 @@ TEST_F(FixedPointTest, initialPlanReceivesShuffle) {
   // local seed.
   PlanBuilder builder;
   // No convergence plan: the loop runs a few iterations of peer shuffle.
-  auto plan =
-      builder.newPlan()
-          .fixedPoint(
-              {std::make_shared<VectorStateDeclaration>(
-                  "values",
-                  schema,
-                  // Initial plan: receive this worker's shard via
-                  // shuffle from the upstream.
-                  builder.newPlan().exchange(schema, "Presto").planNode())},
-              {// Body: shuffle by key among peers and sum each key (as
-               // in shuffleByKey).
-               builder.newPlan()
-                   .stateSource("values", schema)
-                   .partitionedOutput({"key"}, 2)
-                   .planNode(),
-               builder.newPlan()
-                   .exchange(schema, "Presto")
-                   .singleAggregation({"key"}, {"sum(val)"})
-                   .project({"key", "a0 AS val"})
-                   .planNode()},
-              ConvergenceConfig::withMaxIterations(3),
-              /*outputStateEntry=*/"values")
-          .planNode();
+  auto plan = builder.newPlan()
+                  .fixedPoint(
+                      {std::make_shared<VectorStateDeclaration>(
+                          "values",
+                          schema,
+                          // Initial plan: receive this worker's shard via
+                          // shuffle from the upstream.
+                          builder.newPlan().exchange(schema).planNode())},
+                      {// Body: shuffle by key among peers and sum each key (as
+                       // in shuffleByKey).
+                       builder.newPlan()
+                           .stateSource("values", schema)
+                           .partitionedOutput({"key"}, 2)
+                           .planNode(),
+                       builder.newPlan()
+                           .exchange(schema)
+                           .singleAggregation({"key"}, {"sum(val)"})
+                           .project({"key", "a0 AS val"})
+                           .planNode()},
+                      ConvergenceConfig::withMaxIterations(3),
+                      /*outputStateEntry=*/"values")
+                  .planNode();
 
   // The upstream delivers the seed; the by-key peer shuffle sums each key:
   // key 0 -> 1+2 = 3, key 1 -> 10+20 = 30, regardless of the upstream's split.
@@ -3142,8 +3143,8 @@ TEST_F(FixedPointTest, upstreamSplits) {
             makeFlatVector<int64_t>({i}),
             makeFlatVector<int64_t>({10 * i}),
         });
-    upstreams.push_back(startUpstreamTask(
-        PlanBuilder().values(part).partitionedOutput({}, 1), queryCtx));
+    upstreams.push_back(
+        startUpstreamTask(PlanBuilder().values(part).gather(), queryCtx));
   }
 
   core::PlanNodeId exchangeId;
@@ -3185,7 +3186,7 @@ TEST_F(FixedPointTest, partitionedOutputAboveLoop) {
                   .stateSource("values", schema)
                   .project({"key", "val + 1 AS val"}),
               ConvergenceConfig::withMaxIterations(2))
-          .partitionedOutput({}, 1)
+          .gather()
           .planNode();
 
   auto task = makeTask(plan, exec::Task::ExecutionMode::kParallel, "output");
@@ -3197,7 +3198,7 @@ TEST_F(FixedPointTest, partitionedOutputAboveLoop) {
           makeFlatVector<int64_t>({0, 1}),
           makeFlatVector<int64_t>({2, 12}),
       });
-  AssertQueryBuilder(PlanBuilder().exchange(schema, "Presto").planNode())
+  AssertQueryBuilder(PlanBuilder().exchange(schema).planNode())
       .split(remoteSplit(task))
       .assertResults(expected);
 
@@ -3230,7 +3231,7 @@ TEST_F(FixedPointTest, independentTasks) {
                           "values",
                           schema,
                           builder.newPlan()
-                              .exchange(schema, "Presto")
+                              .exchange(schema)
                               .capturePlanNodeId(exchangeId)
                               .planNode()),
                       builder.newPlan()
@@ -3311,7 +3312,7 @@ TEST_F(FixedPointTest, initialPlanTableScan) {
                            .partitionedOutput({"key"}, 2)
                            .planNode(),
                        builder.newPlan()
-                           .exchange(schema, "Presto")
+                           .exchange(schema)
                            .singleAggregation({"key"}, {"sum(val)"})
                            .project({"key", "a0 AS val"})
                            .planNode()},
@@ -3433,48 +3434,47 @@ TEST_F(FixedPointTest, initialPlanMixesExchangeAndScan) {
 
   core::PlanNodeId stepsScanId;
   PlanBuilder builder;
-  auto plan = builder.newPlan()
-                  .fixedPoint(
-                      {
-                          std::make_shared<VectorStateDeclaration>(
-                              "values",
-                              valuesSchema,
-                              builder.newPlan()
-                                  .exchange(valuesSchema, "Presto")
-                                  .planNode()),
-                          std::make_shared<VectorStateDeclaration>(
-                              "steps",
-                              stepsSchema,
-                              builder.newPlan()
-                                  .tableScan(stepsSchema)
-                                  .capturePlanNodeId(stepsScanId)
-                                  .planNode()),
-                      },
-                      {
+  auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              {
+                  std::make_shared<VectorStateDeclaration>(
+                      "values",
+                      valuesSchema,
+                      builder.newPlan().exchange(valuesSchema).planNode()),
+                  std::make_shared<VectorStateDeclaration>(
+                      "steps",
+                      stepsSchema,
+                      builder.newPlan()
+                          .tableScan(stepsSchema)
+                          .capturePlanNodeId(stepsScanId)
+                          .planNode()),
+              },
+              {
+                  builder.newPlan()
+                      .stateSource("values", valuesSchema)
+                      .partitionedOutput(
+                          {"key"},
+                          2,
+                          /*replicateNullsAndAny=*/false,
+                          moduloSpec)
+                      .planNode(),
+                  builder.newPlan()
+                      .exchange(valuesSchema)
+                      .singleAggregation({"key"}, {"sum(val)"})
+                      .project({"key", "a0 AS val"})
+                      .hashJoin(
+                          "key = skey",
                           builder.newPlan()
-                              .stateSource("values", valuesSchema)
-                              .partitionedOutput(
-                                  {"key"},
-                                  2,
-                                  /*replicateNullsAndAny=*/false,
-                                  moduloSpec)
+                              .stateSource("steps", stepsSchema)
                               .planNode(),
-                          builder.newPlan()
-                              .exchange(valuesSchema, "Presto")
-                              .singleAggregation({"key"}, {"sum(val)"})
-                              .project({"key", "a0 AS val"})
-                              .hashJoin(
-                                  "key = skey",
-                                  builder.newPlan()
-                                      .stateSource("steps", stepsSchema)
-                                      .planNode(),
-                                  {"key", "val", "delta"})
-                              .project({"key", "val + delta AS val"})
-                              .planNode(),
-                      },
-                      ConvergenceConfig::withMaxIterations(1),
-                      /*outputStateEntry=*/"values")
-                  .planNode();
+                          {"key", "val", "delta"})
+                      .project({"key", "val + delta AS val"})
+                      .planNode(),
+              },
+              ConvergenceConfig::withMaxIterations(1),
+              /*outputStateEntry=*/"values")
+          .planNode();
 
   // key 0: 1+2 = 3, plus its step 100 -> 103.  key 1: 10+20 = 30, plus 200.
   std::vector<std::pair<int64_t, int64_t>> expected{
@@ -3585,9 +3585,9 @@ TEST_F(FixedPointTest, chainSharesIterationDrivers) {
                       builder.newPlan()
                           .stateSource("values", schema)
                           .partialAggregation({"key"}, {"count(1) AS val"})
-                          .partitionedOutput({}, 1)
+                          .gather()
                           .planNode(),
-                      builder.newPlan().exchange(schema, "Presto").planNode()},
+                      builder.newPlan().exchange(schema).planNode()},
                   ConvergenceConfig::withMaxIterations(1),
                   /*outputStateEntry=*/"values")
               .planNode(),
@@ -4049,9 +4049,9 @@ TEST_F(FixedPointTest, stageDrivers) {
               std::vector<core::PlanNodePtr>{
                   builder.newPlan()
                       .stateSource("values", schema)
-                      .partitionedOutput({}, 1)
+                      .gather()
                       .planNode(),
-                  builder.newPlan().exchange(schema, "Presto").planNode()},
+                  builder.newPlan().exchange(schema).planNode()},
               ConvergenceConfig::withMaxIterations(1),
               /*outputStateEntry=*/"values")
           .capturePlanNode(fixedPoint)
@@ -4395,10 +4395,10 @@ DEBUG_ONLY_TEST_F(FixedPointTest, failedBodyPlanStopsChainFirst) {
               std::vector<core::PlanNodePtr>{
                   builder.newPlan()
                       .stateSource("frontier", schema)
-                      .partitionedOutput({}, 1)
+                      .gather()
                       .planNode(),
                   builder.newPlan()
-                      .exchange(schema, "Presto")
+                      .exchange(schema)
                       .project({"id", "val"})
                       .planNode()},
               ConvergenceConfig::withMaxIterations(1),
@@ -4606,7 +4606,7 @@ TEST_F(FixedPointTest, abortReleasesTask) {
                            .stateSource("values", schema)
                            .partitionedOutput({"key"}, 2)
                            .planNode(),
-                       builder.newPlan().exchange(schema, "Presto").planNode()},
+                       builder.newPlan().exchange(schema).planNode()},
                       ConvergenceConfig::withMaxIterations(3),
                       /*outputStateEntry=*/"values")
                   .planNode();
@@ -4759,7 +4759,7 @@ TEST_F(FixedPointTest, failedLoopReleasesProducer) {
                    "values",
                    schema,
                    builder.newPlan()
-                       .exchange(schema, "Presto")
+                       .exchange(schema)
                        .capturePlanNodeId(exchangeId)
                        .planNode())},
               {builder.newPlan().stateSource("values", schema).planNode()},
@@ -4820,7 +4820,7 @@ DEBUG_ONLY_TEST_F(FixedPointTest, splitForEndedConsumerReleasesProducer) {
                           "values",
                           schema,
                           builder.newPlan()
-                              .exchange(schema, "Presto")
+                              .exchange(schema)
                               .capturePlanNodeId(exchangeId)
                               .limit(0, 1, false)
                               .planNode()),
@@ -4954,9 +4954,9 @@ TEST_F(FixedPointTest, fixedPointSplit) {
                 std::vector<core::PlanNodePtr>{
                     builder.newPlan()
                         .stateSource("values", schema)
-                        .partitionedOutput({}, 1)
+                        .gather()
                         .planNode(),
-                    builder.newPlan().exchange(schema, "Presto").planNode()},
+                    builder.newPlan().exchange(schema).planNode()},
                 ConvergenceConfig::withMaxIterations(1),
                 /*outputStateEntry=*/"values")
             .planNode();
@@ -5452,7 +5452,7 @@ TEST_F(FixedPointTest, nestedInnerShuffle) {
                        std::make_shared<ModuloPartitionFunctionSpec>())
                    .planNode(),
                builder.newPlan()
-                   .exchange(innerSchema, "Presto")
+                   .exchange(innerSchema)
                    .singleAggregation({"ikey"}, {"sum(ival)"})
                    .project({"ikey", "a0 + 1 AS ival"})
                    .planNode()},
@@ -5531,7 +5531,7 @@ TEST_F(FixedPointTest, nestedShuffleInInitialPlan) {
                      std::make_shared<ModuloPartitionFunctionSpec>())
                  .planNode(),
              builder.newPlan()
-                 .exchange(schema, "Presto")
+                 .exchange(schema)
                  .singleAggregation({"key"}, {"sum(val)"})
                  .project({"key", "a0 + 1 AS val"})
                  .planNode()},
@@ -5658,7 +5658,7 @@ TEST_F(FixedPointTest, nestedOuterAndInnerShuffle) {
                        moduloSpec)
                    .planNode(),
                builder.newPlan()
-                   .exchange(innerSchema, "Presto")
+                   .exchange(innerSchema)
                    .singleAggregation({"ikey"}, {"sum(ival)"})
                    .project({"ikey", "a0 + 1 AS ival"})
                    .planNode()},
@@ -5695,7 +5695,7 @@ TEST_F(FixedPointTest, nestedOuterAndInnerShuffle) {
                        moduloSpec)
                    .planNode(),
                builder.newPlan()
-                   .exchange(outerSchema, "Presto")
+                   .exchange(outerSchema)
                    .singleAggregation({"key"}, {"sum(val)"})
                    .project({"key", "a0 AS val"})
                    .planNode()},
@@ -5759,7 +5759,7 @@ TEST_F(FixedPointTest, nestedInConsumerPlan) {
                        moduloSpec)
                    .planNode(),
                builder.newPlan()
-                   .exchange(innerSchema, "Presto")
+                   .exchange(innerSchema)
                    .singleAggregation({"ikey"}, {"sum(ival)"})
                    .project({"ikey", "a0 + 1 AS ival"})
                    .planNode()},
@@ -5790,7 +5790,7 @@ TEST_F(FixedPointTest, nestedInConsumerPlan) {
                        moduloSpec)
                    .planNode(),
                builder.newPlan()
-                   .exchange(outerSchema, "Presto")
+                   .exchange(outerSchema)
                    .singleAggregation({"key"}, {"sum(val)"})
                    .project({"key", "a0 AS val"})
                    .hashJoin(
@@ -5876,10 +5876,8 @@ TEST_F(FixedPointTest, validatesPlanStructure) {
   // back, it does not shuffle).
   {
     VELOX_ASSERT_THROW(
-        makeNode({builder.newPlan()
-                      .stateSource("s", schema)
-                      .partitionedOutput({}, 1)
-                      .planNode()}),
+        makeNode(
+            {builder.newPlan().stateSource("s", schema).gather().planNode()}),
         "not shuffle through a PartitionedOutput");
   }
 
@@ -5892,7 +5890,7 @@ TEST_F(FixedPointTest, validatesPlanStructure) {
                  .stateSource("s", schema)
                  .project({"id", "val"})
                  .planNode(),
-             builder.newPlan().exchange(schema, "Presto").planNode()}),
+             builder.newPlan().exchange(schema).planNode()}),
         "Expected PartitionedOutputNode at root of producer stage: 1");
   }
 
@@ -5901,10 +5899,7 @@ TEST_F(FixedPointTest, validatesPlanStructure) {
   {
     VELOX_ASSERT_THROW(
         makeNode(
-            {builder.newPlan()
-                 .stateSource("s", schema)
-                 .partitionedOutput({}, 1)
-                 .planNode(),
+            {builder.newPlan().stateSource("s", schema).gather().planNode(),
              builder.newPlan()
                  .stateSource("s", schema)
                  .project({"id", "val"})
@@ -5991,7 +5986,7 @@ TEST_F(FixedPointTest, whenDeltaEmptyRejectsShuffle) {
                    .partitionedOutput({"id"}, 2)
                    .planNode(),
                builder.newPlan()
-                   .exchange(schema, "Presto")
+                   .exchange(schema)
                    .project({"id", "val / 2 AS val"})
                    .planNode()},
               ConvergenceConfig::whenDeltaEmpty(10),

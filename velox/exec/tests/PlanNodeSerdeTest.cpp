@@ -289,19 +289,19 @@ TEST_F(PlanNodeSerdeTest, exchange) {
   for (auto serdeKind :
        std::vector<std::string>{"Presto", "CompactRow", "UnsafeRow"}) {
     SCOPED_TRACE(fmt::format("serdeKind: {}", serdeKind));
-    auto plan = PlanBuilder()
-                    .exchange(
-                        ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-                        serdeKind)
-                    .planNode();
+    auto plan =
+        PlanBuilder()
+            .setShuffleOptions({.serdeKind = serdeKind})
+            .exchange(ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}))
+            .planNode();
     testSerde(plan);
 
     // Round-trips a non-default transport annotation on the node.
     plan = PlanBuilder()
-               .exchange(
-                   ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-                   serdeKind,
-                   std::string{core::TransportKind::kUcx})
+               .setShuffleOptions(
+                   {.transportKind = std::string{core::TransportKind::kUcx},
+                    .serdeKind = serdeKind})
+               .exchange(ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}))
                .planNode();
     testSerde(plan);
   }
@@ -310,12 +310,12 @@ TEST_F(PlanNodeSerdeTest, exchange) {
 TEST_F(PlanNodeSerdeTest, exchangeTransportKindDefaultsWhenMissing) {
   // Plans serialized before ExchangeNode carried a transport have no
   // 'transportKind' field; deserialization must default it to in-memory.
-  auto plan = PlanBuilder()
-                  .exchange(
-                      ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-                      "Presto",
-                      std::string{core::TransportKind::kUcx})
-                  .planNode();
+  auto plan =
+      PlanBuilder()
+          .setShuffleOptions(
+              {.transportKind = std::string{core::TransportKind::kUcx}})
+          .exchange(ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}))
+          .planNode();
 
   auto serialized = plan->serialize();
   ASSERT_EQ(serialized.count("transportKind"), 1);
@@ -333,11 +333,11 @@ TEST_F(PlanNodeSerdeTest, exchangeTransportKindDefaultsWhenMissing) {
 
 TEST_F(PlanNodeSerdeTest, mergeExchangeTransportKindDefaultsWhenMissing) {
   auto plan = PlanBuilder()
+                  .setShuffleOptions(
+                      {.transportKind = std::string{core::TransportKind::kUcx}})
                   .mergeExchange(
                       ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-                      {"a DESC", "b NULLS FIRST"},
-                      "Presto",
-                      std::string{core::TransportKind::kUcx})
+                      {"a DESC", "b NULLS FIRST"})
                   .planNode();
 
   auto serialized = plan->serialize();
@@ -352,34 +352,6 @@ TEST_F(PlanNodeSerdeTest, mergeExchangeTransportKindDefaultsWhenMissing) {
   ASSERT_EQ(
       mergeExchangeNode->transportKind(),
       std::string{core::TransportKind::kInMemory});
-}
-
-TEST_F(PlanNodeSerdeTest, exchangeTransportKindDefaultsInLegacyConstructor) {
-  // The pre-existing constructor, kept for source compatibility with callers
-  // built before ExchangeNode carried a transport, must keep defaulting to
-  // in-memory.
-  const core::ExchangeNode node(
-      "exchangeNodeId",
-      ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-      "Presto");
-  ASSERT_EQ(node.transportKind(), std::string{core::TransportKind::kInMemory});
-}
-
-TEST_F(
-    PlanNodeSerdeTest,
-    mergeExchangeTransportKindDefaultsInLegacyConstructor) {
-  const std::vector<core::FieldAccessTypedExprPtr> sortingKeys = {
-      std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "a")};
-  const std::vector<core::SortOrder> sortingOrders = {
-      core::SortOrder(true, true)};
-
-  const core::MergeExchangeNode node(
-      "mergeExchangeNodeId",
-      ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-      sortingKeys,
-      sortingOrders,
-      "Presto");
-  ASSERT_EQ(node.transportKind(), std::string{core::TransportKind::kInMemory});
 }
 
 TEST_F(PlanNodeSerdeTest, filter) {
@@ -458,20 +430,21 @@ TEST_F(PlanNodeSerdeTest, mergeExchange) {
   for (auto serdeKind :
        std::vector<std::string>{"Presto", "CompactRow", "UnsafeRow"}) {
     auto plan = PlanBuilder()
+                    .setShuffleOptions({.serdeKind = serdeKind})
                     .mergeExchange(
                         ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-                        {"a DESC", "b NULLS FIRST"},
-                        serdeKind)
+                        {"a DESC", "b NULLS FIRST"})
                     .planNode();
     testSerde(plan);
 
     // Round-trips a non-default transport annotation on the node.
     plan = PlanBuilder()
+               .setShuffleOptions(
+                   {.transportKind = std::string{core::TransportKind::kUcx},
+                    .serdeKind = serdeKind})
                .mergeExchange(
                    ROW({"a", "b", "c"}, {BIGINT(), DOUBLE(), VARCHAR()}),
-                   {"a DESC", "b NULLS FIRST"},
-                   serdeKind,
-                   std::string{core::TransportKind::kUcx})
+                   {"a DESC", "b NULLS FIRST"})
                .planNode();
     testSerde(plan);
   }
@@ -590,30 +563,33 @@ TEST_F(PlanNodeSerdeTest, partitionedOutput) {
     SCOPED_TRACE(fmt::format("serdeKind: {}", serdeKind));
 
     auto plan = PlanBuilder()
+                    .setShuffleOptions({.serdeKind = serdeKind})
                     .values(data_)
-                    .partitionedOutputBroadcast(/*outputLayout=*/{}, serdeKind)
+                    .partitionedOutputBroadcast()
                     .planNode();
     testSerde(plan);
 
     plan = PlanBuilder()
+               .setShuffleOptions({.serdeKind = serdeKind})
                .values(data_)
-               .partitionedOutput({"c0"}, 50, /*outputLayout=*/{}, serdeKind)
+               .partitionedOutput({"c0"}, 50)
                .planNode();
     testSerde(plan);
 
     plan = PlanBuilder()
+               .setShuffleOptions({.serdeKind = serdeKind})
                .values(data_)
-               .partitionedOutput({"c0"}, 50, {"c1", {"c2"}, "c0"}, serdeKind)
+               .partitionedOutput({"c0"}, 50, {"c1", {"c2"}, "c0"})
                .planNode();
     testSerde(plan);
 
     // Round-trips a non-default transport annotation on the node.
     plan = PlanBuilder()
+               .setShuffleOptions(
+                   {.transportKind = std::string{core::TransportKind::kUcx},
+                    .serdeKind = serdeKind})
                .values(data_)
-               .partitionedOutputBroadcast(
-                   /*outputLayout=*/{},
-                   serdeKind,
-                   std::string{core::TransportKind::kUcx})
+               .partitionedOutputBroadcast()
                .planNode();
     testSerde(plan);
   }
@@ -1418,10 +1394,10 @@ TEST_F(PlanNodeSerdeTest, fixedPointConvergenceSequence) {
   auto gather = builder.newPlan()
                     .stateSource("values", schema)
                     .singleAggregation({}, {"sum(val)"})
-                    .partitionedOutput({}, 1)
+                    .gather()
                     .planNode();
   auto sumPartials = builder.newPlan()
-                         .exchange(ROW("a0", BIGINT()), "Presto")
+                         .exchange(ROW("a0", BIGINT()))
                          .singleAggregation({}, {"sum(a0) AS total"})
                          .project({"total >= 16"})
                          .planNode();
@@ -1441,7 +1417,7 @@ TEST_F(PlanNodeSerdeTest, fixedPointConvergenceSequence) {
                        .partitionedOutputBroadcast()
                        .planNode();
   auto sumAll = builder.newPlan()
-                    .exchange(schema, "Presto")
+                    .exchange(schema)
                     .singleAggregation({}, {"sum(val)"})
                     .project({"CAST(0 AS BIGINT) AS key", "a0 AS val"})
                     .planNode();
@@ -1463,7 +1439,7 @@ TEST_F(PlanNodeSerdeTest, fixedPointConvergenceSequence) {
                      .stateSource("values", schema)
                      .partitionedOutput({"key"}, 2)
                      .planNode();
-  auto readShuffle = builder.newPlan().exchange(schema, "Presto").planNode();
+  auto readShuffle = builder.newPlan().exchange(schema).planNode();
   testSerde(builder.newPlan()
                 .fixedPoint(
                     {core::VectorState("values", schema).initial(seed)},
@@ -1488,7 +1464,7 @@ TEST_F(PlanNodeSerdeTest, multiStagePlanStages) {
        .type = core::StageType::kFixed,
        .numRemotePartitions = 2,
        .plan = builder.newPlan()
-                   .exchange(ROW("c0", BIGINT()), "Presto")
+                   .exchange(ROW("c0", BIGINT()))
                    .capturePlanNodeId(exchangeId)
                    .planNode(),
        .inputs = {{exchangeId, 1}}},
@@ -1629,7 +1605,7 @@ TEST_F(PlanNodeSerdeTest, fixedPointDistributed) {
                       .partitionedOutput({"key"}, 2)
                       .planNode();
   auto consumer = builder.newPlan()
-                      .exchange(schema, "Presto")
+                      .exchange(schema)
                       .singleAggregation({"key"}, {"sum(val)"})
                       .project({"key", "a0 AS val"})
                       .planNode();

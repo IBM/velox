@@ -293,13 +293,11 @@ std::vector<std::shared_ptr<exec::Task>> startTaskShuffleProducers(
   std::vector<std::shared_ptr<exec::Task>> producerTasks;
   for (const auto& producer : producers) {
     auto plan = exec::test::PlanBuilder()
+                    .setShuffleOptions(
+                        {.transportKind = transportKind,
+                         .serdeKind = taskShuffleSerdeKind()})
                     .values(producer.batches)
-                    .partitionedOutput(
-                        /*keys=*/{},
-                        /*numPartitions=*/1,
-                        /*outputLayout=*/{},
-                        taskShuffleSerdeKind(),
-                        transportKind)
+                    .gather()
                     .planFragment();
     auto task = makeTaskShuffleTask(producer.taskId, std::move(plan), nullptr);
     task->start(1);
@@ -511,13 +509,14 @@ TEST_F(UcxExchangeTaskTest, taskShuffleOverUcx) {
   const auto expected = allBatchesOf(producers);
 
   core::PlanNodeId exchangeNodeId;
-  auto consumerPlan = exec::test::PlanBuilder()
-                          .exchange(
-                              taskShuffleRowType(),
-                              taskShuffleSerdeKind(),
-                              std::string{core::TransportKind::kUcx})
-                          .capturePlanNodeId(exchangeNodeId)
-                          .planFragment();
+  auto consumerPlan =
+      exec::test::PlanBuilder()
+          .setShuffleOptions(
+              {.transportKind = std::string{core::TransportKind::kUcx},
+               .serdeKind = taskShuffleSerdeKind()})
+          .exchange(taskShuffleRowType())
+          .capturePlanNodeId(exchangeNodeId)
+          .planFragment();
 
   // Two consumer drivers share the one UcxExchangeClient the factory builds
   // for them, which is what its numberOfConsumers forwarding is for.
@@ -594,13 +593,14 @@ TEST_F(UcxExchangeTaskTest, zeroColumnPayloadKeepsItsRowCount) {
   }
 
   core::PlanNodeId exchangeNodeId;
-  auto consumerPlan = exec::test::PlanBuilder()
-                          .exchange(
-                              zeroColumnRowType,
-                              taskShuffleSerdeKind(),
-                              std::string{core::TransportKind::kUcx})
-                          .capturePlanNodeId(exchangeNodeId)
-                          .planFragment();
+  auto consumerPlan =
+      exec::test::PlanBuilder()
+          .setShuffleOptions(
+              {.transportKind = std::string{core::TransportKind::kUcx},
+               .serdeKind = taskShuffleSerdeKind()})
+          .exchange(zeroColumnRowType)
+          .capturePlanNodeId(exchangeNodeId)
+          .planFragment();
 
   const auto producerTaskId = taskPrefix + "zeroColumnProducer";
   // Not runTaskShuffle(): its toHost() converts through taskShuffleRowType(),
@@ -685,14 +685,14 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxIsGloballyOrdered) {
   const auto expected = allBatchesOf(producers);
 
   core::PlanNodeId mergeNodeId;
-  auto consumerPlan = exec::test::PlanBuilder()
-                          .mergeExchange(
-                              taskShuffleRowType(),
-                              {"c0"},
-                              taskShuffleSerdeKind(),
-                              std::string{core::TransportKind::kUcx})
-                          .capturePlanNodeId(mergeNodeId)
-                          .planFragment();
+  auto consumerPlan =
+      exec::test::PlanBuilder()
+          .setShuffleOptions(
+              {.transportKind = std::string{core::TransportKind::kUcx},
+               .serdeKind = taskShuffleSerdeKind()})
+          .mergeExchange(taskShuffleRowType(), {"c0"})
+          .capturePlanNodeId(mergeNodeId)
+          .planFragment();
 
   exec::TaskStats consumerStats;
   auto actual = runTaskShuffle(
@@ -780,15 +780,11 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxNumbersOperatorsConsecutively) {
   core::PlanNodeId mergeNodeId;
   auto sorterPlan =
       exec::test::PlanBuilder()
-          .mergeExchange(
-              taskShuffleRowType(), {"c0"}, taskShuffleSerdeKind(), ucx)
+          .setShuffleOptions(
+              {.transportKind = ucx, .serdeKind = taskShuffleSerdeKind()})
+          .mergeExchange(taskShuffleRowType(), {"c0"})
           .capturePlanNodeId(mergeNodeId)
-          .partitionedOutput(
-              /*keys=*/{},
-              /*numPartitions=*/1,
-              /*outputLayout=*/{},
-              taskShuffleSerdeKind(),
-              ucx)
+          .gather()
           .planFragment();
   const auto sorterTaskId = taskPrefix + "gpuMergeSorter";
   auto sorterTask = makeTaskShuffleTask(sorterTaskId, sorterPlan, nullptr);
@@ -804,7 +800,9 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxNumbersOperatorsConsecutively) {
   core::PlanNodeId drainNodeId;
   auto drainPlan =
       exec::test::PlanBuilder()
-          .exchange(taskShuffleRowType(), taskShuffleSerdeKind(), ucx)
+          .setShuffleOptions(
+              {.transportKind = ucx, .serdeKind = taskShuffleSerdeKind()})
+          .exchange(taskShuffleRowType())
           .capturePlanNodeId(drainNodeId)
           .planFragment();
   auto drainTask = makeTaskShuffleTask(

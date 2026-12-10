@@ -48,7 +48,7 @@ class MultiStagePlanTest : public testing::Test {
   }
 
   PlanNodePtr gatherOutput() {
-    return startValues().partitionedOutput({}, 1).planNode();
+    return startValues().gather().planNode();
   }
 
   PlanNodePtr broadcastOutput() {
@@ -56,11 +56,7 @@ class MultiStagePlanTest : public testing::Test {
   }
 
   PlanNodePtr exchange() {
-    return PlanBuilder(idGenerator_)
-        .exchange(
-            ROW("a", BIGINT()),
-            VectorSerde::kindName(VectorSerde::Kind::kPresto))
-        .planNode();
+    return PlanBuilder(idGenerator_).exchange(ROW("a", BIGINT())).planNode();
   }
 
   // Returns a stage with 'id' whose plan is one exchange, fed by
@@ -87,10 +83,8 @@ class MultiStagePlanTest : public testing::Test {
         .id = id,
         .type = StageType::kSingle,
         .plan = PlanBuilder(idGenerator_)
-                    .exchange(
-                        ROW("a", BIGINT()),
-                        VectorSerde::kindName(VectorSerde::Kind::kPresto))
-                    .partitionedOutput({}, 1)
+                    .exchange(ROW("a", BIGINT()))
+                    .gather()
                     .planNode(),
     };
     stage.inputs.push_back({stage.plan->sources()[0]->id(), producerId});
@@ -246,11 +240,8 @@ TEST_F(MultiStagePlanTest, exchangeSchemaMismatch) {
   Stage consumer{
       .id = 2,
       .type = StageType::kSingle,
-      .plan = PlanBuilder(idGenerator_)
-                  .exchange(
-                      ROW("a", VARCHAR()),
-                      VectorSerde::kindName(VectorSerde::Kind::kPresto))
-                  .planNode(),
+      .plan =
+          PlanBuilder(idGenerator_).exchange(ROW("a", VARCHAR())).planNode(),
   };
   consumer.inputs.push_back({consumer.plan->id(), 1});
 

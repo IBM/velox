@@ -471,7 +471,7 @@ TEST_F(SplitLifecycleTest, exchangeSource) {
   ExchangeSource::registerFactory(test::createLocalExchangeSource);
   const auto upstream = Task::create(
       "local://split-lifecycle",
-      test::PlanBuilder().values(data).partitionedOutput({}, 1).planFragment(),
+      test::PlanBuilder().values(data).gather().planFragment(),
       0,
       core::QueryCtx::create(driverExecutor_.get()),
       Task::ExecutionMode::kParallel);
@@ -485,7 +485,7 @@ TEST_F(SplitLifecycleTest, exchangeSource) {
   params.planNode = builder.newPlan()
                         .localPartitionRoundRobin({
                             builder.newPlan()
-                                .exchange(data->rowType(), "Presto")
+                                .exchange(data->rowType())
                                 .capturePlanNodeId(sourceId)
                                 .limit(0, 2, true)
                                 .planNode(),

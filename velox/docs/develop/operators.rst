@@ -828,6 +828,8 @@ distribution fields.
      - Factory to make partition functions to use when calculating partitions for input rows.
    * - outputType
      - A list of output columns. This is a subset of input columns possibly in a different order.
+   * - shuffleOptions
+     - Transport, transport options and serialization format of the output. The transport options configure the transport's output side, e.g. a durable sink's root directory.
 
 ValuesNode
 ~~~~~~~~~~
@@ -863,6 +865,8 @@ streams are coming from remote exchange or shuffle.
      - Description
    * - type
      - A list of columns in the input streams.
+   * - shuffleOptions
+     - Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams. An exchange takes no transport options.
 
 MergeExchangeNode
 ~~~~~~~~~~~~~~~~~
@@ -883,6 +887,8 @@ orderedness. Input streams are coming from remote exchange or shuffle.
      - List of one of more input columns to sort by.
    * - sortingOrders
      - Sorting order for each of the soring keys. See OrderBy for the list of supported orders.
+   * - shuffleOptions
+     - Transport and serialization format of the input streams, as in ExchangeNode.
 
 LocalMergeNode
 ~~~~~~~~~~~~~~

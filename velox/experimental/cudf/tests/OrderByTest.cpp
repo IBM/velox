@@ -274,12 +274,12 @@ TEST_F(OrderByTest, orderByNodeReportsBothPlanNodeBoundaries) {
 // exchange in front of it, which reports the node's input, so the sort reports
 // only the node's output.
 TEST_F(OrderByTest, mergeExchangeNodeReportsOutputPlanNodeBoundary) {
-  auto plan = PlanBuilder()
-                  .mergeExchange(
-                      rowType_,
-                      {"c0"},
-                      VectorSerde::kindName(VectorSerde::Kind::kPresto))
-                  .planFragment();
+  auto plan =
+      PlanBuilder()
+          .setShuffleOptions(
+              {.serdeKind = VectorSerde::kindName(VectorSerde::Kind::kPresto)})
+          .mergeExchange(rowType_, {"c0"})
+          .planFragment();
   auto mergeExchangeNode =
       std::dynamic_pointer_cast<const core::MergeExchangeNode>(plan.planNode);
   ASSERT_NE(mergeExchangeNode, nullptr);

@@ -121,8 +121,9 @@ class OutputTransportTest : public HiveConnectorTestBase {
     return Task::create(
         taskId,
         PlanBuilder()
+            .setShuffleOptions({.transportKind = transportType})
             .tableScan(ROW("c0", BIGINT()))
-            .partitionedOutputBroadcast({}, "Presto", transportType)
+            .partitionedOutputBroadcast()
             .planFragment(),
         0,
         queryCtx,
@@ -165,9 +166,10 @@ TEST_F(OutputTransportTest, errorsOnUnregisteredTransport) {
   // resolution fails fast rather than silently running over another transport.
   const std::string transportType{"ucx-unregistered"};
   auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportType})
                   .tableScan(ROW({"c0"}, {BIGINT()}))
                   .project({"c0 % 10"})
-                  .partitionedOutputBroadcast({}, "Presto", transportType)
+                  .partitionedOutputBroadcast()
                   .planFragment();
 
   auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
@@ -210,9 +212,10 @@ TEST_F(OutputTransportTest, selectsOperatorByTransportKind) {
           }));
 
   auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportType})
                   .tableScan(ROW({"c0"}, {BIGINT()}))
                   .project({"c0 % 10"})
-                  .partitionedOutputBroadcast({}, "Presto", transportType)
+                  .partitionedOutputBroadcast()
                   .planFragment();
 
   auto queryCtx = core::QueryCtx::create(driverExecutor_.get());

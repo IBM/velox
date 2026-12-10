@@ -163,10 +163,10 @@ class ExchangeBenchmark : public VectorTestBase {
       std::vector<std::string> finalAggTaskIds;
       core::PlanNodePtr finalAggPlan =
           exec::test::PlanBuilder()
-              .exchange(leafPlan->outputType(), "Presto")
+              .exchange(leafPlan->outputType())
               .capturePlanNodeId(exchangeId)
               .singleAggregation({}, {"count(1)"})
-              .partitionedOutput({}, 1)
+              .gather()
               .capturePlanNodeId(finalAggPartitionedOutputId)
               .planNode();
 
@@ -186,7 +186,7 @@ class ExchangeBenchmark : public VectorTestBase {
 
       // plan: Agg/kSingle(1) <-- Exchange (0)
       plan = exec::test::PlanBuilder()
-                 .exchange(finalAggPlan->outputType(), "Presto")
+                 .exchange(finalAggPlan->outputType())
                  .singleAggregation({}, {"sum(a0)"})
                  .planNode();
     };

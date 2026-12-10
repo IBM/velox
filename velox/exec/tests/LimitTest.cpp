@@ -116,7 +116,7 @@ TEST_F(LimitTest, partialLimitEagerFlush) {
     if (projectInBetween) {
       builder = builder.project({"c0 + 1 as c0"});
     }
-    params.planNode = builder.partitionedOutput({}, 1).planNode();
+    params.planNode = builder.gather().planNode();
     auto cursor = TaskCursor::create(params);
     ASSERT_FALSE(cursor->moveNext());
     auto bufferManager = exec::DefaultOutputBufferManager::getInstanceRef();

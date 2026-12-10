@@ -173,8 +173,13 @@ core::PlanNodePtr PartitionedOutputReplayer::createPlanNode(
       originalNode->isReplicateNullsAndAny(),
       originalNode->partitionFunctionSpecPtr(),
       originalNode->outputType(),
-      serdeKind_,
-      originalNode->transportKind(),
+      [&] {
+        // The replay writes to its own output, not to the original sink.
+        auto options = originalNode->shuffleOptions();
+        options.transportOptions.clear();
+        options.serdeKind = serdeKind_;
+        return options;
+      }(),
       source);
 }
 

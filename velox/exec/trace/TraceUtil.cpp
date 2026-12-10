@@ -400,8 +400,13 @@ core::PlanNodePtr getTraceNode(
         partitionedOutputNode->isReplicateNullsAndAny(),
         partitionedOutputNode->partitionFunctionSpecPtr(),
         partitionedOutputNode->outputType(),
-        "Presto",
-        partitionedOutputNode->transportKind(),
+        [&] {
+          // The replay writes to its own output, not to the original sink.
+          auto options = partitionedOutputNode->shuffleOptions();
+          options.transportOptions.clear();
+          options.serdeKind = "Presto";
+          return options;
+        }(),
         std::make_shared<DummySourceNode>(
             partitionedOutputNode->sources().front()->outputType()));
   }
@@ -498,15 +503,11 @@ core::PlanNodePtr getTraceNode(
           mergeExchangeNode->outputType(),
           mergeExchangeNode->sortingKeys(),
           mergeExchangeNode->sortingOrders(),
-          mergeExchangeNode->serdeKind(),
-          mergeExchangeNode->transportKind());
+          mergeExchangeNode->shuffleOptions());
     }
     // Regular ExchangeNode
     return std::make_shared<core::ExchangeNode>(
-        nodeId,
-        exchangeNode->outputType(),
-        exchangeNode->serdeKind(),
-        exchangeNode->transportKind());
+        nodeId, exchangeNode->outputType(), exchangeNode->shuffleOptions());
   }
 
   for (const auto& factory : traceNodeRegistry()) {

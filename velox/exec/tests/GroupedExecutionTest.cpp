@@ -251,7 +251,7 @@ TEST_F(GroupedExecutionTest, groupedExecutionErrors) {
                    .project({"c0", "c1", "c2", "c3", "c4", "c5"})
                    .planNode()})
           .capturePlanNodeId(localPartitionNodeId)
-          .partitionedOutput({}, 1, {"c0", "c1", "c2", "c3", "c4", "c5"})
+          .gather({"c0", "c1", "c2", "c3", "c4", "c5"})
           .planFragment();
 
   std::shared_ptr<core::QueryCtx> queryCtx;
@@ -362,7 +362,7 @@ TEST_F(GroupedExecutionTest, groupedExecutionWithOutputBuffer) {
           .localPartitionRoundRobinRow()
           .project({"w as c0", "z as c1", "y as c2", "x as c3", "c4", "c5"})
           .localPartitionRoundRobinRow()
-          .partitionedOutput({}, 1, {"c0", "c1", "c2", "c3", "c4", "c5"})
+          .gather({"c0", "c1", "c2", "c3", "c4", "c5"})
           .planFragment();
   planFragment.executionStrategy = core::ExecutionStrategy::kGrouped;
   planFragment.groupedExecutionLeafNodeIds.emplace(tableScanNodeId);
@@ -560,7 +560,7 @@ TEST_F(GroupedExecutionTest, hashJoinWithMixedGroupedExecution) {
                                     .planNode(),
                                 outputProjection,
                                 testData.joinType)
-                            .partitionedOutput({}, 1, outputProjection)
+                            .gather(outputProjection)
                             .planFragment();
 
     // Set up grouped execution but only for probe side
@@ -830,7 +830,7 @@ DEBUG_ONLY_TEST_F(
                                     .planNode(),
                                 {"x", "y"})
                             .capturePlanNode(joinNode)
-                            .partitionedOutput({}, 1, {"x", "y"})
+                            .gather({"x", "y"})
                             .planFragment();
 
     planFragment.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -1006,7 +1006,7 @@ DEBUG_ONLY_TEST_F(
                                   .planNode(),
                               {"x", "y"})
                           .capturePlanNode(joinNode)
-                          .partitionedOutput({}, 1, {"x", "y"})
+                          .gather({"x", "y"})
                           .planFragment();
 
   planFragment.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -1153,10 +1153,9 @@ TEST_F(GroupedExecutionTest, groupedExecutionWithHashAndNestedLoopJoin) {
           .project({"r as c0", "z as c1", "y as c2", "x as c3", "c4", "c5"})
           .planNode();
     }
-    auto planFragment =
-        planBuilder.localPartitionRoundRobinRow()
-            .partitionedOutput({}, 1, {"c0", "c1", "c2", "c3", "c4", "c5"})
-            .planFragment();
+    auto planFragment = planBuilder.localPartitionRoundRobinRow()
+                            .gather({"c0", "c1", "c2", "c3", "c4", "c5"})
+                            .planFragment();
 
     planFragment.executionStrategy = core::ExecutionStrategy::kGrouped;
     planFragment.groupedExecutionLeafNodeIds.emplace(probeScanNodeId);
