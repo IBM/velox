@@ -41,7 +41,6 @@ std::vector<velox::BufferPtr> Buffer::transferBuffers() {
 }
 
 void Buffer::reset() {
-  std::scoped_lock<std::mutex> l(mutex_);
   chunkIndex_ = 0;
   pos_ = chunks_.front()->asMutable<char>();
   chunkEnd_ = pos_ + chunks_.front()->capacity();

@@ -37,7 +37,9 @@ namespace facebook::nimble {
 
 /// Internally manages memory in chunks. Releases memory only upon destruction.
 ///
-/// NOTE: This class is not thread-safe. External locking is required.
+/// NOTE: reserve(), writeString(), takeOwnership() and transferBuffers() lock,
+/// so parallel encode tasks can share one buffer. Other calls, such as
+/// reset(), need external synchronization.
 class Buffer {
   using MemoryPool = facebook::velox::memory::MemoryPool;
 
@@ -83,7 +85,8 @@ class Buffer {
 
   /// Resets write pointers to the beginning of the first chunk.
   /// Keeps all allocated chunks around for reuse. Previously returned
-  /// pointers/string_views are invalidated.
+  /// pointers/string_views are invalidated, so reset() must not run alongside
+  /// any other call, and it does not lock.
   void reset();
 
   /// Returns the number of allocated chunks. Only for testing.
@@ -109,7 +112,7 @@ class Buffer {
   // --- Const members ---
   MemoryPool* const pool_;
 
-  // --- Mutable members (protected by mutex_) ---
+  // --- Mutable members (protected by mutex_, except in reset()) ---
 
   // NOTE: this is temporary fix, to quickly enable parallel access to the
   // buffer class. In the near future, we are going to templatize this class to

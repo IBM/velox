@@ -477,6 +477,30 @@ TEST_F(BufferTest, encodingBufferPool) {
   }
 }
 
+// The writer runs each encode task's pool on whichever executor thread picks up
+// the task, so a buffer released on one thread is reset and reused on another.
+// reset() does not lock, so joining the first thread is what orders the two.
+TEST_F(BufferTest, encodingBufferPoolMovesBetweenThreads) {
+  EncodingBufferPool bufferPool{pool_.get(), /*maxCachedBuffers=*/1};
+  constexpr uint64_t kBytes = 128;
+  Buffer* releasedBuffer{nullptr};
+  char* releasedPos{nullptr};
+  std::thread([&] {
+    ScopedEncodingBuffer scopedBuffer{pool_.get(), &bufferPool};
+    releasedBuffer = &scopedBuffer.get();
+    releasedPos = scopedBuffer.get().reserve(kBytes);
+    std::memset(releasedPos, 'A', kBytes);
+  }).join();
+
+  std::thread([&] {
+    ScopedEncodingBuffer scopedBuffer{pool_.get(), &bufferPool};
+    EXPECT_EQ(&scopedBuffer.get(), releasedBuffer);
+    // The buffer was reset, so it reserves from the start of its first chunk
+    // again.
+    EXPECT_EQ(scopedBuffer.get().reserve(kBytes), releasedPos);
+  }).join();
+}
+
 TEST_F(BufferTest, encodingBufferPoolRejectsNullBufferRelease) {
   EncodingBufferPool bufferPool{pool_.get()};
 
