@@ -93,7 +93,7 @@ std::optional<std::string> toTextStr<float>(float val) {
   if (std::isnan(val)) {
     return std::optional("NaN");
   } else if (std::isinf(val)) {
-    return std::optional("Infinity");
+    return std::optional(std::signbit(val) ? "-Infinity" : "Infinity");
   } else {
     return {std::to_string(val)};
   }
@@ -104,7 +104,7 @@ std::optional<std::string> toTextStr<double>(double val) {
   if (std::isnan(val)) {
     return std::optional("NaN");
   } else if (std::isinf(val)) {
-    return std::optional("Infinity");
+    return std::optional(std::signbit(val) ? "-Infinity" : "Infinity");
   } else {
     return {std::to_string(val)};
   }

@@ -79,6 +79,7 @@ class TextWriterTest : public testing::Test,
   }
 
   constexpr static float kInf = std::numeric_limits<float>::infinity();
+  constexpr static double kDoubleInf = std::numeric_limits<double>::infinity();
   constexpr static double kNaN = std::numeric_limits<double>::quiet_NaN();
   std::shared_ptr<velox::io::IoStatistics> dataIoStats_ =
       std::make_shared<velox::io::IoStatistics>();
@@ -105,17 +106,19 @@ TEST_F(TextWriterTest, write) {
   auto data = makeRowVector(
       {"c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"},
       {
-          makeConstant(true, 3),
-          makeFlatVector<int8_t>({1, 2, 3}),
-          makeFlatVector<int16_t>({1, 2, 3}), // TODO null
-          makeFlatVector<int32_t>({1, 2, 3}),
-          makeFlatVector<int64_t>({1, 2, 3}),
-          makeFlatVector<float>({1.1, kInf, 3.1}),
-          makeFlatVector<double>({1.1, kNaN, 3.1}),
+          makeConstant(true, 4),
+          makeFlatVector<int8_t>({1, 2, 3, 4}),
+          makeFlatVector<int16_t>({1, 2, 3, 4}), // TODO null
+          makeFlatVector<int32_t>({1, 2, 3, 4}),
+          makeFlatVector<int64_t>({1, 2, 3, 4}),
+          makeFlatVector<float>({-kInf, kInf, 3.1, 1.1}),
+          makeFlatVector<double>({-kDoubleInf, kNaN, kDoubleInf, 3.1}),
           makeFlatVector<Timestamp>(
-              3, [](auto i) { return Timestamp(i, i * 1'000'000); }),
-          makeFlatVector<StringView>({"hello", "world", "cpp"}, VARCHAR()),
-          makeFlatVector<StringView>({"hello", "world", "cpp"}, VARBINARY()),
+              4, [](auto i) { return Timestamp(i, i * 1'000'000); }),
+          makeFlatVector<StringView>(
+              {"hello", "world", "cpp", "text"}, VARCHAR()),
+          makeFlatVector<StringView>(
+              {"hello", "world", "cpp", "text"}, VARBINARY()),
       });
 
   WriterOptions writerOptions;
@@ -142,7 +145,7 @@ TEST_F(TextWriterTest, write) {
   std::vector<std::vector<std::string>> result =
       parseTextFile(tempPath, filename, rawCharBuf);
 
-  EXPECT_EQ(result.size(), 3);
+  EXPECT_EQ(result.size(), 4);
   EXPECT_EQ(result[0].size(), 10);
 
   // bool type
@@ -171,14 +174,15 @@ TEST_F(TextWriterTest, write) {
   EXPECT_EQ(result[2][4], "3");
 
   // float
-  EXPECT_EQ(result[0][5], "1.100000");
+  EXPECT_EQ(result[0][5], "-Infinity");
   EXPECT_EQ(result[1][5], "Infinity");
   EXPECT_EQ(result[2][5], "3.100000");
 
   // double
-  EXPECT_EQ(result[0][6], "1.100000");
+  EXPECT_EQ(result[0][6], "-Infinity");
   EXPECT_EQ(result[1][6], "NaN");
-  EXPECT_EQ(result[2][6], "3.100000");
+  EXPECT_EQ(result[2][6], "Infinity");
+  EXPECT_EQ(result[3][6], "3.100000");
 
   // timestamp
   EXPECT_EQ(result[0][7], "1969-12-31 16:00:00.000");
@@ -268,8 +272,8 @@ TEST_F(TextWriterTest, verifyWriteWithTextReader) {
           makeFlatVector<int16_t>({1, 2, 3}), // TODO null
           makeFlatVector<int32_t>({1, 2, 3}),
           makeFlatVector<int64_t>({1, 2, 3}),
-          makeFlatVector<float>({1.1, kInf, 3.1}),
-          makeFlatVector<double>({1.1, kNaN, 3.1}),
+          makeFlatVector<float>({-kInf, kInf, 3.1}),
+          makeFlatVector<double>({-kDoubleInf, kNaN, 3.1}),
           makeFlatVector<StringView>({"hello", "world", "cpp"}, VARCHAR()),
           makeFlatVector<StringView>({"hello", "world", "cpp"}, VARBINARY()),
       });
