@@ -1145,15 +1145,6 @@ void makeMonotonic(
   }
 }
 
-// The signed integer kinds makeMonotonic can rewrite. TIMESTAMP also
-// reaches the writer as Int64 but is left alone: its Velox representation is
-// not a plain integer.
-bool isIntegerKind(velox::TypeKind kind) {
-  return kind == velox::TypeKind::TINYINT ||
-      kind == velox::TypeKind::SMALLINT || kind == velox::TypeKind::INTEGER ||
-      kind == velox::TypeKind::BIGINT;
-}
-
 // Lowest value the kind can hold, so a non-decreasing column starts at the
 // bottom of its range instead of saturating a few hundred rows in.
 int64_t minValueOf(velox::TypeKind kind) {
@@ -1205,8 +1196,10 @@ std::vector<ColumnShape> drawColumnShapes(
     } else if (folly::Random::oneIn(5, rng)) {
       shapes.push_back(ColumnShape::kConstant);
     } else if (
-        isIntegerKind(schema->childAt(i)->kind()) &&
-        folly::Random::oneIn(4, rng)) {
+        // The signed integer kinds makeMonotonic can rewrite. TIMESTAMP also
+        // reaches the writer as Int64 but is left alone: its Velox
+        // representation is not a plain integer.
+        schema->childAt(i)->isIntegralKind() && folly::Random::oneIn(4, rng)) {
       shapes.push_back(
           folly::Random::oneIn(2, rng) ? ColumnShape::kNonDecreasing
                                        : ColumnShape::kNonIncreasing);

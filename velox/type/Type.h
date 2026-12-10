@@ -317,6 +317,20 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
     return isFixedWidth_;
   }
 
+  /// Returns true for TINYINT, SMALLINT, INTEGER and BIGINT. Unlike
+  /// isTinyint() and the other kind checks, returns false for logical types
+  /// with an integer kind, such as DATE and DECIMAL.
+  bool isIntegral() const;
+
+  /// Returns true for the TINYINT, SMALLINT, INTEGER and BIGINT kinds, which
+  /// also back logical types such as DATE and DECIMAL.
+  bool isIntegralKind() const {
+    return isIntegralKind(kind());
+  }
+
+  /// Returns true for the TINYINT, SMALLINT, INTEGER and BIGINT kinds.
+  static bool isIntegralKind(TypeKind kind);
+
   static TypePtr create(const folly::dynamic& obj);
 
   static void registerSerDe();

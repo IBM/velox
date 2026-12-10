@@ -22,17 +22,12 @@
 namespace facebook::velox::functions::sparksql {
 namespace {
 
-bool isIntegralType(const TypePtr& type) {
-  return type == TINYINT() || type == SMALLINT() || type == INTEGER() ||
-      type == BIGINT();
-}
-
 bool isFloatingPointType(const TypePtr& type) {
   return type == REAL() || type == DOUBLE();
 }
 
 bool isNumericType(const TypePtr& type) {
-  return isIntegralType(type) || isFloatingPointType(type);
+  return type->isIntegral() || isFloatingPointType(type);
 }
 
 exec::ExprPtr makeSparkCastExpr(
@@ -116,7 +111,7 @@ bool SparkCastCallToSpecialForm::isAnsiSupported(
         toType->isDecimal() || toType->isTime()) {
       return true;
     }
-    if (isIntegralType(toType)) {
+    if (toType->isIntegral()) {
       // For string-to-integral casts, ANSI mode rejects invalid formats (e.g.
       // decimal points) instead of returning NULL.
       return true;
@@ -125,7 +120,7 @@ bool SparkCastCallToSpecialForm::isAnsiSupported(
       return true;
     }
   }
-  if (fromType->isTimestamp() && isIntegralType(toType)) {
+  if (fromType->isTimestamp() && toType->isIntegral()) {
     return true;
   }
 
@@ -139,7 +134,7 @@ bool SparkCastCallToSpecialForm::isAnsiSupported(
     if (fromType->isDecimal()) {
       return true;
     }
-    if (isIntegralType(fromType)) {
+    if (fromType->isIntegral()) {
       return true;
     }
     if (fromType->isReal() || fromType->isDouble()) {
@@ -151,7 +146,7 @@ bool SparkCastCallToSpecialForm::isAnsiSupported(
   }
 
   if ((isNumericType(fromType) || fromType->isDecimal()) &&
-      isIntegralType(toType)) {
+      toType->isIntegral()) {
     return true;
   }
 

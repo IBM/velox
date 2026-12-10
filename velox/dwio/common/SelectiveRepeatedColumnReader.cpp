@@ -75,13 +75,6 @@ void prepareResult(
   // makeOffsetsAndSizes.  Child vectors are handled in child column readers.
 }
 
-// Returns true for the integer key types supported by createBigintValues() and
-// makeCopyRanges().
-bool isIntegralType(const TypePtr& type) {
-  return type->isTinyint() || type->isSmallint() || type->isInteger() ||
-      type->isBigint();
-}
-
 } // namespace
 
 void SelectiveRepeatedColumnReader::resetReadState() {
@@ -605,7 +598,8 @@ SelectiveMapAsStructColumnReader::SelectiveMapAsStructColumnReader(
 
   // Filter the key sub-reader to the projected keys so the element reader skips
   // decoding unprojected values (otherwise the whole map is decoded per row).
-  if (isIntegralType(requestedType_->childAt(0)) && !projectedKeys.empty()) {
+  // createBigintValues() and makeCopyRanges() take keys of any integral kind.
+  if (requestedType_->childAt(0)->isIntegralKind() && !projectedKeys.empty()) {
     mapScanSpec_.childByName(ScanSpec::kMapKeysFieldName)
         ->setFilter(
             velox::common::createBigintValues(

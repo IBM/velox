@@ -119,17 +119,6 @@ ComparisonKind flipComparison(ComparisonKind comparison) {
   VELOX_UNREACHABLE();
 }
 
-// Excludes types with an integral kind that are not integers, such as DATE and
-// DECIMAL.
-bool isIntegralType(const Type* type) {
-  static const Type* const kTinyint = TINYINT().get();
-  static const Type* const kSmallint = SMALLINT().get();
-  static const Type* const kInteger = INTEGER().get();
-  static const Type* const kBigint = BIGINT().get();
-  return type == kTinyint || type == kSmallint || type == kInteger ||
-      type == kBigint;
-}
-
 std::optional<int64_t> integralConstant(
     const VectorPtr& value,
     const Type* expectedType) {
@@ -219,7 +208,7 @@ std::optional<IntegralWideningCast> unwrapIntegralWideningCast(
     return std::nullopt;
   }
   const auto* targetType = expr->type().get();
-  if (targetType == nullptr || !isIntegralType(targetType)) {
+  if (targetType == nullptr || !targetType->isIntegral()) {
     return std::nullopt;
   }
   const core::ITypedExpr* sourceExpr = expr;
@@ -231,8 +220,8 @@ std::optional<IntegralWideningCast> unwrapIntegralWideningCast(
     const auto* castSourceType = cast->inputs()[0]->type().get();
     const auto* castTargetType = cast->type().get();
     if (cast->isTryCast() || castSourceType == nullptr ||
-        castTargetType == nullptr || !isIntegralType(castSourceType) ||
-        !isIntegralType(castTargetType) ||
+        castTargetType == nullptr || !castSourceType->isIntegral() ||
+        !castTargetType->isIntegral() ||
         castSourceType->cppSizeInBytes() >= castTargetType->cppSizeInBytes()) {
       return std::nullopt;
     }

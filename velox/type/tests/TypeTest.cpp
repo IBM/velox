@@ -100,6 +100,50 @@ TEST(TypeTest, integer) {
   testTypeSerde(int0);
 }
 
+TEST(TypeTest, isIntegral) {
+  for (const auto& type :
+       std::vector<TypePtr>{TINYINT(), SMALLINT(), INTEGER(), BIGINT()}) {
+    EXPECT_TRUE(type->isIntegral()) << type->toString();
+  }
+  for (const auto& type : std::vector<TypePtr>{
+           BOOLEAN(),
+           REAL(),
+           DOUBLE(),
+           HUGEINT(),
+           VARCHAR(),
+           DATE(),
+           TIME(),
+           DECIMAL(10, 2),
+           INTERVAL_DAY_TIME(),
+           INTERVAL_YEAR_MONTH()}) {
+    EXPECT_FALSE(type->isIntegral()) << type->toString();
+  }
+}
+
+TEST(TypeTest, isIntegralKind) {
+  for (const auto kind :
+       {TypeKind::TINYINT,
+        TypeKind::SMALLINT,
+        TypeKind::INTEGER,
+        TypeKind::BIGINT}) {
+    EXPECT_TRUE(Type::isIntegralKind(kind)) << kind;
+  }
+  for (const auto kind :
+       {TypeKind::BOOLEAN,
+        TypeKind::REAL,
+        TypeKind::DOUBLE,
+        TypeKind::HUGEINT,
+        TypeKind::VARCHAR,
+        TypeKind::TIMESTAMP}) {
+    EXPECT_FALSE(Type::isIntegralKind(kind)) << kind;
+  }
+
+  // DATE is not an integral type, but its kind is.
+  EXPECT_FALSE(DATE()->isIntegral());
+  EXPECT_TRUE(DATE()->isIntegralKind());
+  EXPECT_FALSE(VARCHAR()->isIntegralKind());
+}
+
 // Checks that the flags cached by the type constructors agree with TypeTraits
 // for every kind that has a type.
 TEST(TypeTest, kindTraits) {

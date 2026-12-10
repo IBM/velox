@@ -196,6 +196,21 @@ size_t VarcharEnumParameter::Hash::operator()(
   return hashEnumParam<VarcharEnumParameter>(param);
 }
 
+bool Type::isIntegral() const {
+  static const Type* const kTinyint = TINYINT().get();
+  static const Type* const kSmallint = SMALLINT().get();
+  static const Type* const kInteger = INTEGER().get();
+  static const Type* const kBigint = BIGINT().get();
+  return this == kTinyint || this == kSmallint || this == kInteger ||
+      this == kBigint;
+}
+
+// static
+bool Type::isIntegralKind(TypeKind kind) {
+  return kind == TypeKind::TINYINT || kind == TypeKind::SMALLINT ||
+      kind == TypeKind::INTEGER || kind == TypeKind::BIGINT;
+}
+
 TypePtr Type::create(const folly::dynamic& obj) {
   if (obj.find("ref") != obj.items().end()) {
     const auto id = obj["ref"].asInt();
