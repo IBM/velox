@@ -16,7 +16,7 @@
 #pragma once
 
 #include "velox/functions/Macros.h"
-#include "velox/functions/sparksql/AnsiMode.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
@@ -34,42 +34,95 @@ inline std::optional<Timestamp> buildTimestampFromFields(
     int32_t minute,
     int64_t micros,
     bool ansiEnabled) {
-  if (hour < 0 || hour >= 24) {
-    return nullOrUserFail(
-        ansiEnabled, "Invalid value for hour, must be in [0, 24): {}", hour);
-  }
-  if (minute < 0 || minute >= 60) {
-    return nullOrUserFail(
-        ansiEnabled,
-        "Invalid value for minute, must be in [0, 60): {}",
-        minute);
-  }
+  // Check 60 seconds with a fraction before the date, hour, minute and other
+  // seconds: it raises INVALID_FRACTION_OF_SECOND, and the others raise
+  // DATETIME_FIELD_OUT_OF_BOUNDS. Negative seconds raise
+  // DATETIME_FIELD_OUT_OF_BOUNDS too, so checking them first does not change
+  // the error code.
   if (micros < 0) {
-    return nullOrUserFail(
-        ansiEnabled,
-        "Invalid value for second microseconds, must be non-negative: {}",
-        micros);
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion,
+          "Invalid value for second microseconds, must be non-negative: {}",
+          micros);
+    }
+    return std::nullopt;
   }
-  auto seconds = micros / util::kMicrosPerSec;
-  if (micros > 60 * util::kMicrosPerSec) {
-    return nullOrUserFail(
-        ansiEnabled,
+  const auto seconds = micros / util::kMicrosPerSec;
+  const auto secondsError = [&]() {
+    return fmt::format(
         "Invalid value for second, must be in [0, 60] with 0 microseconds at 60: {}.{:06d}",
         seconds,
         micros % util::kMicrosPerSec);
+  };
+  if (seconds == 60 && micros > 60 * util::kMicrosPerSec) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(kInvalidFractionOfSecond, "{}", secondsError());
+    }
+    return std::nullopt;
   }
 
-  Expected<int64_t> daysSinceEpoch =
-      util::daysSinceEpochFromDate(year, month, day);
-  if (daysSinceEpoch.hasError()) {
-    VELOX_DCHECK(daysSinceEpoch.error().isUserError());
-    return nullOrUserFail(ansiEnabled, "{}", daysSinceEpoch.error().message());
+  // Spark checks the fields with java.time, which accepts years in
+  // [-999999999, 999999999], and then converts the result to microseconds. A
+  // valid date whose year is in that range but outside Velox's range overflows
+  // the conversion, and Spark raises an ArithmeticException without an error
+  // condition. That case is checked after the time fields, as in Spark.
+  const bool yearInVeloxRange =
+      year >= util::kMinYear && year <= util::kMaxYear;
+  const bool validDateBeyondVeloxRange = !yearInVeloxRange &&
+      year >= -999'999'999 && year <= 999'999'999 && month >= 1 &&
+      month <= 12 && day >= 1 && day <= util::getMaxDayOfMonth(year, month);
+  int64_t daysSinceEpoch = 0;
+  if (!validDateBeyondVeloxRange) {
+    Expected<int64_t> days = util::daysSinceEpochFromDate(year, month, day);
+    if (days.hasError()) {
+      VELOX_DCHECK(days.error().isUserError());
+      if (ansiEnabled) {
+        SPARK_USER_FAIL(
+            kDatetimeFieldOutOfBoundsWithoutSuggestion,
+            "{}",
+            days.error().message());
+      }
+      return std::nullopt;
+    }
+    daysSinceEpoch = days.value();
+  }
+  if (hour < 0 || hour >= 24) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion,
+          "Invalid value for hour, must be in [0, 24): {}",
+          hour);
+    }
+    return std::nullopt;
+  }
+  if (minute < 0 || minute >= 60) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion,
+          "Invalid value for minute, must be in [0, 60): {}",
+          minute);
+    }
+    return std::nullopt;
+  }
+  if (micros > 60 * util::kMicrosPerSec) {
+    if (ansiEnabled) {
+      SPARK_USER_FAIL(
+          kDatetimeFieldOutOfBoundsWithoutSuggestion, "{}", secondsError());
+    }
+    return std::nullopt;
+  }
+  if (validDateBeyondVeloxRange) {
+    if (ansiEnabled) {
+      VELOX_USER_FAIL("Date out of range: {}-{}-{}", year, month, day);
+    }
+    return std::nullopt;
   }
 
   // micros <= 60,000,000, which fits in int32_t.
   const auto localMicros =
       util::fromTime(hour, minute, 0, static_cast<int32_t>(micros));
-  return util::fromDatetime(daysSinceEpoch.value(), localMicros);
+  return util::fromDatetime(daysSinceEpoch, localMicros);
 }
 
 } // namespace detail
@@ -163,11 +216,9 @@ struct MakeTimestampFunction {
       int32_t minute,
       int64_t micros,
       const arg_type<Varchar>& timezone) {
-    auto timestamp = detail::buildTimestampFromFields(
-        year, month, day, hour, minute, micros, ansiEnabled_);
-    if (!timestamp.has_value()) {
-      return false;
-    }
+    // Check the time zone before the other fields: Spark resolves it before it
+    // builds the timestamp, so an invalid time zone raises INVALID_TIMEZONE
+    // even when other fields are invalid too.
     const tz::TimeZone* zone;
     std::string_view zoneName;
     if (hasConstantTimeZone_) {
@@ -178,7 +229,14 @@ struct MakeTimestampFunction {
       zone = tz::locateZone(zoneName, /*failOnError=*/false);
     }
     if (zone == nullptr) {
-      nullOrUserFail(ansiEnabled_, "Unknown time zone: '{}'", zoneName);
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(kInvalidTimezone, "Unknown time zone: '{}'", zoneName);
+      }
+      return false;
+    }
+    auto timestamp = detail::buildTimestampFromFields(
+        year, month, day, hour, minute, micros, ansiEnabled_);
+    if (!timestamp.has_value()) {
       return false;
     }
     toGMTWithGapCorrection(*timestamp, *zone);
