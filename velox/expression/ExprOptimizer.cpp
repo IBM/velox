@@ -92,6 +92,15 @@ core::TypedExprPtr optimizeInputs(
   return expr->withInputs(std::move(optimizedInputs));
 }
 
+// True if every input of 'expr' is of one of 'kinds'.
+bool allInputsOf(
+    const core::ITypedExpr& expr,
+    std::initializer_list<core::ExprKind> kinds) {
+  return std::ranges::all_of(expr.inputs(), [&](const auto& input) {
+    return std::ranges::find(kinds, input->kind()) != kinds.end();
+  });
+}
+
 // Optimizes 'expr', optimizing its inputs through 'optimize'.
 core::TypedExprPtr optimizeNode(
     const core::TypedExprPtr& expr,
@@ -115,18 +124,26 @@ core::TypedExprPtr optimizeNode(
   }
 
   result = optimizeInputs(result, optimize);
+  if (allInputsOf(*result, {core::ExprKind::kConstant})) {
+    return tryConstantFold(result, queryCtx, pool, makeFailExpr);
+  }
+
+  // Some calls run only in their rewritten form, such as array_sort with a
+  // comparator, so the rewrite comes before the fold.
+  result = ExprRewriteRegistry::instance().rewrite(result);
+  if (result->isConstantKind() || result->isInputKind() ||
+      (result->isFieldAccessKind() && result->inputs().empty())) {
+    return result;
+  }
+
   // A lambda that reads only its parameters is the same on every row. One that
   // reads a column makes the call read it too, so the fold returns the call
   // unchanged.
-  const bool foldable =
-      std::ranges::all_of(result->inputs(), [](const auto& input) {
-        return input->isConstantKind() || input->isLambdaKind();
-      });
-
-  if (foldable) {
+  if (allInputsOf(
+          *result, {core::ExprKind::kConstant, core::ExprKind::kLambda})) {
     return tryConstantFold(result, queryCtx, pool, makeFailExpr);
   }
-  return ExprRewriteRegistry::instance().rewrite(result);
+  return result;
 }
 } // namespace
 

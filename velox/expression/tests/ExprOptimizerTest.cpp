@@ -256,6 +256,11 @@ TEST_F(ExprOptimizerTest, rewritesWithConstantFolding) {
       "array_sort(c0, (x, y) -> if(length(x) < length(y), abs(-1)::integer, if(length(x) > length(y), (-4 / 3)::integer, (0 / 3)::integer)))",
       "array_sort_desc(c0, x -> length(x))",
       type);
+  // A call is rewritten before it is folded: array_sort with a comparator runs
+  // only after the comparator becomes a key.
+  testExpression(
+      "array_sort(array['b', 'a', 'c'], (x, y) -> if(x > y, -1::integer, if(x = y, 0::integer, 1::integer)))",
+      "array['c', 'b', 'a']");
 
   testExpression(
       "reduce(c0, 8 / 2, (s, x) -> if(x % 2 = 0, s + 1, s), s -> s)",
