@@ -26,48 +26,53 @@ of plan nodes can be located at the leaves of the plan tree. These are:
 * ExchangeNode
 * MergeExchangeNode
 * ArrowStreamNode
+* FixedPointNode
+* StateSourceNode, inside the plans of a FixedPointNode
 
-Here is a list of supported plan nodes and corresponding operators.
+Here is a list of supported plan nodes, the operators they become, and their kind.
 
-==========================  ==============================================   ===========================
-Plan Node                   Operator(s)                                      Leaf Node / Source Operator
-==========================  ==============================================   ===========================
-TableScanNode               TableScan                                        Y
-ArrowStreamNode             ArrowStream                                      Y
-FilterNode                  FilterProject
-ProjectNode                 FilterProject
-AggregationNode             HashAggregation or StreamingAggregation
-GroupIdNode                 GroupId
-MarkDistinctNode            MarkDistinct
-MarkSortedNode              MarkSorted
-ObserveNode                 Observe
-HashJoinNode                HashProbe and HashBuild
-MergeJoinNode               MergeJoin
-NestedLoopJoinNode          NestedLoopJoinProbe and NestedLoopJoinBuild
-VectorSearchJoinNode        VectorSearchJoinProbe and VectorSearchJoinBuild
-OrderByNode                 OrderBy
-TopNNode                    TopN
-LimitNode                   Limit
-UnnestNode                  Unnest
-TableWriteNode              TableWrite
-TableWriteMergeNode         TableWriteMerge
-PartitionedOutputNode       PartitionedOutput
-ExchangeNode                Exchange                                         Y
-ExpandNode                  Expand
-MergeExchangeNode           MergeExchange                                    Y
-ValuesNode                  Values                                           Y
-LocalMergeNode              LocalMerge
-LocalPartitionNode          LocalPartition and LocalExchange
-EnforceSingleRowNode        EnforceSingleRow
-EnforceDistinctNode         EnforceDistinct or StreamingEnforceDistinct
-AssignUniqueIdNode          AssignUniqueId
-WindowNode                  Window
-RowNumberNode               RowNumber
-TopNRowNumberNode           TopNRowNumber
-MixedUnionNode              MixedUnion
-RPCNode                     RPC
-PythonCallNode              PythonCall
-==========================  ==============================================   ===========================
+=====================  ===============================================  ==============
+Plan Node              Operator(s)                                      Kind
+=====================  ===============================================  ==============
+AggregationNode        HashAggregation or StreamingAggregation          Aggregation
+ArrowStreamNode        ArrowStream                                      Leaf
+AssignUniqueIdNode     AssignUniqueId                                   Projection
+EnforceDistinctNode    EnforceDistinct or StreamingEnforceDistinct      Check
+EnforceSingleRowNode   EnforceSingleRow                                 Check
+ExchangeNode           Exchange                                         Shuffle
+ExpandNode             Expand                                           Projection
+FilterNode             FilterProject                                    Projection
+FixedPointNode         StateSource                                      Loop
+GroupIdNode            GroupId                                          Aggregation
+HashJoinNode           HashProbe and HashBuild                          Join
+LimitNode              Limit                                            Sort / Limit
+LocalMergeNode         LocalMerge                                       Local exchange
+LocalPartitionNode     LocalPartition and LocalExchange                 Local exchange
+MarkDistinctNode       MarkDistinct                                     Aggregation
+MarkSortedNode         MarkSorted                                       Check
+MergeExchangeNode      MergeExchange                                    Shuffle
+MergeJoinNode          MergeJoin                                        Join
+MixedUnionNode         MixedUnion                                       Local exchange
+NestedLoopJoinNode     NestedLoopJoinProbe and NestedLoopJoinBuild      Join
+ObserveNode            Observe                                          Aggregation
+OrderByNode            OrderBy                                          Sort / Limit
+PartitionedOutputNode  PartitionedOutput                                Shuffle
+ProjectNode            FilterProject                                    Projection
+PythonCallNode         PythonCall                                       Projection
+RowNumberNode          RowNumber                                        Window
+RPCNode                RPC                                              Projection
+StateHashJoinNode      StateHashJoin                                    Loop
+StateSourceNode        StateSource                                      Loop
+TableScanNode          TableScan                                        Leaf
+TableWriteMergeNode    TableWriteMerge                                  Write
+TableWriteNode         TableWrite                                       Write
+TopNNode               TopN                                             Sort / Limit
+TopNRowNumberNode      TopNRowNumber                                    Window
+UnnestNode             Unnest                                           Projection
+ValuesNode             Values                                           Leaf
+VectorSearchJoinNode   VectorSearchJoinProbe and VectorSearchJoinBuild  Join
+WindowNode             Window                                           Window
+=====================  ===============================================  ==============
 
 Plan Nodes
 ----------
@@ -1196,6 +1201,103 @@ This operator performs a UNION ALL. It does not deduplicate rows.
     - Optional list of per-source batch sizes that controls how many rows are
       taken from each source when mixing. If not specified or set to zero for a
       source, a default batch size is used.
+
+FixedPointNode
+~~~~~~~~~~~~~~
+
+The fixed point runs a set of plans repeatedly over state that persists across
+iterations, until a convergence test stops it or an iteration limit is reached.
+One node expresses:
+
+* recursive CTEs;
+* variable-length graph paths and shortest paths;
+* connected components;
+* iterative algorithms such as PageRank and KMeans.
+
+The node holds:
+
+* State declarations. Each names an entry of state that lives for the whole
+  loop, with an optional plan that produces its initial value once, before the
+  first iteration. A vector entry holds row batches, read with a
+  StateSourceNode; it either replaces its contents on each write or appends to
+  them. A hash table entry is built once and probed with a StateHashJoinNode.
+* A body: plans that run as concurrent sub-tasks in each iteration, connected
+  by shuffles when the fixed point runs on several workers. The rows the root
+  plan produces are written to the output state entry.
+* A convergence configuration: an optional plan, run after each iteration,
+  whose single BOOLEAN output stops the loop when true, and an iteration limit
+  that always applies.
+
+The output state entry is the loop variable. Every other entry is read-only
+after its initial value. When the loop ends, the node emits the final contents
+of the output entry.
+
+The node is a leaf of its plan tree. The task that runs it also runs the loop:
+it creates the sub-tasks for each iteration and waits for them. The node's
+StateSource operator waits for the loop to finish, then emits the output entry.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - stateDeclarations
+    - Named state entries that persist across iterations, each a vector or a hash table, with an optional plan that produces its initial value.
+  * - body
+    - Plans that run in each iteration. The rows of the root plan are written to the output state entry.
+  * - convergenceConfig
+    - Convergence plan, maximum number of iterations, and whether reaching the maximum fails the query or returns the current result. Optionally, the loop can stop on the first iteration that writes no rows.
+  * - outputStateEntry
+    - Name of the vector state entry the body writes and the node emits.
+  * - outputOnWorkerZero
+    - When true, only worker 0 emits the output entry. For an entry every worker holds in full.
+
+StateSourceNode
+~~~~~~~~~~~~~~~
+
+Reads a vector state entry of the enclosing FixedPointNode as row batches. It is
+a leaf node, used as the first node of a plan inside a fixed point. A read can
+output any of the entry's columns, in any order, under names of its own.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - stateName
+    - Name of the vector state entry to read.
+  * - stateColumns
+    - For each output column, the name of the entry column it reads.
+  * - delta
+    - For an entry that appends: when true, reads the rows written in the latest iteration (the frontier); when false, reads everything written so far. For an entry that replaces its contents, both read the same rows.
+  * - outputType
+    - Output columns, one per entry of stateColumns.
+
+StateHashJoinNode
+~~~~~~~~~~~~~~~~~
+
+Joins its input against a hash table state entry of the enclosing FixedPointNode.
+The table is built once and reused in every iteration. Only inner join is
+supported: input rows with no match are dropped, which is what lets a frontier
+become empty and end a recursive loop.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - stateName
+    - Name of the hash table state entry to probe.
+  * - probeKeys
+    - Input columns matched, in order, against the table's key columns.
+  * - outputType
+    - Any of the input columns and the table's payload columns, by name, in any order.
 
 Examples
 --------
