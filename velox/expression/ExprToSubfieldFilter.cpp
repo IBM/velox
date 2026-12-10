@@ -986,20 +986,25 @@ std::unique_ptr<common::Filter> makeBetweenFilter(
   if (!upper) {
     return nullptr;
   }
+  const auto integralBetween =
+      [&](int64_t low, int64_t high) -> std::unique_ptr<common::Filter> {
+    if (negated) {
+      return common::Filter::notBetween(low, high);
+    }
+    return common::Filter::between(low, high);
+  };
   switch (lower->typeKind()) {
+    case TypeKind::TINYINT:
+      return integralBetween(
+          singleValue<int8_t>(lower), singleValue<int8_t>(upper));
+    case TypeKind::SMALLINT:
+      return integralBetween(
+          singleValue<int16_t>(lower), singleValue<int16_t>(upper));
     case TypeKind::INTEGER:
-      if (negated) {
-        return common::Filter::notBetween(
-            singleValue<int32_t>(lower), singleValue<int32_t>(upper));
-      }
-      return common::Filter::between(
+      return integralBetween(
           singleValue<int32_t>(lower), singleValue<int32_t>(upper));
     case TypeKind::BIGINT:
-      if (negated) {
-        return common::Filter::notBetween(
-            singleValue<int64_t>(lower), singleValue<int64_t>(upper));
-      }
-      return common::Filter::between(
+      return integralBetween(
           singleValue<int64_t>(lower), singleValue<int64_t>(upper));
     case TypeKind::DOUBLE:
       return negated

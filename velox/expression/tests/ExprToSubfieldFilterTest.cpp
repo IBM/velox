@@ -395,13 +395,26 @@ TEST_F(ExprToSubfieldFilterTest, prefixedFunctionNames) {
 }
 
 TEST_F(ExprToSubfieldFilterTest, between) {
-  auto call = parseCallExpr("a between 40 and 42", ROW("a", BIGINT()));
-  auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
-
-  ASSERT_TRUE(filter);
-  validateSubfield(subfield, {"a"});
-
-  VELOX_ASSERT_FILTER(common::Filter::between(40, 42), filter);
+  for (const auto& type :
+       std::vector<TypePtr>{TINYINT(), SMALLINT(), INTEGER(), BIGINT()}) {
+    SCOPED_TRACE(type->toString());
+    auto call = parseCallExpr(
+        fmt::format(
+            "a between cast(40 as {0}) and cast(42 as {0})", type->toString()),
+        ROW("a", type));
+    {
+      auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
+      ASSERT_TRUE(filter);
+      validateSubfield(subfield, {"a"});
+      VELOX_ASSERT_FILTER(common::Filter::between(40, 42), filter);
+    }
+    {
+      auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/true);
+      ASSERT_TRUE(filter);
+      validateSubfield(subfield, {"a"});
+      VELOX_ASSERT_FILTER(common::Filter::notBetween(40, 42), filter);
+    }
+  }
 }
 
 // IN pushes as a subfield filter in both list encodings: the folded
