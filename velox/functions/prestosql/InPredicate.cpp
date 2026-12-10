@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
+#include <bit>
+
 #include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/type/Filter.h"
@@ -202,6 +205,20 @@ std::pair<std::unique_ptr<common::Filter>, bool> createBigintValuesFilter(
   return {common::createBigintValues(values, nullAllowed), false};
 }
 
+template <typename T>
+int64_t floatingPointFilterKey(T value) {
+  if (value == 0) {
+    value = 0;
+  } else if (std::isnan(value)) {
+    value = std::numeric_limits<T>::quiet_NaN();
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    return std::bit_cast<int32_t>(value);
+  } else {
+    return std::bit_cast<int64_t>(value);
+  }
+}
+
 // For double, cast double to Int64 and reuse Int64 filters
 // For float, cast float to Int32 and promote to Int64
 template <typename T>
@@ -225,23 +242,7 @@ createFloatingPointValuesFilter(
   // as it does not support NaN as a bound for specifying a range.
   std::vector<int64_t> intValues(values.size());
   for (size_t i = 0; i < values.size(); ++i) {
-    if (std::isnan(values[i])) {
-      // We de-normalize NaN values to ensure different binary representations
-      // are treated the same.
-      values[i] = std::numeric_limits<T>::quiet_NaN();
-    }
-    if constexpr (std::is_same_v<T, float>) {
-      if (values[i] == float{}) {
-        values[i] = 0;
-      }
-      intValues[i] = reinterpret_cast<const int32_t&>(
-          values[i]); // silently promote to int64
-    } else {
-      if (values[i] == double{}) {
-        values[i] = 0;
-      }
-      intValues[i] = reinterpret_cast<const int64_t&>(values[i]);
-    }
+    intValues[i] = floatingPointFilterKey(values[i]);
   }
   return {common::createBigintValues(intValues, nullAllowed), false};
 }
@@ -441,28 +442,12 @@ class InPredicate : public exec::VectorFunction {
         break;
       case TypeKind::REAL:
         applyTyped<float>(rows, input, context, result, [&](float value) {
-          if (value == float{}) {
-            value = 0;
-          } else if (std::isnan(value)) {
-            // We de-normalize NaN values to ensure different binary
-            // representations
-            // are treated the same.
-            value = std::numeric_limits<float>::quiet_NaN();
-          }
-          return filter_->testInt64(reinterpret_cast<const int32_t&>(value));
+          return filter_->testInt64(floatingPointFilterKey(value));
         });
         break;
       case TypeKind::DOUBLE:
         applyTyped<double>(rows, input, context, result, [&](double value) {
-          if (value == double{}) {
-            value = 0;
-          } else if (std::isnan(value)) {
-            // We de-normalize NaN values to ensure different binary
-            // representations
-            // are treated the same.
-            value = std::numeric_limits<double>::quiet_NaN();
-          }
-          return filter_->testInt64(reinterpret_cast<const int64_t&>(value));
+          return filter_->testInt64(floatingPointFilterKey(value));
         });
         break;
       case TypeKind::BOOLEAN:
