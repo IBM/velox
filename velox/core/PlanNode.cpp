@@ -4553,6 +4553,7 @@ void PlanNode::registerSerDe() {
   registry.Register("MergeJoinNode", MergeJoinNode::create);
   registry.Register("IndexLookupJoinNode", IndexLookupJoinNode::create);
   registry.Register("NestedLoopJoinNode", NestedLoopJoinNode::create);
+  registry.Register("LazyDereferenceNode", LazyDereferenceNode::create);
   registry.Register("LimitNode", LimitNode::create);
   registry.Register("LocalMergeNode", LocalMergeNode::create);
   registry.Register("LocalPartitionNode", LocalPartitionNode::create);
