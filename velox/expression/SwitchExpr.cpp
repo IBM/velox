@@ -199,4 +199,40 @@ TypePtr IfCallToSpecialForm::resolveTypeWithCoercions(
 
   return resolveTypeInt(argTypes, true, coercions, coercer);
 }
+
+SpecialFormSignatures SwitchCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              FunctionSignatureBuilder()
+                  .typeVariable("T")
+                  .argumentType("boolean")
+                  .argumentType("T")
+                  .returnType("T")
+                  .build(),
+          },
+  };
+}
+
+SpecialFormSignatures IfCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              FunctionSignatureBuilder()
+                  .typeVariable("T")
+                  .argumentType("boolean")
+                  .argumentType("T")
+                  .returnType("T")
+                  .build(),
+              FunctionSignatureBuilder()
+                  .typeVariable("T")
+                  .argumentType("boolean")
+                  .argumentType("T")
+                  .argumentType("T")
+                  .returnType("T")
+                  .build(),
+          },
+      .complete = true,
+  };
+}
 } // namespace facebook::velox::exec

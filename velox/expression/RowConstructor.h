@@ -30,5 +30,9 @@ class RowConstructorCallToSpecialForm : public FunctionCallToSpecialForm {
       const core::QueryConfig& config) override;
 
   VectorFunctionMetadata metadata() const override;
+
+  /// Returns the signature for one field. The list is partial: a ROW type in a
+  /// signature has a fixed number of fields.
+  SpecialFormSignatures signatures() const override;
 };
 } // namespace facebook::velox::exec

@@ -74,6 +74,10 @@ class SwitchCallToSpecialForm : public FunctionCallToSpecialForm {
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();
   }
+
+  /// Returns the signature for one condition/value pair. The list is partial:
+  /// a signature can repeat only its last argument, not condition/value pairs.
+  SpecialFormSignatures signatures() const override;
 };
 
 class IfCallToSpecialForm : public SwitchCallToSpecialForm {
@@ -88,6 +92,10 @@ class IfCallToSpecialForm : public SwitchCallToSpecialForm {
       const std::vector<TypePtr>& argTypes,
       std::vector<TypePtr>& coercions,
       const TypeCoercer& coercer) override;
+
+  /// Returns the complete list: a boolean condition, a 'then' value and an
+  /// optional 'else' value of the same type.
+  SpecialFormSignatures signatures() const override;
 };
 
 } // namespace facebook::velox::exec

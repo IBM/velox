@@ -66,4 +66,17 @@ VectorFunctionMetadata RowConstructorCallToSpecialForm::metadata() const {
       expression::kRowConstructor);
   return metadata.value();
 }
+
+SpecialFormSignatures RowConstructorCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              FunctionSignatureBuilder()
+                  .typeVariable("T")
+                  .argumentType("T")
+                  .returnType("row(T)")
+                  .build(),
+          },
+  };
+}
 } // namespace facebook::velox::exec

@@ -14,24 +14,52 @@
  * limitations under the License.
  */
 #include "velox/expression/fuzzer/SpecialFormSignatureGenerator.h"
+#include "velox/expression/ExprConstants.h"
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/expression/signature_parser/ParseUtil.h"
 
 namespace facebook::velox::fuzzer {
+namespace {
+
+// Returns pointers to the signatures 'signatures' holds.
+std::vector<const exec::FunctionSignature*> toRawSignatures(
+    const std::vector<exec::FunctionSignaturePtr>& signatures) {
+  std::vector<const exec::FunctionSignature*> rawSignatures;
+  rawSignatures.reserve(signatures.size());
+  for (const auto& signature : signatures) {
+    rawSignatures.push_back(signature.get());
+  }
+  return rawSignatures;
+}
+
+} // namespace
 
 void SpecialFormSignatureGenerator::appendSpecialForms(
     FunctionSignatureMap& signatureMap,
-    const std::string& specialForms) const {
-  auto specialFormNames = exec::splitNames(specialForms);
-  for (const auto& [name, signatures] : getSignatures()) {
-    if (specialFormNames.count(name) == 0) {
-      LOG(INFO) << "Skipping special form: " << name;
+    const std::string& specialForms) {
+  for (const auto& name : exec::splitNames(specialForms)) {
+    const auto* form = exec::specialFormRegistry().getSpecialForm(name);
+    if (form == nullptr) {
+      LOG(INFO) << "Skipping special form that is not registered: " << name;
       continue;
     }
-    std::vector<const exec::FunctionSignature*> rawSignatures;
-    for (const auto& signature : signatures) {
-      rawSignatures.push_back(signature.get());
+    auto [formSignatures, complete] = form->signatures();
+    VELOX_CHECK(
+        !complete || !formSignatures.empty(),
+        "Special form must not report an empty signature list as complete: {}",
+        name);
+    if (formSignatures.empty() && name == expression::kCast) {
+      formSignatures = getSignaturesForCast();
     }
-    signatureMap.insert({name, std::move(rawSignatures)});
+    if (formSignatures.empty()) {
+      LOG(INFO) << "Skipping special form without signatures: " << name;
+      continue;
+    }
+    signatureMap.insert({name, toRawSignatures(formSignatures)});
+    formSignatures_.insert(
+        formSignatures_.end(),
+        std::make_move_iterator(formSignatures.begin()),
+        std::make_move_iterator(formSignatures.end()));
   }
 }
 
@@ -81,113 +109,6 @@ void SpecialFormSignatureGenerator::addCastFromDateSignature(
     const std::string& toType,
     std::vector<exec::FunctionSignaturePtr>& signatures) const {
   signatures.push_back(makeCastSignature("date", toType));
-}
-
-const std::unordered_map<std::string, std::vector<exec::FunctionSignaturePtr>>&
-SpecialFormSignatureGenerator::getSignatures() const {
-  const static std::
-      unordered_map<std::string, std::vector<exec::FunctionSignaturePtr>>
-          kSpecialForms{
-              {"and", getSignaturesForAnd()},
-              {"or", getSignaturesForOr()},
-              {"coalesce", getSignaturesForCoalesce()},
-              {"if", getSignaturesForIf()},
-              {"switch", getSignaturesForSwitch()},
-              {"case", getSignaturesForCase()},
-              {"cast", getSignaturesForCast()}};
-  return kSpecialForms;
-}
-
-std::vector<exec::FunctionSignaturePtr>
-SpecialFormSignatureGenerator::getSignaturesForAnd() const {
-  // Signature: and (condition,...) -> output:
-  // boolean, boolean,.. -> boolean
-  return {exec::FunctionSignatureBuilder()
-              .argumentType("boolean")
-              .variableArity("boolean")
-              .returnType("boolean")
-              .build()};
-}
-
-std::vector<exec::FunctionSignaturePtr>
-SpecialFormSignatureGenerator::getSignaturesForOr() const {
-  // Signature: or (condition,...) -> output:
-  // boolean, boolean,.. -> boolean
-  return {exec::FunctionSignatureBuilder()
-              .argumentType("boolean")
-              .variableArity("boolean")
-              .returnType("boolean")
-              .build()};
-}
-
-std::vector<exec::FunctionSignaturePtr>
-SpecialFormSignatureGenerator::getSignaturesForCoalesce() const {
-  // Signature: coalesce (input,...) -> output:
-  // T, T,.. -> T
-  return {exec::FunctionSignatureBuilder()
-              .typeVariable("T")
-              .argumentType("T")
-              .variableArity("T")
-              .returnType("T")
-              .build()};
-}
-
-std::vector<exec::FunctionSignaturePtr>
-SpecialFormSignatureGenerator::getSignaturesForIf() const {
-  // Signature: if (condition, then) -> output:
-  // boolean, T -> T
-  const auto ifThen = exec::FunctionSignatureBuilder()
-                          .typeVariable("T")
-                          .argumentType("boolean")
-                          .argumentType("T")
-                          .returnType("T")
-                          .build();
-  // Signature: if (condition, then, else) -> output:
-  // boolean, T, T -> T
-  const auto ifThenElse = exec::FunctionSignatureBuilder()
-                              .typeVariable("T")
-                              .argumentType("boolean")
-                              .argumentType("T")
-                              .argumentType("T")
-                              .returnType("T")
-                              .build();
-  return {ifThen, ifThenElse};
-}
-
-std::vector<exec::FunctionSignaturePtr>
-SpecialFormSignatureGenerator::getSignaturesForSwitch() const {
-  // Signature: Switch (condition, then) -> output:
-  // boolean, T -> T
-  // This is only used to bind to a randomly selected type for the
-  // output, then while generating arguments, an override is used
-  // to generate inputs that can create variation of multiple
-  // cases and may or may not include a final else clause.
-  return {exec::FunctionSignatureBuilder()
-              .typeVariable("T")
-              .argumentType("boolean")
-              .argumentType("T")
-              .returnType("T")
-              .build()};
-}
-
-std::vector<exec::FunctionSignaturePtr>
-SpecialFormSignatureGenerator::getSignaturesForCase() const {
-  // Signature: case (subject, when, then) -> output:
-  // S, S, R -> R
-  // CaseExpr::create resolves 'eq' for the subject type S via the
-  // VectorFunction registry, falling back to the SimpleFunction registry —
-  // the latter has a Generic<T1>, Generic<T1> eq registration so any
-  // comparable type is accepted. The fuzzer binds S to a randomly selected
-  // type and generates the variable number of WHEN/THEN pairs (and optional
-  // ELSE) via an override; this single signature defines the slot types.
-  return {exec::FunctionSignatureBuilder()
-              .typeVariable("S")
-              .typeVariable("R")
-              .argumentType("S")
-              .argumentType("S")
-              .argumentType("R")
-              .returnType("R")
-              .build()};
 }
 
 std::vector<exec::FunctionSignaturePtr>

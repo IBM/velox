@@ -14,7 +14,12 @@
  * limitations under the License.
  */
 
+#include <folly/ScopeGuard.h>
+
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/expression/SimpleFunctionRegistry.h"
+#include "velox/functions/Macros.h"
+#include "velox/functions/Registerer.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 #include <velox/vector/SimpleVector.h>
@@ -411,6 +416,37 @@ TEST_F(ComparisonsTest, equalto) {
       constructRowVector(1, false),
       constructRowVector(std::nullopt, true),
       makeNullableFlatVector<bool>({std::nullopt}));
+}
+
+// Compares two BIGINTs. Registered as 'eq' for 'case'.
+template <typename T>
+struct BigintEqFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void call(bool& result, const int64_t& left, const int64_t& right) {
+    result = left == right;
+  }
+};
+
+TEST_F(ComparisonsTest, caseSignatures) {
+  // Spark registers equalto, not the 'eq' function 'case' compares values with.
+  {
+    const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
+    ASSERT_TRUE(signatures.empty());
+    EXPECT_FALSE(complete);
+  }
+
+  // With an 'eq' for BIGINT only, 'case' compares BIGINTs only.
+  registerFunction<BigintEqFunction, bool, int64_t, int64_t>({"eq"});
+  const auto removeEq = folly::makeGuard(
+      [] { exec::mutableSimpleFunctions().removeFunction("eq"); });
+  {
+    const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
+    EXPECT_EQ(
+        signatures,
+        (std::unordered_set<std::string>{"(bigint,bigint,R) -> R"}));
+    EXPECT_FALSE(complete);
+  }
 }
 
 TEST_F(ComparisonsTest, between) {

@@ -60,6 +60,10 @@ class CoalesceCallToSpecialForm : public FunctionCallToSpecialForm {
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();
   }
+
+  /// Returns the complete list: one signature for one or more arguments of the
+  /// same type.
+  SpecialFormSignatures signatures() const override;
 };
 
 } // namespace facebook::velox::exec

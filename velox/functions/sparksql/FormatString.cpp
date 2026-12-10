@@ -628,4 +628,17 @@ exec::ExprPtr FormatStringCallToSpecialForm::constructSpecialForm(
       type, std::move(arguments), trackCpuUsage);
 }
 
+exec::SpecialFormSignatures FormatStringCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              exec::FunctionSignatureBuilder()
+                  .argumentType("varchar")
+                  .variableArity("any")
+                  .returnType("varchar")
+                  .build(),
+          },
+  };
+}
+
 } // namespace facebook::velox::functions::sparksql

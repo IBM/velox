@@ -89,9 +89,13 @@ class ExpressionFuzzer {
     // \"substr,ltrim\")."
     std::string useOnlyFunctions;
 
+    // Default for 'specialForms' and the --special_forms flag.
+    static constexpr const char* kDefaultSpecialForms =
+        "and,or,cast,coalesce,if,switch,case,at_timezone";
+
     // Comma-separated list of special forms to use in generated expression.
-    // Supported special forms: and, or, coalesce, if, switch, cast.")
-    std::string specialForms = "and,or,cast,coalesce,if,switch,case";
+    // Accepts any registered special form the fuzzer has signatures for.
+    std::string specialForms = kDefaultSpecialForms;
 
     // This list can include a mix of function names and function signatures.
     // Use function name to exclude all signatures of a given function from

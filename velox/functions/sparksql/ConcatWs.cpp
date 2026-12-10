@@ -391,4 +391,17 @@ exec::ExprPtr ConcatWsCallToSpecialForm::constructSpecialForm(
       trackCpuUsage);
 }
 
+exec::SpecialFormSignatures ConcatWsCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              exec::FunctionSignatureBuilder()
+                  .argumentType("varchar")
+                  .variableArity("varchar")
+                  .returnType("varchar")
+                  .build(),
+          },
+  };
+}
+
 } // namespace facebook::velox::functions::sparksql

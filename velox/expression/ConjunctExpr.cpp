@@ -460,4 +460,17 @@ ExprPtr ConjunctCallToSpecialForm::constructSpecialForm(
       isAnd_,
       inputsSupportFlatNoNullsFastPath);
 }
+
+SpecialFormSignatures ConjunctCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              FunctionSignatureBuilder()
+                  .argumentType("boolean")
+                  .variableArity("boolean")
+                  .returnType("boolean")
+                  .build(),
+          },
+  };
+}
 } // namespace facebook::velox::exec

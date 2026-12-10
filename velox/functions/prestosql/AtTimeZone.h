@@ -68,6 +68,10 @@ class AtTimeZoneCallToSpecialForm : public exec::FunctionCallToSpecialForm {
   /// form creates.
   exec::VectorFunctionMetadata metadata() const override;
 
+  /// Returns the complete list: one signature per value type, with this
+  /// form's result types.
+  exec::SpecialFormSignatures signatures() const override;
+
  private:
   // Names the expression in stats and errors.
   const std::string name_;

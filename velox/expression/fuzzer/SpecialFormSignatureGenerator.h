@@ -24,13 +24,17 @@ class SpecialFormSignatureGenerator {
  public:
   virtual ~SpecialFormSignatureGenerator() {}
 
-  /// Generates valid signatures for the specified special forms and append them
-  /// to the signature map.
+  /// Appends the signatures of the specified special forms to the signature
+  /// map. Logs and skips a name no special form is registered under. Takes the
+  /// signatures from FunctionCallToSpecialForm::signatures(), or from
+  /// getSignaturesForCast() for cast, which reports none, and logs and skips a
+  /// form with no signatures. This generator keeps the signatures, so it must
+  /// outlive the map's use of them.
   /// @param specialForms Specifies a list of special form names delimited by
   /// comma.
   void appendSpecialForms(
       FunctionSignatureMap& signatureMap,
-      const std::string& specialForms) const;
+      const std::string& specialForms);
 
  protected:
   /// Generates signatures for cast from integral types to the given type and
@@ -75,31 +79,6 @@ class SpecialFormSignatureGenerator {
       const std::string& toType,
       std::vector<exec::FunctionSignaturePtr>& signatures) const;
 
-  // Returns the map of special form names to their signatures.
-  virtual const std::
-      unordered_map<std::string, std::vector<exec::FunctionSignaturePtr>>&
-      getSignatures() const;
-
-  // Returns the signatures for the 'and' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForAnd() const;
-
-  // Returns the signatures for the 'or' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForOr() const;
-
-  // Returns the signatures for the 'coalesce' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForCoalesce()
-      const;
-
-  // Returns the signatures for the 'if' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForIf() const;
-
-  // Returns the signatures for the 'switch' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForSwitch()
-      const;
-
-  // Returns the signatures for the 'case' special form.
-  virtual std::vector<exec::FunctionSignaturePtr> getSignaturesForCase() const;
-
   // Returns the common signatures for the 'cast' special form.
   std::vector<exec::FunctionSignaturePtr> getCommonSignaturesForCast() const;
 
@@ -125,6 +104,10 @@ class SpecialFormSignatureGenerator {
       "DECIMAL(18, 6)",
       "DECIMAL(38, 18)",
       "DECIMAL(38, 38)"};
+
+ private:
+  // Signatures that signature maps point into.
+  std::vector<exec::FunctionSignaturePtr> formSignatures_;
 };
 
 } // namespace facebook::velox::fuzzer

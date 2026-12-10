@@ -407,4 +407,78 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
       config);
 }
 
+namespace {
+
+// Returns a type variable name that 'variables' does not use.
+std::string unusedVariableName(
+    const std::unordered_map<std::string, SignatureVariable>& variables) {
+  std::string name{"R"};
+  for (int i = 0; variables.contains(name); ++i) {
+    name = fmt::format("R{}", i);
+  }
+  return name;
+}
+
+// Returns (X,X,R) -> R for an 'eq' signature (X,X) -> boolean, keeping eq's
+// variables and constraints. Returns nullptr for any other signature.
+FunctionSignaturePtr caseSignature(const FunctionSignature& eq) {
+  const auto& arguments = eq.argumentTypes();
+  if (arguments.size() != 2 || eq.variableArity() ||
+      arguments[0] != arguments[1] || eq.returnType().baseName() != "boolean") {
+    return nullptr;
+  }
+  auto variables = eq.variables();
+  const auto result = unusedVariableName(variables);
+  variables.emplace(
+      result,
+      SignatureVariable(result, std::nullopt, ParameterType::kTypeParameter));
+  return std::make_shared<FunctionSignature>(
+      std::move(variables),
+      TypeSignature(result, {}),
+      std::vector<TypeSignature>{
+          arguments[0], arguments[0], TypeSignature(result, {})},
+      std::vector<bool>(3, false),
+      /*variableArity=*/false);
+}
+
+// Returns true if 'eq' takes two arguments of one bare type variable, so it
+// accepts every type its variable allows.
+bool isGeneric(const FunctionSignature& eq) {
+  const auto& argument = eq.argumentTypes()[0];
+  const auto it = eq.variables().find(argument.baseName());
+  return argument.parameters().empty() && it != eq.variables().end() &&
+      it->second.isTypeParameter();
+}
+
+} // namespace
+
+SpecialFormSignatures CaseCallToSpecialForm::signatures() const {
+  // Calls compare the subject with each WHEN value using 'eq', so the
+  // signatures follow eq's.
+  std::vector<const FunctionSignature*> eqSignatures;
+  const auto vectorSignatures = getVectorFunctionSignatures("eq").value_or(
+      std::vector<FunctionSignaturePtr>{});
+  const auto simpleSignatures = simpleFunctions().getFunctionSignatures("eq");
+  eqSignatures.reserve(vectorSignatures.size() + simpleSignatures.size());
+  for (const auto& signature : vectorSignatures) {
+    eqSignatures.push_back(signature.get());
+  }
+  for (const auto* signature : simpleSignatures) {
+    eqSignatures.push_back(signature);
+  }
+
+  SpecialFormSignatures signatures;
+  for (const auto* eq : eqSignatures) {
+    auto signature = caseSignature(*eq);
+    if (signature == nullptr) {
+      continue;
+    }
+    if (isGeneric(*eq)) {
+      return {.signatures = {std::move(signature)}};
+    }
+    signatures.signatures.push_back(std::move(signature));
+  }
+  return signatures;
+}
+
 } // namespace facebook::velox::exec

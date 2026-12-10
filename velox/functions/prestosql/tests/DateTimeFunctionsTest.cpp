@@ -263,6 +263,26 @@ TEST_F(DateTimeFunctionsTest, atTimezoneResultTypes) {
   }
 }
 
+TEST_F(DateTimeFunctionsTest, atTimezoneSignatures) {
+  const std::vector<std::pair<std::string, std::unordered_set<std::string>>>
+      expectedSignatures{
+          {"at_timezone",
+           {"(timestamp,varchar) -> timestamp with time zone",
+            "(timestamp with time zone,varchar) -> timestamp with time zone",
+            "(time with time zone,varchar) -> time with time zone"}},
+          {"session_at_timezone",
+           {"(timestamp,varchar) -> timestamp",
+            "(timestamp with time zone,varchar) -> timestamp",
+            "(time with time zone,varchar) -> time with time zone"}},
+      };
+  for (const auto& [name, expected] : expectedSignatures) {
+    SCOPED_TRACE(name);
+    const auto [signatures, complete] = getSpecialFormSignatureStrings(name);
+    EXPECT_EQ(signatures, expected);
+    EXPECT_TRUE(complete);
+  }
+}
+
 TEST_F(DateTimeFunctionsTest, atTimezoneResultTypeMismatch) {
   std::vector<exec::ExprPtr> inputs{
       std::make_shared<exec::ConstantExpr>(makeConstant(Timestamp(0, 0), 1)),

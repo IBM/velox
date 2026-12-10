@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/functions/sparksql/ConcatWs.h"
 #include <stdint.h>
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Type.h"
@@ -84,6 +85,15 @@ class ConcatWsTest : public SparkFunctionBaseTest {
     }
   }
 };
+
+TEST_F(ConcatWsTest, signatures) {
+  const auto [signatures, complete] =
+      getSpecialFormSignatureStrings(ConcatWsCallToSpecialForm::kConcatWs);
+  EXPECT_EQ(
+      signatures,
+      (std::unordered_set<std::string>{"(varchar,varchar...) -> varchar"}));
+  EXPECT_FALSE(complete);
+}
 
 TEST_F(ConcatWsTest, stringArgs) {
   // Test with constant args.

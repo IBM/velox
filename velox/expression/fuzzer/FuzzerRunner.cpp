@@ -100,9 +100,9 @@ DEFINE_string(
 
 DEFINE_string(
     special_forms,
-    "and,or,cast,coalesce,if,switch,case",
+    facebook::velox::fuzzer::ExpressionFuzzer::Options::kDefaultSpecialForms,
     "Comma-separated list of special forms to use in generated expression. "
-    "Supported special forms: and, or, coalesce, if, switch, case, cast.");
+    "Accepts any registered special form the fuzzer has signatures for.");
 
 DEFINE_int32(
     velox_fuzzer_max_level_of_nesting,

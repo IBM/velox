@@ -240,6 +240,11 @@ class DecimalRoundCallToSpecialForm : public exec::FunctionCallToSpecialForm {
     return exec::VectorFunctionMetadata{};
   }
 
+  // Returns an empty list: the caller sets the result type.
+  exec::SpecialFormSignatures signatures() const override {
+    return {};
+  }
+
   exec::ExprPtr constructSpecialForm(
       const TypePtr& type,
       std::vector<exec::ExprPtr>&& args,

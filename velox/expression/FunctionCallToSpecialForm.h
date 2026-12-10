@@ -19,13 +19,34 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/FunctionMetadata.h"
+#include "velox/expression/FunctionSignature.h"
 #include "velox/type/Type.h"
 #include "velox/type/TypeCoercer.h"
 
 namespace facebook::velox::exec {
+/// Signatures a special form reports through
+/// FunctionCallToSpecialForm::signatures(). A form whose calls no finite list
+/// covers, such as switch with its repeating condition/value pairs, reports a
+/// partial list. A form whose result type the caller sets, such as cast,
+/// reports an empty list.
+struct SpecialFormSignatures {
+  /// Signatures with result types as the form resolves them. The form accepts
+  /// the argument types of every call that binds one of them, though it may
+  /// still reject argument values, such as a null constant. Types are compared
+  /// without ROW field names, as the signature binder does; the form may still
+  /// check the field names of its arguments.
+  std::vector<FunctionSignaturePtr> signatures;
+
+  /// True if every call the form accepts without coercions binds one of
+  /// 'signatures'. An empty list is never complete.
+  bool complete{false};
+};
+
 /// Compiles calls to a function name into a special form. The form resolves
 /// the result type, builds the expression and, through metadata(), describes
-/// the call to planners. Register one with registerFunctionCallToSpecialForm.
+/// the call to planners. Through signatures(), it lists the signatures it
+/// accepts and says whether the list is complete. Register one with
+/// registerFunctionCallToSpecialForm.
 class FunctionCallToSpecialForm {
  public:
   virtual ~FunctionCallToSpecialForm() {}
@@ -67,6 +88,17 @@ class FunctionCallToSpecialForm {
   }
 #else
   virtual VectorFunctionMetadata metadata() const = 0;
+#endif
+
+  /// Returns this form's signatures, as SpecialFormSignatures describes them.
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+  // TODO: Remove once Prestissimo's test AtTimezoneSpecialForm implements
+  // signatures().
+  virtual SpecialFormSignatures signatures() const {
+    VELOX_FAIL("Special form does not implement signatures()");
+  }
+#else
+  virtual SpecialFormSignatures signatures() const = 0;
 #endif
 };
 

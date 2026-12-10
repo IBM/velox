@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/functions/sparksql/FormatString.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
@@ -241,6 +242,19 @@ TEST_F(FormatStringTest, printfAlias) {
       "printf('id=%04d', c0)", makeRowVector({integers}));
   auto expected = makeFlatVector<StringView>({"id=0001", "id=0042"});
   velox::test::assertEqualVectors(expected, result);
+}
+
+TEST_F(FormatStringTest, signatures) {
+  for (const auto* name :
+       {FormatStringCallToSpecialForm::kFormatString,
+        FormatStringCallToSpecialForm::kPrintf}) {
+    SCOPED_TRACE(name);
+    const auto [signatures, complete] = getSpecialFormSignatureStrings(name);
+    EXPECT_EQ(
+        signatures,
+        (std::unordered_set<std::string>{"(varchar,any...) -> varchar"}));
+    EXPECT_FALSE(complete);
+  }
 }
 
 TEST_F(FormatStringTest, tryHandlesRowLocalErrors) {

@@ -89,18 +89,8 @@ static std::pair<std::string, std::string> splitSignature(
 // Returns if `functionName` is deterministic. Returns true if the function was
 // not found or determinism cannot be established.
 bool isDeterministic(const std::string& functionName) {
-  // We know that the 'cast', 'and', and 'or' special forms are deterministic.
-  // Hard-code them here because they are not real functions and hence cannot
-  // be resolved by the code below.
-  if (functionName == "and" || functionName == "or" ||
-      functionName == "coalesce" || functionName == "if" ||
-      functionName == "switch" || functionName == "cast") {
-    return true;
-  }
-
   const auto determinism = velox::isDeterministic(functionName);
   if (!determinism.has_value()) {
-    // functionName must be a special form.
     LOG(WARNING) << "Unable to determine if '" << functionName
                  << "' is deterministic or not. Assuming it is.";
     return true;

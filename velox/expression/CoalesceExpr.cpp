@@ -165,4 +165,19 @@ ExprPtr CoalesceCallToSpecialForm::constructSpecialForm(
   return std::make_shared<CoalesceExpr>(
       type, std::move(compiledChildren), inputsSupportFlatNoNullsFastPath);
 }
+
+SpecialFormSignatures CoalesceCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              FunctionSignatureBuilder()
+                  .typeVariable("T")
+                  .argumentType("T")
+                  .variableArity("T")
+                  .returnType("T")
+                  .build(),
+          },
+      .complete = true,
+  };
+}
 } // namespace facebook::velox::exec

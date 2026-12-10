@@ -127,6 +127,14 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   VectorFunctionMetadata metadata() const override {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();
   }
+
+  /// Returns signatures for a subject and one WHEN/THEN pair: (X,X,R) -> R for
+  /// each 'eq' signature (X,X) -> boolean, or only the one from an 'eq' that
+  /// takes a bare type variable, which covers the others. The list
+  /// is empty when no 'eq' signature compares two arguments of the same type.
+  /// It is partial: a signature can repeat only its last argument, not
+  /// WHEN/THEN pairs.
+  SpecialFormSignatures signatures() const override;
 };
 
 } // namespace facebook::velox::exec

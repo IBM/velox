@@ -15,6 +15,9 @@
  */
 #include "velox/functions/prestosql/AtTimeZone.h"
 
+#include <fmt/ranges.h>
+#include <algorithm>
+
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/expression/SimpleFunctionAdapter.h"
@@ -28,17 +31,31 @@
 namespace facebook::velox::functions::prestosql {
 namespace {
 
+// Returns the value types the form accepts without coercions.
+std::vector<TypePtr> valueTypes() {
+  return {TIMESTAMP(), TIMESTAMP_WITH_TIME_ZONE(), TIME_WITH_TIME_ZONE()};
+}
+
+// Lists the value types as error messages show them: "A, B or C".
+std::string valueTypeNames() {
+  const auto types = valueTypes();
+  return fmt::format(
+      "{} or {}",
+      fmt::join(types.begin(), types.end() - 1, ", "),
+      types.back());
+}
+
 // Applies the type rules to final argument types and returns the result type.
 TypePtr resolveResultType(
     const std::vector<TypePtr>& argTypes,
     bool ignoreTimeZoneLabel) {
   const auto& valueType = argTypes[0];
   VELOX_USER_CHECK(
-      valueType->equivalent(*TIMESTAMP()) ||
-          isTimestampWithTimeZoneType(valueType) ||
-          isTimeWithTimeZone(valueType),
-      "AT TIME ZONE value must be TIMESTAMP, TIMESTAMP WITH TIME ZONE or TIME "
-      "WITH TIME ZONE, but got: {}",
+      std::ranges::any_of(
+          valueTypes(),
+          [&](const auto& type) { return type->equivalent(*valueType); }),
+      "AT TIME ZONE value must be {}, but got: {}",
+      valueTypeNames(),
       valueType);
   VELOX_USER_CHECK(
       argTypes[1]->equivalent(*VARCHAR()),
@@ -186,6 +203,23 @@ exec::VectorFunctionMetadata AtTimeZoneCallToSpecialForm::metadata() const {
       .defaultNullBehavior(true)
       .owner(owner_)
       .build();
+}
+
+exec::SpecialFormSignatures AtTimeZoneCallToSpecialForm::signatures() const {
+  const auto types = valueTypes();
+  exec::SpecialFormSignatures signatures{.signatures = {}, .complete = true};
+  signatures.signatures.reserve(types.size());
+  for (const auto& valueType : types) {
+    const auto resultType =
+        resolveResultType({valueType, VARCHAR()}, ignoreTimeZoneLabel_);
+    signatures.signatures.push_back(
+        exec::FunctionSignatureBuilder()
+            .argumentType(exec::sanitizeName(valueType->toString()))
+            .argumentType("varchar")
+            .returnType(exec::sanitizeName(resultType->toString()))
+            .build());
+  }
+  return signatures;
 }
 
 } // namespace facebook::velox::functions::prestosql

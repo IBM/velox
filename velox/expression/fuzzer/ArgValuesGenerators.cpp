@@ -558,8 +558,8 @@ std::vector<core::TypedExprPtr> AtTimezoneArgValuesGenerator::generate(
   std::vector<core::TypedExprPtr> inputExpressions{
       signature.args.size(), nullptr};
 
-  // First argument - use default generation (TIME WITH TIME ZONE or TIMESTAMP
-  // WITH TIME ZONE)
+  // First argument - use default generation (TIMESTAMP, TIMESTAMP WITH TIME
+  // ZONE or TIME WITH TIME ZONE).
   state.customInputGenerators_.emplace_back(nullptr);
   inputExpressions[0] = std::make_shared<core::FieldAccessTypedExpr>(
       signature.args[0], state.inputRowNames_[state.inputRowNames_.size() - 2]);

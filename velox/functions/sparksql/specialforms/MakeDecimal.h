@@ -40,6 +40,11 @@ class MakeDecimalCallToSpecialForm : public exec::FunctionCallToSpecialForm {
     return exec::VectorFunctionMetadata{};
   }
 
+  /// Returns an empty list: the caller sets the result type.
+  exec::SpecialFormSignatures signatures() const override {
+    return {};
+  }
+
   static constexpr const char* kMakeDecimal = "make_decimal";
 };
 } // namespace facebook::velox::functions::sparksql

@@ -396,6 +396,12 @@ class FunctionBaseTest : public testing::Test,
   static std::unordered_set<std::string> getSignatureStrings(
       const std::string& functionName);
 
+  /// Returns the signatures a given special form reports, serialized to
+  /// strings, and whether the list is complete. Fails if no special form is
+  /// registered under 'name'.
+  static std::pair<std::unordered_set<std::string>, bool>
+  getSpecialFormSignatureStrings(const std::string& name);
+
   /// Given an expression, a list of inputs and expected results, generate
   /// dictionary-encoded and constant-encoded vectors, evaluate the expression
   /// and verify the results.

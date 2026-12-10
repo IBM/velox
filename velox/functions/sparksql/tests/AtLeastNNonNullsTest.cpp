@@ -94,6 +94,16 @@ TEST_F(AtLeastNNonNullsTest, basic) {
   testAtLeastNNonNulls(4, {maps, arrays, consts, dicts}, expected);
 }
 
+TEST_F(AtLeastNNonNullsTest, signatures) {
+  const auto [signatures, complete] = getSpecialFormSignatureStrings(
+      AtLeastNNonNullsCallToSpecialForm::kAtLeastNNonNulls);
+  EXPECT_EQ(
+      signatures,
+      (std::unordered_set<std::string>{
+          "(constant integer,any,any...) -> boolean"}));
+  EXPECT_FALSE(complete);
+}
+
 TEST_F(AtLeastNNonNullsTest, error) {
   auto input = makeFlatVector<int32_t>({1, 2, 3});
 
