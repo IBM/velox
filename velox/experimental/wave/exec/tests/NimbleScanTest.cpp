@@ -2184,10 +2184,15 @@ TEST_F(NimbleScanTest, unsupportedFilters) {
 // Scans files whose leaves are compressed. The payloads are decompressed on
 // the host.
 TEST_F(NimbleScanTest, compressed) {
-  for (auto compression :
-       {CompressionType::Zstd,
-        CompressionType::MetaInternal,
-        CompressionType::OpenZL}) {
+  std::vector<CompressionType> compressions{
+      CompressionType::Zstd,
+      CompressionType::OpenZL,
+  };
+#ifndef DISABLE_META_INTERNAL_COMPRESSOR
+  // The Meta-internal compressor exists only in the internal build.
+  compressions.push_back(CompressionType::MetaInternal);
+#endif
+  for (auto compression : compressions) {
     SCOPED_TRACE(nimble::toString(compression));
     vectors_.clear();
     compression_ = compression;

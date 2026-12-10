@@ -21,3 +21,7 @@ target_link_libraries(velox_wave_dwio Folly::folly fmt::fmt xsimd)
 add_library(velox_wave_split_reader ReaderTreeCache.cpp StripedSplitReader.cpp)
 
 target_link_libraries(velox_wave_split_reader velox_wave_dwio velox_wave_exec)
+
+if(${VELOX_ENABLE_NIMBLE})
+  add_subdirectory(nimble)
+endif()

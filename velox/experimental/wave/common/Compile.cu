@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include <gflags/gflags.h>
 #include <nvrtc.h>
+#include <atomic>
 #include <chrono>
 #include "velox/experimental/wave/common/Cuda.h"
 #include "velox/experimental/wave/common/CudaUtil.cuh"
@@ -345,9 +346,18 @@ void ensureInit() {
 
 } // namespace
 
+namespace {
+std::atomic<int64_t> numModuleLaunches{0};
+} // namespace
+
 // static
 void CompiledModule::initialize() {
   ensureInit();
+}
+
+// static
+int64_t CompiledModule::numLaunches() {
+  return numModuleLaunches.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -567,6 +577,7 @@ void CompiledModuleImpl::launch(
     Stream* stream,
     void** args) {
   allowLargeDynamicShared(kernelIdx, shared);
+  numModuleLaunches.fetch_add(1, std::memory_order_relaxed);
   auto result = cuLaunchKernel(
       kernels_[kernelIdx],
       numBlocks,
@@ -590,6 +601,7 @@ void CompiledModuleImpl::launchCooperative(
     Stream* stream,
     void** args) {
   allowLargeDynamicShared(kernelIdx, shared);
+  numModuleLaunches.fetch_add(1, std::memory_order_relaxed);
   auto result = cuLaunchCooperativeKernel(
       kernels_[kernelIdx],
       numBlocks,

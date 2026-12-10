@@ -330,6 +330,11 @@ struct CompiledModule {
       const std::string& cubinPath,
       const KernelSpec& spec);
 
+  /// Returns the number of kernel launches of all CompiledModules in the
+  /// process, cooperative or not. Tests log it to show that they ran on the
+  /// GPU.
+  static int64_t numLaunches();
+
   virtual void launch(
       int32_t kernelIdx,
       int32_t numBlocks,

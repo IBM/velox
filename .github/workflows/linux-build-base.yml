@@ -132,6 +132,7 @@ jobs:
       BUILD_TARGETS: ${{ inputs.cmake-targets }}
     outputs:
       cudf-changes: ${{ steps.changes.outputs.cudf }}
+      wave-nimble-changes: ${{ steps.wave-nimble-changes.outputs.wave-nimble }}
       build-outcome: ${{ steps.build.outcome }}
       build-failure-details: ${{ steps.build-errors.outputs.build-failure-details }}
       test-outcome: ${{ steps.retry-tests.outcome != 'skipped' && steps.retry-tests.outcome || steps.tests.outcome }}
@@ -429,6 +430,49 @@ jobs:
             _build/release/velox/experimental/ucx-exchange/tests/CTestTestfile.cmake
           retention-days: ${{ env.RETENTION }}
 
+      - name: Check Wave Nimble GPU Changes
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: wave-nimble-changes
+        # The Wave Nimble reader tests need a GPU; the wave-nimble-gpu-tests
+        # job runs them on the binaries this build uploads.
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && always() }}
+        with:
+          filters: |
+            wave-nimble:
+              - 'velox/experimental/wave/**'
+              - 'velox/dwio/nimble/**'
+              - '.github/scripts/check-gpu-test-log.sh'
+
+      - name: Copy Shared Libraries for the Wave Nimble GPU Tests
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.wave-nimble-changes.outputs.wave-nimble == 'true' && always() }}
+        env:
+          WAVE_TESTS_DIR: _build/release/velox/experimental/wave/exec/tests
+        run: |
+          mkdir -p "$WAVE_TESTS_DIR/wave-libs"
+          # The libraries of the tests except those of the C runtime and the
+          # CUDA driver, which the GPU runner has.
+          for exe in velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+            ldd "$WAVE_TESTS_DIR/$exe"
+          done |
+            sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
+            grep -vE '^/(lib|usr/lib|lib64)/(libcuda|librt\.so|libm\.so|libstdc\+\+\.so|ld-linux-x86-64\.so|libc\.so)' |
+            sort -u |
+            xargs -r -I {} cp -L {} "$WAVE_TESTS_DIR/wave-libs/"
+          tar -cvf "$WAVE_TESTS_DIR/wave-libs.tar" -C "$WAVE_TESTS_DIR" wave-libs
+
+      - name: Upload the Wave Nimble GPU Tests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.wave-nimble-changes.outputs.wave-nimble == 'true' && always() }}
+        with:
+          name: wavenimblegputests
+          path: |
+            velox/experimental/wave/exec/tests/CMakeLists.txt
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_test
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_fuzzer_test
+            _build/release/velox/experimental/wave/exec/tests/CTestTestfile.cmake
+            _build/release/velox/experimental/wave/exec/tests/wave-libs.tar
+          retention-days: ${{ env.RETENTION }}
+
   adapters-build-status:
     if: always()
     needs: adapters
@@ -577,6 +621,61 @@ jobs:
         run: |
           cd "$UCX_EXCHANGE_DIR/tests"
           ctest --output-on-failure
+
+  wave-nimble-gpu-tests:
+    # Runs the Wave Nimble reader tests, which need a GPU, on the binaries of
+    # the adapters build. The adapters build compiles CUDA for sm_70, which the
+    # T4 (sm_75) runs. Wave compiles its kernels at run time with NVRTC, which
+    # needs the CUDA headers and NVRTC's builtins library of the CUDA version
+    # of the build.
+    runs-on: 4-core-ubuntu-gpu-t4
+    needs: adapters
+    if: ${{ inputs.is-full-mode && ! inputs.use-clang && needs.adapters.outputs.wave-nimble-changes == 'true' && needs.adapters.result == 'success' && always() }}
+    timeout-minutes: 60
+    env:
+      WAVE_TESTS_DIR: _build/release/velox/experimental/wave/exec/tests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Install Packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake patchelf cuda-toolkit-12-9
+
+      - name: Check NVIDIA Driver Version
+        run: |
+          nvidia-smi
+
+      - name: Download the Wave Nimble GPU Tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wavenimblegputests
+
+      - name: Adapt Downloaded Files
+        run: |
+          # The test file names the build container's workspace.
+          sed -i "s|/__w/velox/velox|${GITHUB_WORKSPACE}|g" "$WAVE_TESTS_DIR/CTestTestfile.cmake"
+          (cd "$WAVE_TESTS_DIR" && tar -xf wave-libs.tar)
+          for exe in velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+            patchelf --force-rpath --set-rpath '$ORIGIN/wave-libs' "$WAVE_TESTS_DIR/$exe"
+            chmod +x "$WAVE_TESTS_DIR/$exe"
+          done
+
+      - name: Run the Wave Nimble GPU Tests
+        env:
+          WAVE_NVRTC_INCLUDE_PATH: /usr/local/cuda-12.9/include
+          LD_LIBRARY_PATH: /usr/local/cuda-12.9/lib64
+        run: |
+          set -o pipefail
+          cd "$WAVE_TESTS_DIR"
+          # Verbose, so that the log shows the GPU and the kernel launches of
+          # each test.
+          ctest -V --no-tests=error --timeout 2400 \
+            -R '^velox_wave_nimble_(fuzzer_)?test$' 2>&1 | tee /tmp/wave-gpu-tests.log
+          "$GITHUB_WORKSPACE/.github/scripts/check-gpu-test-log.sh" \
+            /tmp/wave-gpu-tests.log "Wave GPU" "Wave GPU kernel launches in "
 
   faiss-gpu:
     # Builds FAISS GPU with cuVS, which the adapters build leaves out.
