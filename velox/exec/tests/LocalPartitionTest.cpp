@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/exec/LocalPartition.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/OperatorType.h"
@@ -492,6 +493,19 @@ TEST_F(LocalPartitionTest, maxBufferSizeGather) {
           .assertResults({Variant(2'100LL), Variant(-71), Variant(228)});
 
   verifyExchangeSourceOperatorStats(task, 2100, 21, 1);
+}
+
+// A local exchange buffer holds at least 1 byte, and a producer blocked on a
+// full 1-byte buffer resumes once the buffer is empty.
+TEST_F(LocalPartitionTest, tinyBuffer) {
+  VELOX_ASSERT_THROW(
+      LocalExchangeMemoryManager(0),
+      "Local exchange buffer size must be positive");
+
+  LocalExchangeMemoryManager memoryManager(1);
+  ContinueFuture future;
+  ASSERT_TRUE(memoryManager.increaseMemoryUsage(&future, 100));
+  ASSERT_EQ(memoryManager.decreaseMemoryUsage(100).size(), 1);
 }
 
 TEST_F(LocalPartitionTest, maxBufferSizePartition) {

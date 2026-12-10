@@ -299,14 +299,15 @@ class QueryConfig {
       "Maximum compiled regex patterns per function instance per thread.")
 
   /// Used for backpressure to block local exchange producers when the local
-  /// exchange buffer reaches or exceeds this size.
+  /// exchange buffer reaches or exceeds this size. Must be at least 1.
   VELOX_QUERY_CONFIG(
       kMaxLocalExchangeBufferSize,
       maxLocalExchangeBufferSize,
       "max_local_exchange_buffer_size",
       uint64_t,
       32UL << 20,
-      "Max local exchange buffer size in bytes for backpressure.")
+      "Max local exchange buffer size in bytes for backpressure. Must be at "
+      "least 1.")
 
   /// Limits the number of partitions created by a local exchange.
   VELOX_QUERY_CONFIG(
@@ -358,14 +359,14 @@ class QueryConfig {
       "Maximum vectors buffered in each local merge source.")
 
   /// Maximum size in bytes to accumulate in ExchangeQueue. Enforced
-  /// approximately, not strictly.
+  /// approximately, not strictly. Must be at least 1.
   VELOX_QUERY_CONFIG(
       kMaxExchangeBufferSize,
       maxExchangeBufferSize,
       "exchange.max_buffer_size",
       uint64_t,
       32UL << 20,
-      "Maximum bytes to accumulate in ExchangeQueue.")
+      "Maximum bytes to accumulate in ExchangeQueue. Must be at least 1.")
 
   /// Maximum size in bytes to accumulate among all sources of the merge
   /// exchange. Enforced approximately, not strictly.
@@ -526,14 +527,16 @@ class QueryConfig {
       32UL << 20,
       "Maximum bytes to buffer in PartitionedOutput operator.")
 
-  /// The maximum size in bytes for the task's buffered output.
+  /// The maximum size in bytes for the task's buffered output. Must be at
+  /// least 1.
   VELOX_QUERY_CONFIG(
       kMaxOutputBufferSize,
       maxOutputBufferSize,
       "max_output_buffer_size",
       uint64_t,
       32UL << 20,
-      "Maximum size in bytes for the task's buffered output.")
+      "Maximum size in bytes for the task's buffered output. Must be at least "
+      "1.")
 
   /// Preferred size of batches in bytes to be returned by operators from
   /// Operator::getOutput.

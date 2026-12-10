@@ -122,6 +122,7 @@ Generic Configuration
      - integer
      - 32MB
      - Used for backpressure to block local exchange producers when the local exchange buffer reaches or exceeds this size.
+       Must be at least 1.
    * - max_local_exchange_partition_count
      - integer
      - 2^32 - 1
@@ -134,7 +135,7 @@ Generic Configuration
      - 32MB
      - Size of buffer in the exchange client that holds data fetched from other nodes before it is processed.
        A larger buffer can increase network throughput for larger clusters and thus decrease query processing time
-       at the expense of reducing the amount of memory available for other usage.
+       at the expense of reducing the amount of memory available for other usage. Must be at least 1.
    * - min_exchange_output_batch_bytes
      - integer
      - 2MB
@@ -185,6 +186,7 @@ Generic Configuration
      - The maximum size in bytes for the task's buffered output.
        The producer Drivers are blocked when the buffered size exceeds this.
        The Drivers are resumed when the buffered size goes below OutputBufferManager::kContinuePct (90)% of this.
+       Must be at least 1.
    * - min_table_rows_for_parallel_join_build
      - integer
      - 1000

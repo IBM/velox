@@ -70,7 +70,10 @@ TEST_F(QueryConfigTest, outOfRangeConfig) {
         QueryConfig::kLocalMergeMaxNumMergeSources,
         QueryConfig::kLocalMergeSourceQueueSize,
         QueryConfig::kTaskWriterCount,
-        QueryConfig::kTaskPartitionedWriterCount}) {
+        QueryConfig::kTaskPartitionedWriterCount,
+        QueryConfig::kMaxLocalExchangeBufferSize,
+        QueryConfig::kMaxOutputBufferSize,
+        QueryConfig::kMaxExchangeBufferSize}) {
     SCOPED_TRACE(key);
     VELOX_ASSERT_USER_THROW(
         makeConfig(key, "0"),
@@ -90,14 +93,26 @@ TEST_F(QueryConfigTest, outOfRangeConfig) {
     EXPECT_NO_THROW(makeConfig(key, "2147483647"));
   }
 
-  for (const auto* text : {"-1", "abc", "4294967296"}) {
+  for (const auto* text : {"-1", "abc"}) {
     SCOPED_TRACE(text);
     VELOX_ASSERT_USER_THROW(
         makeConfig(QueryConfig::kMaxOutputBatchRows, text),
         fmt::format(
-            "Session property must be an integer between 0 and 4294967295: {} = {}",
+            "Session property must be a non-negative integer: {} = {}",
             QueryConfig::kMaxOutputBatchRows,
             text));
+  }
+
+  for (const auto* key :
+       {QueryConfig::kMaxLocalExchangeBufferSize,
+        QueryConfig::kMaxOutputBufferSize,
+        QueryConfig::kMaxExchangeBufferSize}) {
+    SCOPED_TRACE(key);
+    VELOX_ASSERT_USER_THROW(
+        makeConfig(key, "9223372036854775808"),
+        fmt::format(
+            "Session property cannot exceed 9223372036854775807: {}", key));
+    EXPECT_NO_THROW(makeConfig(key, "9223372036854775807"));
   }
 }
 

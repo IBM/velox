@@ -24,8 +24,13 @@ namespace facebook::velox::exec {
 /// LocalExchangeQueues.
 class LocalExchangeMemoryManager {
  public:
+  /// 'maxBufferSize' must be positive: producers blocked on a full buffer
+  /// resume once it holds less than 'maxBufferSize' bytes.
   explicit LocalExchangeMemoryManager(int64_t maxBufferSize)
-      : maxBufferSize_{maxBufferSize} {}
+      : maxBufferSize_{maxBufferSize} {
+    VELOX_CHECK_GT(
+        maxBufferSize_, 0, "Local exchange buffer size must be positive");
+  }
 
   /// Returns 'true' if memory limit is reached or exceeded and sets future that
   /// will be complete when memory usage is update to be below the limit.

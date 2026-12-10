@@ -73,6 +73,7 @@ InMemoryExchangeClient::InMemoryExchangeClient(
       lazyFetching_(lazyFetching) {
   VELOX_CHECK_NOT_NULL(pool_);
   VELOX_CHECK_NOT_NULL(executor_);
+  VELOX_CHECK_GT(maxQueuedBytes_, 0, "Exchange buffer size must be positive");
   // NOTE: the executor is used to run async response callback from the
   // exchange source. The provided executor must not be
   // folly::InlineLikeExecutor, otherwise it might cause potential deadlock as

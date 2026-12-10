@@ -334,10 +334,16 @@ OutputBuffer::OutputBuffer(
     : task_(std::move(task)),
       kind_(kind),
       maxSize_(task_->queryCtx()->queryConfig().maxOutputBufferSize()),
-      continueSize_((maxSize_ * kContinuePct) / 100),
+      // Splits the product so it cannot overflow for any accepted 'maxSize_'.
+      continueSize_(
+          std::max<uint64_t>(
+              maxSize_ / 100 * kContinuePct +
+                  maxSize_ % 100 * kContinuePct / 100,
+              1)),
       arbitraryBuffer_(
           isArbitrary() ? std::make_unique<ArbitraryBuffer>() : nullptr),
       numDrivers_(numDrivers) {
+  VELOX_CHECK_GT(maxSize_, 0, "Output buffer size must be positive");
   buffers_.reserve(numDestinations);
   for (int i = 0; i < numDestinations; i++) {
     buffers_.push_back(std::make_unique<DestinationBuffer>());
