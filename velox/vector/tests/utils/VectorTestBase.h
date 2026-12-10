@@ -767,6 +767,13 @@ class VectorTestBase {
         createType(typeKind, {}), size, pool());
   }
 
+  /// Creates a constant vector of 'size' NULLs of 'type'. Use this overload
+  /// for types that a TypeKind does not fully describe, such as DECIMAL(38, 2)
+  /// or DATE.
+  VectorPtr makeNullConstant(const TypePtr& type, vector_size_t size) {
+    return BaseVector::createNullConstant(type, size, pool());
+  }
+
   BufferPtr makeIndices(
       vector_size_t size,
       std::function<vector_size_t(vector_size_t)> indexAt) const;
