@@ -1267,21 +1267,26 @@ void zeroOutBuffer(BufferPtr buffer) {
 }
 } // namespace
 
-void ArrayVector::prepareForReuse() {
+void ArrayVectorBase::prepareForReuse() {
   BaseVector::prepareForReuse();
 
   if (!offsets_->isMutable()) {
     offsets_ = allocateOffsets(BaseVector::length_, pool_);
+    rawOffsets_ = offsets_->as<vector_size_t>();
   } else {
     zeroOutBuffer(offsets_);
   }
 
   if (!sizes_->isMutable()) {
     sizes_ = allocateSizes(BaseVector::length_, pool_);
+    rawSizes_ = sizes_->as<vector_size_t>();
   } else {
     zeroOutBuffer(sizes_);
   }
+}
 
+void ArrayVector::prepareForReuse() {
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(elements_, 0);
 }
 
@@ -1589,20 +1594,7 @@ uint64_t MapVector::estimateFlatSize() const {
 }
 
 void MapVector::prepareForReuse() {
-  BaseVector::prepareForReuse();
-
-  if (!offsets_->isMutable()) {
-    offsets_ = allocateOffsets(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(offsets_);
-  }
-
-  if (!sizes_->isMutable()) {
-    sizes_ = allocateSizes(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(sizes_);
-  }
-
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(keys_, 0);
   BaseVector::prepareForReuse(values_, 0);
 }

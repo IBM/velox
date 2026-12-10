@@ -229,6 +229,49 @@ TEST_F(VectorPrepareForReuseTest, arrays) {
   ASSERT_EQ(originalSize, vector->retainedSize());
 }
 
+TEST_F(VectorPrepareForReuseTest, sharedArrayAndMapBuffers) {
+  for (const bool isMap : {false, true}) {
+    for (const bool shareOffsets : {false, true}) {
+      for (const bool shareSizes : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "isMap={}, shareOffsets={}, shareSizes={}",
+                isMap,
+                shareOffsets,
+                shareSizes));
+        VectorPtr vector = isMap
+            ? VectorPtr(
+                  makeMapVector<int64_t, int64_t>(
+                      {{{1, 10}, {2, 20}},
+                       {{3, 30}},
+                       {{4, 40}, {5, 50}, {6, 60}}}))
+            : VectorPtr(makeArrayVector<int64_t>({{1, 2}, {3}, {4, 5, 6}}));
+        auto* array = vector->asUnchecked<ArrayVectorBase>();
+        auto offsets = shareOffsets ? array->offsets() : nullptr;
+        auto sizes = shareSizes ? array->sizes() : nullptr;
+        auto* original = vector.get();
+
+        BaseVector::prepareForReuse(vector, 2);
+        ASSERT_EQ(vector.get(), original);
+        for (vector_size_t row = 0; row < vector->size(); ++row) {
+          EXPECT_EQ(array->offsetAt(row), 0);
+          EXPECT_EQ(array->sizeAt(row), 0);
+          array->setOffsetAndSize(row, 0, 0);
+        }
+        if (offsets) {
+          EXPECT_EQ(offsets->as<vector_size_t>()[1], 2);
+        }
+        if (sizes) {
+          EXPECT_EQ(sizes->as<vector_size_t>()[0], 2);
+        }
+        offsets.reset();
+        sizes.reset();
+        vector->validate({});
+      }
+    }
+  }
+}
+
 TEST_F(VectorPrepareForReuseTest, arrayOfStrings) {
   VectorPtr vector = makeArrayVector<std::string>(
       1'000,
