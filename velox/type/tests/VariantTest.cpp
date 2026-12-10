@@ -1767,6 +1767,17 @@ TEST(VariantTest, toJsonHugeint) {
   EXPECT_EQ(large.toJsonUnsafe(), "1512366075204170947332355369683137040");
 }
 
+TEST(VariantTest, toJsonUnsafeSmallIntegersWithoutType) {
+  EXPECT_EQ(Variant(int32_t(1)).toJsonUnsafe(), "1");
+  EXPECT_EQ(Variant(int16_t(-2)).toJsonUnsafe(), "-2");
+  EXPECT_EQ(Variant(int8_t(3)).pyToJson(), "3");
+  EXPECT_EQ(
+      Variant::array({Variant(int32_t(1)), Variant(int32_t(2))})
+          .toJsonUnsafe(ARRAY(INTEGER())),
+      "[1,2]");
+  EXPECT_EQ(Variant(int32_t(18'262)).toJsonUnsafe(DATE()), "\"2020-01-01\"");
+}
+
 template <typename T>
 void testPrimitiveGetter(T v) {
   auto value = Variant(v);
