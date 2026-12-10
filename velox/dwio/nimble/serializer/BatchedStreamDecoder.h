@@ -274,6 +274,17 @@ class BatchedStreamDecoder : public Decoder {
       const std::function<void*()>& getOutputNulls,
       std::vector<velox::BufferPtr>& stringBuffers);
 
+  // Reads `count` rows of a stream that has no segment in this run because
+  // the writer omitted it. A Row/FlatMap null stream is omitted when no row is
+  // null, so its rows read as non-null. Any other stream is omitted when every
+  // row is null: the tablet writer stores only non-null values, so a stripe
+  // whose values are all null has no stream for that column. Returns the
+  // number of non-null rows.
+  uint32_t readOmittedStream(
+      uint32_t count,
+      const std::function<void*()>& getOutputNulls,
+      void* output);
+
   // FlatMap in-map streams still materialize dense bool output. Their physical
   // stream can be omitted for all-absent/all-present batch ranges, so this path
   // reconstructs those gaps while normal dense reads avoid the in-map branches.

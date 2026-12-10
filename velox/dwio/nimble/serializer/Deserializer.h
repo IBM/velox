@@ -47,6 +47,8 @@ class StreamDataParser;
 /// materializing one or more serialized batches into a vector matching the
 /// configured schema. It supports FlatMap reconstruction and omitted
 /// null/in-map streams according to Deserializer::Options.
+/// Decodes each tablet slice independently because stripes can omit different
+/// value streams.
 class Deserializer {
  public:
   using Options = DeserializerOptions;

@@ -828,7 +828,10 @@ uint32_t Deserializer::appendBatch(
     DecodeRun& run,
     velox::VectorPtr& output) const {
   const auto rowCount = parser_->initialize(batch);
-  const auto requiredBarrier = parser_->requiredBarrier();
+  // Tablet stripes can omit different value streams. Decode each slice
+  // independently so values from another stripe cannot fill an omitted stream.
+  const auto requiredBarrier = parser_->requiredBarrier() ||
+      (!options_.legacyHeaderless && isTabletVersion(parser_->version()));
   if (requiredBarrier) [[unlikely]] {
     decodeRun(run, output);
 

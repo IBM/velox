@@ -25,6 +25,7 @@
 
 #include "folly/Conv.h"
 #include "folly/container/F14Map.h"
+#include "velox/common/base/Nulls.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
@@ -772,6 +773,115 @@ TEST_F(BatchedStreamDecoderTest, skipOnOmittedRowNullStreamAdvancesCursor) {
   std::vector<bool> actual(output.begin(), output.end());
   EXPECT_EQ(actual, std::vector<bool>(kRows, true));
   EXPECT_EQ(nonNullCount, kRows);
+}
+
+// The tablet writer stores only non-null values, so a stripe whose values are
+// all null has no stream for the column. A decoder that gets no segment for a
+// value stream reads every row as null.
+TEST_F(BatchedStreamDecoderTest, denseReadReadsOmittedValueStreamAsNull) {
+  auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
+  auto input = serializeBatches(
+      rowType, {makeIntBatch(rowType, 0, 6)}, serializerOptions());
+
+  BatchedStreamDecoder decoder{
+      *input.schema->asRow().childAt(0),
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
+
+  constexpr uint32_t kRows = 6;
+  std::vector<int32_t> output(kRows);
+  std::vector<uint64_t> nulls(
+      facebook::velox::bits::nwords(kRows), ~uint64_t{0});
+  std::vector<facebook::velox::BufferPtr> stringBuffers;
+  const auto nonNullCount = decoder.next(
+      kRows,
+      output.data(),
+      [&]() -> void* { return nulls.data(); },
+      stringBuffers);
+
+  EXPECT_EQ(nonNullCount, 0);
+  EXPECT_EQ(facebook::velox::bits::countNonNulls(nulls.data(), 0, kRows), 0);
+}
+
+TEST_F(BatchedStreamDecoderTest, skipOnOmittedValueStreamAdvancesCursor) {
+  auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
+  auto input = serializeBatches(
+      rowType, {makeIntBatch(rowType, 0, 6)}, serializerOptions());
+
+  BatchedStreamDecoder decoder{
+      *input.schema->asRow().childAt(0),
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
+
+  decoder.skip(2);
+
+  constexpr uint32_t kRows = 4;
+  std::vector<int32_t> output(kRows);
+  std::vector<uint64_t> nulls(
+      facebook::velox::bits::nwords(kRows), ~uint64_t{0});
+  std::vector<facebook::velox::BufferPtr> stringBuffers;
+  const auto nonNullCount = decoder.next(
+      kRows,
+      output.data(),
+      [&]() -> void* { return nulls.data(); },
+      stringBuffers);
+
+  EXPECT_EQ(nonNullCount, 0);
+  EXPECT_EQ(facebook::velox::bits::countNonNulls(nulls.data(), 0, kRows), 0);
+}
+
+// A FlatMap value stream is omitted when the key's value is null in every row
+// that has the key. Rows with the key and rows without it both read as null.
+TEST_F(BatchedStreamDecoderTest, scatteredReadReadsOmittedValueStreamAsNull) {
+  auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
+  auto input = serializeBatches(
+      rowType, {makeIntBatch(rowType, 0, 6)}, serializerOptions());
+
+  BatchedStreamDecoder decoder{
+      *input.schema->asRow().childAt(0),
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
+
+  // Rows 1 and 3 of 5 have the key.
+  constexpr uint32_t kOutputRows = 5;
+  const uint64_t inMapBits = (uint64_t{1} << 1) | (uint64_t{1} << 3);
+  const facebook::velox::bits::Bitmap scatterBitmap{&inMapBits, kOutputRows};
+  std::vector<int32_t> output(kOutputRows);
+  std::vector<uint64_t> nulls(
+      facebook::velox::bits::nwords(kOutputRows), ~uint64_t{0});
+  std::vector<facebook::velox::BufferPtr> stringBuffers;
+  const auto nonNullCount = decoder.next(
+      /*count=*/2,
+      output.data(),
+      [&]() -> void* { return nulls.data(); },
+      stringBuffers,
+      &scatterBitmap);
+
+  EXPECT_EQ(nonNullCount, 0);
+  EXPECT_EQ(
+      facebook::velox::bits::countNonNulls(nulls.data(), 0, kOutputRows), 0);
+}
+
+TEST_F(BatchedStreamDecoderTest, omittedValueStreamRequiresOutputNulls) {
+  auto rowType = facebook::velox::ROW({{"c0", facebook::velox::INTEGER()}});
+  auto input = serializeBatches(
+      rowType, {makeIntBatch(rowType, 0, 6)}, serializerOptions());
+
+  BatchedStreamDecoder decoder{
+      *input.schema->asRow().childAt(0),
+      /*isInMapStream=*/false,
+      kNoBufferPool,
+      /*rebindEncodings=*/false,
+      pool_.get()};
+
+  NIMBLE_ASSERT_THROW(
+      readInts(decoder, 4), "An omitted value stream reads as all null");
 }
 
 TEST_F(BatchedStreamDecoderTest, clearRestoresDecoderForReuse) {

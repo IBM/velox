@@ -615,6 +615,139 @@ TEST_P(NimbleIndexProjectorTest, basicColumnProjection) {
   EXPECT_EQ(colAResult->valueAt(0), 500);
 }
 
+// The tablet writer stores only the non-null values of a column, so a stripe
+// where a nullable column is null in every row has no stream for it. Its rows
+// read back as nulls, whether the read decodes them or skips past them.
+TEST_P(NimbleIndexProjectorTest, projectsStripeWithAllNullColumn) {
+  auto rowType =
+      ROW({"key", "value", "nullable_value"}, {BIGINT(), INTEGER(), BIGINT()});
+  constexpr vector_size_t kRowsPerStripe{4};
+  const auto makeBatch = [&](int64_t firstKey, bool allNull) {
+    return vectorMaker_->rowVector(
+        {"key", "value", "nullable_value"},
+        {vectorMaker_->flatVector<int64_t>(
+             kRowsPerStripe, [&](auto row) { return firstKey + row; }),
+         vectorMaker_->flatVector<int32_t>(
+             kRowsPerStripe,
+             [&](auto row) { return static_cast<int32_t>(firstKey + row); }),
+         vectorMaker_->flatVector<int64_t>(
+             kRowsPerStripe,
+             [&](auto row) { return firstKey + row; },
+             [&](auto /*row*/) { return allNull; })});
+  };
+  // stripeSize=1 cuts a stripe per batch: nullable_value is null in every row
+  // of stripe 0 and in no row of stripe 1.
+  writeData(
+      {makeBatch(0, /*allNull=*/true),
+       makeBatch(kRowsPerStripe, /*allNull=*/false)},
+      {"key"},
+      /*flatMapColumns=*/{},
+      /*stripeSize=*/1);
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("value");
+  subfields.emplace_back("nullable_value");
+  auto projector = createProjector(subfields);
+  const auto request = index::IndexLookup::LookupRequest::rangeScan(
+      {makeRangeLookup(rowType, {"key"}, 0, 2 * kRowsPerStripe)});
+  const auto result = projector->projectStreams(*request, {});
+  ASSERT_EQ(result.responses.size(), 1);
+  const auto& slices = result.responses[0].slices;
+  ASSERT_EQ(slices.size(), 2);
+
+  const auto projectedType =
+      ROW({"value", "nullable_value"}, {INTEGER(), BIGINT()});
+  Deserializer deserializer(
+      convertToNimbleType(*projectedType),
+      leafPool_.get(),
+      DeserializerOptions{});
+  const auto deserialize = [&](const folly::IOBuf& slice,
+                               const std::vector<RowRange>& rowRanges) {
+    const auto coalesced = coalesceChunkSlice(slice);
+    const std::string_view data{
+        reinterpret_cast<const char*>(coalesced.data()), coalesced.length()};
+    VectorPtr deserialized;
+    if (rowRanges.empty()) {
+      deserializer.deserialize(data, deserialized);
+    } else {
+      deserializer.deserialize(data, rowRanges, deserialized);
+    }
+    return deserialized;
+  };
+  const auto expectedRows = [&](int64_t firstKey,
+                                vector_size_t numRows,
+                                bool allNull) {
+    return vectorMaker_->rowVector(
+        {"value", "nullable_value"},
+        {vectorMaker_->flatVector<int32_t>(
+             numRows,
+             [&](auto row) { return static_cast<int32_t>(firstKey + row); }),
+         vectorMaker_->flatVector<int64_t>(
+             numRows,
+             [&](auto row) { return firstKey + row; },
+             [&](auto /*row*/) { return allNull; })});
+  };
+
+  velox::test::assertEqualVectors(
+      expectedRows(0, kRowsPerStripe, /*allNull=*/true),
+      deserialize(slices[0], {}));
+  velox::test::assertEqualVectors(
+      expectedRows(kRowsPerStripe, kRowsPerStripe, /*allNull=*/false),
+      deserialize(slices[1], {}));
+  // Rows 1 and 2 of stripe 0: the read skips row 0 of the missing stream.
+  velox::test::assertEqualVectors(
+      expectedRows(1, 2, /*allNull=*/true),
+      deserialize(slices[0], {RowRange{1, 3}}));
+
+  std::vector<std::string> sliceData;
+  for (const auto& slice : slices) {
+    const auto coalesced = coalesceChunkSlice(slice);
+    sliceData.emplace_back(
+        reinterpret_cast<const char*>(coalesced.data()), coalesced.length());
+  }
+  {
+    SCOPED_TRACE("Omitted stream before present stream");
+    auto expected = expectedRows(0, kRowsPerStripe, /*allNull=*/true);
+    expected->append(
+        expectedRows(kRowsPerStripe, kRowsPerStripe, /*allNull=*/false).get());
+    VectorPtr output;
+    deserializer.deserialize(
+        std::vector<std::string_view>{sliceData[0], sliceData[1]}, output);
+    velox::test::assertEqualVectors(expected, output);
+  }
+  {
+    SCOPED_TRACE("Present stream before omitted stream");
+    auto expected =
+        expectedRows(kRowsPerStripe, kRowsPerStripe, /*allNull=*/false);
+    expected->append(expectedRows(0, kRowsPerStripe, /*allNull=*/true).get());
+    VectorPtr output;
+    deserializer.deserialize(
+        std::vector<std::string_view>{sliceData[1], sliceData[0]}, output);
+    velox::test::assertEqualVectors(expected, output);
+  }
+  {
+    SCOPED_TRACE("Skip within both stripes");
+    auto expected = expectedRows(1, 2, /*allNull=*/true);
+    expected->append(expectedRows(5, 2, /*allNull=*/false).get());
+    VectorPtr output;
+    deserializer.deserialize(
+        std::vector<std::string_view>{sliceData[0], sliceData[1]},
+        {RowRange{1, 3}, RowRange{1, 3}},
+        output);
+    velox::test::assertEqualVectors(expected, output);
+  }
+  {
+    SCOPED_TRACE("Only rows from the omitted stream");
+    VectorPtr output;
+    deserializer.deserialize(
+        std::vector<std::string_view>{sliceData[0], sliceData[1]},
+        {RowRange{0, 2}, RowRange{0, 0}},
+        output);
+    velox::test::assertEqualVectors(
+        expectedRows(0, 2, /*allNull=*/true), output);
+  }
+}
+
 TEST_P(NimbleIndexProjectorTest, projectsFlatRowsWithEncodingViews) {
   auto rowType =
       ROW({"key", "value", "nullable_value"}, {BIGINT(), INTEGER(), TINYINT()});
