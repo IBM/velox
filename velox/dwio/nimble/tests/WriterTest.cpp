@@ -3401,6 +3401,51 @@ TEST_F(WriterTest, combineMultipleLayersOfDictionaries) {
   }
 }
 
+// dictionaryArrayColumns writes the inner arrays of nested arrays as dictionary
+// arrays and keeps the outer arrays plain, also in flat map values.
+TEST_F(WriterTest, dictionaryArrayColumnsWithNestedArrays) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto makeNested = [&] {
+    return vectorMaker.nestedArrayVectorFromJson<int64_t>(
+        {"[[1, 2], [1, 2], [3]]", "[[3], [4, 5]]", "[[4, 5], []]"});
+  };
+  const auto input = vectorMaker.rowVector(
+      {"a", "m"},
+      {makeNested(),
+       vectorMaker.mapVector(
+           {0, 1, 2},
+           vectorMaker.flatVector<int32_t>({1, 1, 1}),
+           makeNested())});
+  nimble::WriterOptions options;
+  options.flatMapColumns = {{"m", {}}};
+  options.dictionaryArrayColumns = {"a", "m"};
+  const auto file =
+      nimble::test::createNimbleFile(*rootPool_, input, std::move(options));
+
+  velox::InMemoryReadFile readFile(file);
+  nimble::BatchReader reader(&readFile, *leafPool_);
+  const auto& schema = reader.schema()->asRow();
+  ASSERT_EQ(schema.childAt(0)->kind(), nimble::Kind::Array);
+  EXPECT_EQ(
+      schema.childAt(0)->asArray().elements()->kind(),
+      nimble::Kind::ArrayWithOffsets);
+  const auto& flatMap = schema.childAt(1)->asFlatMap();
+  ASSERT_EQ(flatMap.childrenCount(), 1);
+  ASSERT_EQ(flatMap.childAt(0)->kind(), nimble::Kind::Array);
+  EXPECT_EQ(
+      flatMap.childAt(0)->asArray().elements()->kind(),
+      nimble::Kind::ArrayWithOffsets);
+
+  velox::VectorPtr result;
+  ASSERT_TRUE(reader.next(input->size(), result));
+  ASSERT_EQ(result->size(), input->size());
+  for (velox::vector_size_t row = 0; row < input->size(); ++row) {
+    EXPECT_TRUE(input->equalValueAt(result.get(), row, row))
+        << "Mismatch at row " << row << ": expected " << input->toString(row)
+        << " got " << result->toString(row);
+  }
+}
+
 #define ASSERT_CHUNK_COUNT(count, chunked) \
   for (auto __i = 0; __i < count; ++__i) { \
     ASSERT_TRUE(chunked.hasNext());        \

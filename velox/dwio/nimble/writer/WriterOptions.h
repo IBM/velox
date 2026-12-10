@@ -250,9 +250,10 @@ struct WriterOptions {
   bool skipConstantFlatMapInMapStreams{false};
 
   /// Columns that should be encoded as dictionary arrays
-  /// NOTE: For each column, ALL the arrays inside this column will be encoded
-  /// using dictionary arrays. In the future we'll have finer control on
-  /// individual arrays within a column.
+  /// NOTE: For each column, ALL the arrays of scalars inside this column will
+  /// be encoded using dictionary arrays. Arrays of complex types, such as the
+  /// outer array of ARRAY(ARRAY(BIGINT)), stay plain arrays. In the future
+  /// we'll have finer control on individual arrays within a column.
   folly::F14FastSet<std::string> dictionaryArrayColumns{};
 
   /// Columns that should be encoded as dictionary map

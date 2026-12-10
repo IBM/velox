@@ -2776,6 +2776,34 @@ TEST_P(SelectiveNimbleReaderTest, arrayWithOffsetsLastRunResize) {
       {1, 2, 1});
 }
 
+// dictionaryArrayColumns writes the inner arrays of nested arrays as dictionary
+// arrays, also in flat map values.
+TEST_P(SelectiveNimbleReaderTest, arrayWithOffsetsInNestedArrays) {
+  auto makeNested = [&] {
+    return makeNestedArrayVectorFromJson<int64_t>(
+        {"[[1, 2], [1, 2], [3]]",
+         "[[3], [4, 5]]",
+         "null",
+         "[[4, 5], null, []]",
+         "[[]]"});
+  };
+  auto input = makeRowVector({
+      makeNested(),
+      makeMapVector(
+          {0, 1, 2, 3, 4},
+          makeFlatVector<int32_t>(5, [](auto) { return 1; }),
+          makeNested()),
+  });
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c1", {}}};
+  writerOptions.dictionaryArrayColumns = {"c0", "c1"};
+  auto file = test::createNimbleFile(*rootPool(), input, writerOptions);
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec);
+  validate(*input, *readers.rowReader, 2, [](auto) { return true; });
+}
+
 // Exercises the dense fast path in makeNestedRowSet and setAlphabet: all rows
 // are selected, selectedIndices_ is dense, and nestedRows_ is built via iota.
 TEST_P(SelectiveNimbleReaderTest, arrayWithOffsetsDenseAllSelected) {

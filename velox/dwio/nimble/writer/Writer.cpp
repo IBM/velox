@@ -1678,7 +1678,8 @@ std::unique_ptr<FieldWriter> createRootFieldWriter(
           *type->childByName(column),
           context.dictionaryArrayNodeIds(),
           [](const velox::dwio::common::TypeWithId& type) {
-            return type.type()->kind() == velox::TypeKind::ARRAY;
+            return type.type()->kind() == velox::TypeKind::ARRAY &&
+                type.type()->childAt(0)->isPrimitiveType();
           });
     }
   }
