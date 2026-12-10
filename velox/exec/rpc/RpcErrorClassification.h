@@ -70,6 +70,34 @@ struct RpcClassifiedError : public std::runtime_error {
   velox::rpc::RPCErrorKind kind;
 };
 
+/// Fails the query when thrown from a BATCH flush, even when row errors are
+/// tolerated. Preserves the original classification: framework-category kinds
+/// fail as internal errors, and other kinds fail as user errors. PER_ROW
+/// failures follow the ordinary row-error policy.
+///
+/// Local setup or authentication failures keep their classification for metrics
+/// while leaving shared backend admission unchanged. Only explicitly marked
+/// backend outcomes can cause shared-limiter overload backoff.
+struct RpcFatalBatchError : RpcClassifiedError {
+  /// Records a local failure while preserving its classified cause.
+  RpcFatalBatchError(velox::rpc::RPCErrorKind kind, const std::string& message);
+
+  /// Records whether the failure represents an actual backend outcome.
+  RpcFatalBatchError(
+      velox::rpc::RPCErrorKind kind,
+      const std::string& message,
+      bool backendOutcome);
+
+  /// Reports whether shared admission should evaluate this backend outcome.
+  bool isBackendOutcome() const noexcept {
+    return backendOutcome_;
+  }
+
+ private:
+  // Separates backend failures from local preparation and deadline failures.
+  bool backendOutcome_;
+};
+
 /// Returns the `RPCErrorKind` to record when an exception becomes a failed row.
 ///
 /// Three outcomes, in priority order: a fault of ours (`kInternalError`), a

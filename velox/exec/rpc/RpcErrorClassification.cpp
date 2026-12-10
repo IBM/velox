@@ -54,6 +54,17 @@ RpcClassifiedError::RpcClassifiedError(
     const std::string& message)
     : std::runtime_error(message), kind(kind) {}
 
+RpcFatalBatchError::RpcFatalBatchError(
+    velox::rpc::RPCErrorKind kind,
+    const std::string& message)
+    : RpcFatalBatchError(kind, message, false) {}
+
+RpcFatalBatchError::RpcFatalBatchError(
+    velox::rpc::RPCErrorKind kind,
+    const std::string& message,
+    bool backendOutcome)
+    : RpcClassifiedError(kind, message), backendOutcome_(backendOutcome) {}
+
 velox::rpc::RPCErrorKind errorKindFor(
     const folly::exception_wrapper& exception) {
   velox::rpc::RPCErrorKind classified{velox::rpc::RPCErrorKind::kNone};

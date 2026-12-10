@@ -57,6 +57,10 @@ class DeferredRpcPhaseFunction : public AsyncRPCFunction {
   int64_t configuredCeiling() const override;
   double configuredAdaptiveFloor() const override;
   std::chrono::milliseconds requestTimeout() const override;
+  /// Delegates BATCH timeout ownership to the backend. Owners must complete or
+  /// fail every flush future by its own deadline and on close(). The operator
+  /// retains a safety timeout with a grace period.
+  bool ownsBatchTimeout() const override;
   bool requiresRowInspectionBeforeAdmission() const override;
   /// Delegates original input validation before any submission admission.
   AdmissionPreparationResult prepareInputForAdmissionAndDispatch(

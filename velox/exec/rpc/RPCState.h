@@ -24,6 +24,7 @@
 #include <optional>
 #include <vector>
 
+#include <folly/ExceptionWrapper.h>
 #include <folly/container/F14Map.h>
 #include <folly/futures/Future.h>
 
@@ -194,6 +195,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     bool sharedOverloadHandled{false};
     /// Identifies the limiter epoch under which this batch was admitted.
     std::optional<uint64_t> admissionEpoch;
+    /// Preserves a classified fatal BATCH flush failure until driver output.
+    folly::exception_wrapper fatalError{};
   };
 
   /// A batch of rows waiting for RPC response.
@@ -237,6 +240,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     /// Round-trip latency (nanos) from dispatch to completion, used as the
     /// gradient congestion signal on success.
     int64_t rttNs{0};
+    /// Carries the original fatal BATCH flush exception and its error kind.
+    folly::exception_wrapper fatalError{};
   };
 
   /// Snapshot of all operator-visible state, captured under a single lock
@@ -477,6 +482,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
       int64_t admissionUnits,
       std::shared_ptr<RPCRateLimiter::AdmissionLease> admissionLease = nullptr);
 
+  /// Reports a fatal BATCH completion so dispatch stops before its claim.
+  /// Remains true for this state's lifetime. Thread-safe.
+  bool hasFatalBatchFailure() const;
+
   /// Atomically try to poll a ready batch, check finish, or wait. Thread-safe.
   /// Called from the driver thread in isBlocked().
   ///
@@ -686,6 +695,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // BATCH state
   int64_t nextBatchId_{0};
   std::deque<PendingBatch> pendingBatches_;
+  // Stops further dispatch before a fatal batch is claimed by the driver.
+  bool fatalBatchFailure_{false};
 
   // Common
   bool noMoreInput_{false};

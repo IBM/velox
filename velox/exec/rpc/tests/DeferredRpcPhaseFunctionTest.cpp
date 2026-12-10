@@ -19,6 +19,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <set>
@@ -165,6 +166,8 @@ struct BackendState {
   int32_t pendingRowsAtStop{0};
   int32_t polls{0};
   int32_t collections{0};
+  bool ownsBatchTimeout{false};
+  std::chrono::milliseconds requestTimeout{123};
   std::optional<DeferredRpcPhase> heldPhase;
   std::optional<folly::Promise<ReceiptBatch>> receiptPromise;
   std::optional<folly::Promise<std::vector<RPCResponse>>> responsePromise;
@@ -207,6 +210,12 @@ class StringBackend final : public DeferredRpcBackend {
   }
   std::string admissionKey() const override {
     return "string_jobs";
+  }
+  std::chrono::milliseconds requestTimeout() const override {
+    return state_->requestTimeout;
+  }
+  bool ownsBatchTimeout() const override {
+    return state_->ownsBatchTimeout;
   }
   bool requiresRowInspectionBeforeAdmission() const override {
     return false;
@@ -462,6 +471,30 @@ class DeferredRpcPhaseFunctionTest : public testing::Test {
   std::shared_ptr<memory::MemoryPool> pool_;
   std::shared_ptr<BackendState> state_{std::make_shared<BackendState>()};
 };
+
+TEST_F(DeferredRpcPhaseFunctionTest, forwardsBatchTimeoutPolicyForEveryPhase) {
+  for (const bool ownsTimeout : {false, true}) {
+    state_->ownsBatchTimeout = ownsTimeout;
+    for (const auto phase :
+         {DeferredRpcPhase::kSubmit,
+          DeferredRpcPhase::kPoll,
+          DeferredRpcPhase::kCollect}) {
+      SCOPED_TRACE(static_cast<int>(phase));
+      SCOPED_TRACE(ownsTimeout);
+      DeferredRpcPhaseFunction function("phase", phase, factory());
+      const TypePtr inputType = phase == DeferredRpcPhase::kSubmit
+          ? TypePtr{BIGINT()}
+          : TypePtr{StringReceiptCodec{}.receiptType()};
+      function.initialize(
+          core::QueryConfig{{}},
+          {inputType},
+          {nullptr},
+          RPCStreamingMode::kBatch);
+      EXPECT_EQ(function.ownsBatchTimeout(), ownsTimeout);
+      EXPECT_EQ(function.requestTimeout(), std::chrono::milliseconds{123});
+    }
+  }
+}
 
 TEST_F(DeferredRpcPhaseFunctionTest, stringReceiptsCollectNonTextResults) {
   const auto providerFactory = factory();

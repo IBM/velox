@@ -102,8 +102,9 @@ inline TextPayload makeTextPayload(std::string value) {
 ///
 /// Subclasses implement domain-specific dispatch and response handling
 /// (e.g., LLM inference, embedding calls). The RPCOperator handles async
-/// coordination: rate limiting, timeout wrapping, rowId assignment,
-/// RPCState wiring, and passthrough columns.
+/// coordination: rate limiting, timeout safety bounds, rowId assignment,
+/// RPCState wiring, and passthrough columns. Functions that own batch deadlines
+/// receive a grace period before the operator's safety timeout.
 ///
 /// Lifecycle (called by RPCOperator):
 ///   1. initialize(queryConfig, inputTypes, constantInputs, instruction) —
@@ -182,7 +183,10 @@ class AsyncRPCFunction {
   /// Returns the Velox type of the result column.
   virtual TypePtr resultType() const = 0;
 
-  /// Maximum wait for one dispatched logical call or batch.
+  /// Returns the operator timeout for PER_ROW calls and non-owning BATCH
+  /// flushes. BATCH deadline owners receive an additional one-second safety
+  /// grace period. The final timeout is capped at seven days before conversion
+  /// to the timekeeper's duration.
   virtual std::chrono::milliseconds requestTimeout() const {
     return std::chrono::hours(1);
   }
@@ -288,6 +292,9 @@ class AsyncRPCFunction {
   /// Called by the operator at flush time (noMoreInput or threshold).
   /// The function builds the typed batch request from its internal
   /// accumulated state and dispatches it.
+  /// A function that throws synchronously must first consume the selected rows
+  /// from accumulated state. RpcFatalBatchError fails the query even when the
+  /// function tolerates row errors; ordinary failures follow the row policy.
   ///
   /// @param maxRows Maximum number of rows to flush. 0 means flush all.
   ///
@@ -307,6 +314,18 @@ class AsyncRPCFunction {
   /// Flushes all accumulated rows.
   virtual folly::SemiFuture<std::vector<RPCResponse>> flushBatch() {
     return flushBatch(0);
+  }
+
+  /// Declares that every flushBatch() future enforces its own deadline shorter
+  /// than requestTimeout(). Owners must complete or fail every returned future
+  /// by that deadline and on close(). RPCOperator retains a safety timeout at
+  /// requestTimeout() plus one second, capped at seven days, allowing the
+  /// owner's timer to fire first. Watchdog expiry produces a distinct local
+  /// timeout diagnostic and leaves shared backend capacity unchanged. PER_ROW
+  /// calls still use requestTimeout(). The flag changes only the timeout bound;
+  /// error handling remains the same.
+  virtual bool ownsBatchTimeout() const {
+    return false;
   }
 
   /// Returns the number of rows accumulated so far for threshold checks.

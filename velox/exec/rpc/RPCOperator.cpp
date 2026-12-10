@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 
 #include "velox/common/time/CpuWallTimer.h"
 #include "velox/common/time/Timer.h"
@@ -36,6 +37,31 @@ constexpr int64_t kLegacyFixedLimit{200};
 constexpr int64_t kDefaultAdaptiveHardLimit{1'000'000};
 // Limiter floor when neither the function nor the session declares one.
 constexpr double kDefaultAdaptiveFloor{50.0};
+// Allows the function's own timeout to finish before the safety timeout.
+constexpr std::chrono::milliseconds kOwnedBatchTimeoutGrace{
+    std::chrono::seconds(1)};
+// Keeps conversion to Folly's finer duration and the clock deadline in range.
+constexpr std::chrono::milliseconds kMaxRpcTimeout{std::chrono::hours(24 * 7)};
+
+// Reserves grace inside a deadline that the timekeeper can represent.
+std::chrono::milliseconds boundedRpcTimeout(
+    std::chrono::milliseconds timeout,
+    std::chrono::milliseconds grace) {
+  return std::clamp(
+             timeout,
+             std::chrono::milliseconds::zero(),
+             kMaxRpcTimeout - grace) +
+      grace;
+}
+
+// Distinguishes a missed owner deadline from a timeout reported by the backend.
+class OwnedBatchWatchdogTimeout : public RpcClassifiedError {
+ public:
+  OwnedBatchWatchdogTimeout()
+      : RpcClassifiedError(
+            velox::rpc::RPCErrorKind::kTimeout,
+            "RPC batch owner watchdog expired") {}
+};
 
 // Bounds a per-row future by 'timeout' and stamps 'rowId' on its response.
 folly::SemiFuture<RPCResponse> wrapRowFuture(
@@ -43,7 +69,7 @@ folly::SemiFuture<RPCResponse> wrapRowFuture(
     int64_t rowId,
     std::chrono::milliseconds timeout) {
   return std::move(future)
-      .within(timeout)
+      .within(boundedRpcTimeout(timeout, std::chrono::milliseconds::zero()))
       .deferValue([rowId](RPCResponse resp) {
         resp.rowId = rowId;
         return resp;
@@ -592,10 +618,10 @@ void RPCOperator::dispatchRowsUnderAdmission() {
 
 namespace {
 
-// Turns a whole-batch failure into one errored response per row, so the per-row
-// error policy (meta_ai_on_error) applies downstream instead of the query
-// hard-failing. Responses carry batch-position rowIds, so the scatter stamps
-// global ids identically to the success path.
+// Turns an ordinary batch failure into one errored response per row, so the
+// per-row error policy (meta_ai_on_error) applies downstream instead of the
+// query hard-failing. Responses carry batch-position rowIds, so the scatter
+// stamps global ids identically to the success path.
 std::vector<RPCResponse> degradeBatchFailureToRowErrors(
     const std::vector<int64_t>& rowIds,
     const folly::exception_wrapper& error) {
@@ -605,6 +631,8 @@ std::vector<RPCResponse> degradeBatchFailureToRowErrors(
                     << " rows will carry a per-row error: " << error.what();
   const auto kind = errorKindFor(error);
   const auto message = error.what().toStdString();
+  const bool backendOutcome =
+      !error.is_compatible_with<OwnedBatchWatchdogTimeout>();
   std::vector<RPCResponse> errored(rowIds.size());
   for (size_t i = 0; i < rowIds.size(); ++i) {
     // Batch-position rowId, so the scatter stamps global ids the same way it
@@ -614,6 +642,9 @@ std::vector<RPCResponse> degradeBatchFailureToRowErrors(
     // while backend failures still follow the function's row-error policy.
     errored.at(i).setError(
         kind, std::string("[RPC_BATCH] batch error: ") + message);
+    if (!backendOutcome) {
+      errored.at(i).setCompletionOutcome(kind, false);
+    }
   }
   return errored;
 }
@@ -767,6 +798,9 @@ void RPCOperator::resolveLocalOnlyInput(
 }
 
 bool RPCOperator::flushBatchRequests(int32_t maxRows) {
+  if (state_->hasFatalBatchFailure()) {
+    return false;
+  }
   if (function_->pendingBatchSize() == 0) {
     VELOX_CHECK(
         batchRowLocations_.empty(),
@@ -853,22 +887,42 @@ bool RPCOperator::flushBatchRequests(int32_t maxRows) {
       batchRowLocations_.begin(), batchRowLocations_.begin() + flushCount);
   batchRowIds_.erase(batchRowIds_.begin(), batchRowIds_.begin() + flushCount);
 
-  auto future = function_->flushBatch(flushCount);
+  auto future = [&]() {
+    try {
+      return function_->flushBatch(flushCount);
+    } catch (const RpcFatalBatchError&) {
+      return folly::makeSemiFuture<std::vector<RPCResponse>>(
+          folly::exception_wrapper{std::current_exception()});
+    }
+  }();
 
   const auto admissionUnits = static_cast<int64_t>(reserved.size());
   auto admissionLease = limiter_->makeLease(std::move(reserved));
 
-  // deferError runs before deferValue, so a failed batch becomes one
-  // position-tagged error per row and passes through the same scatter checks as
-  // a successful batch. RPCState owns the admission lease separately: its
+  // Ordinary batch failures become position-tagged row errors and pass through
+  // the same scatter checks as successful batches. Fatal failures keep their
+  // typed cause for query failure and shared-limiter feedback.
+  // RPCState owns the admission lease separately: its
   // completion callback applies canonical typed-overload backoff before
   // releasing admission, while these continuations only normalize and scatter
   // responses.
   auto rowIdsPtr = std::make_shared<std::vector<int64_t>>(std::move(rowIds));
+  const bool ownsTimeout = function_->ownsBatchTimeout();
+  const auto timeout = boundedRpcTimeout(
+      function_->requestTimeout(),
+      ownsTimeout ? kOwnedBatchTimeoutGrace
+                  : std::chrono::milliseconds::zero());
+  if (ownsTimeout) {
+    future = std::move(future).within(timeout, OwnedBatchWatchdogTimeout{});
+  } else {
+    future = std::move(future).within(timeout);
+  }
   auto wrapped =
       std::move(future)
-          .within(function_->requestTimeout())
           .deferError([rowIdsPtr](const folly::exception_wrapper& error) {
+            if (error.is_compatible_with<RpcFatalBatchError>()) {
+              error.throw_exception();
+            }
             return degradeBatchFailureToRowErrors(*rowIdsPtr, error);
           })
           .deferValue([rowIdsPtr](std::vector<RPCResponse> responses) {
@@ -1116,6 +1170,23 @@ RowVectorPtr RPCOperator::outputBatch() {
     return finishIfDrained();
   }
 
+  if (claimedBatch_->fatalError) {
+    auto error = std::move(claimedBatch_->fatalError);
+    const auto kind = errorKindFor(error);
+    // Counts every affected row consistently with ordinary batch failures.
+    for (size_t i = 0; i < claimedBatch_->rowLocations.size(); ++i) {
+      ++numErrors_;
+      recordErrorKind(kind);
+    }
+    claimedBatch_.reset();
+    const auto failureMessage = error.what().toStdString();
+    if (velox::rpc::errorCategory(kind) ==
+        velox::rpc::RPCErrorCategory::kFramework) {
+      VELOX_FAIL("RPC batch failed: {}", failureMessage);
+    }
+    VELOX_USER_FAIL("RPC batch failed: {}", failureMessage);
+  }
+
   // Fail loudly on batch errors instead of silently dropping rows.
   if (claimedBatch_->error.has_value()) {
     auto error = claimedBatch_->error.value();
@@ -1127,7 +1198,9 @@ RowVectorPtr RPCOperator::outputBatch() {
 
   const auto numRows = static_cast<int64_t>(claimedBatch_->responses.size());
   bool backendSucceeded{false};
+  bool hasBackendOutcome{false};
   for (const auto& response : claimedBatch_->responses) {
+    hasBackendOutcome |= response.isBackendOutcome();
     const auto kind = response.completionErrorKind();
     if (kind != velox::rpc::RPCErrorKind::kNone) {
       numErrors_++;
@@ -1144,7 +1217,7 @@ RowVectorPtr RPCOperator::outputBatch() {
   // success notification; explicit congestion feedback controls backoff.
   // Completion releases admission leases independently of this feedback.
   const std::vector<int64_t> roundTripTimesNs{claimedBatch_->rttNs};
-  if (claimedBatch_->admissionUnits > 0) {
+  if (claimedBatch_->admissionUnits > 0 && hasBackendOutcome) {
     std::vector<std::pair<uint64_t, int64_t>> successUnitsByEpoch;
     if (claimedBatch_->admissionEpoch.has_value() && backendSucceeded) {
       successUnitsByEpoch.emplace_back(

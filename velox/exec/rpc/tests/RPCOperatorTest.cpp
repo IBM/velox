@@ -29,6 +29,7 @@
 #include "velox/exec/rpc/RPCOperator.h"
 #include "velox/exec/rpc/RPCPlanNodeTranslator.h"
 #include "velox/exec/rpc/RPCRateLimiter.h"
+#include "velox/exec/rpc/RpcErrorClassification.h"
 #include "velox/exec/rpc/tests/DemoBatchRPCFunction.h"
 #include "velox/exec/rpc/tests/DemoRPCFunction.h"
 #include "velox/exec/rpc/tests/TextOutput.h"
@@ -38,6 +39,7 @@
 #include "velox/expression/rpc/AsyncRPCFunctionRegistry.h"
 #include "velox/vector/DecodedVector.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/container/F14Map.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
@@ -350,6 +352,22 @@ memory::MemoryPool::Stats rpcOperatorMemoryStats(
   return rpcPool->stats();
 }
 
+VectorPtr buildBatchErrorMessages(
+    const std::vector<RPCResponse>& responses,
+    memory::MemoryPool* pool) {
+  std::vector<RPCResponse> display;
+  display.reserve(responses.size());
+  for (const auto& response : responses) {
+    display.push_back(
+        RPCResponse::ok(
+            response.rowId,
+            makeTextPayload(
+                response.hasError() ? response.error().message
+                                    : responseAs<TextPayload>(response).text)));
+  }
+  return buildTextOutput(display, pool);
+}
+
 } // namespace
 
 class ShortTimeoutBatchRPCFunction : public DemoBatchRPCFunction {
@@ -360,11 +378,176 @@ class ShortTimeoutBatchRPCFunction : public DemoBatchRPCFunction {
 
   folly::SemiFuture<std::vector<RPCResponse>> flushBatch(
       int32_t maxRows) override {
-    (void)std::move(DemoBatchRPCFunction::flushBatch(maxRows)).get();
+    responses_ = std::move(DemoBatchRPCFunction::flushBatch(maxRows)).get();
     auto [promise, future] =
         folly::makePromiseContract<std::vector<RPCResponse>>();
     heldResponse_ = std::move(promise);
     return std::move(future);
+  }
+
+  void releaseResponse() {
+    if (heldResponse_.has_value()) {
+      heldResponse_->setValue(std::move(responses_));
+      heldResponse_.reset();
+    }
+  }
+
+  void failResponseWithTimeout() {
+    if (heldResponse_.has_value()) {
+      heldResponse_->setException(folly::FutureTimeout{});
+      heldResponse_.reset();
+      responses_.clear();
+    }
+  }
+
+ private:
+  std::optional<folly::Promise<std::vector<RPCResponse>>> heldResponse_;
+  std::vector<RPCResponse> responses_;
+};
+
+class ClassifiedFatalBatchRPCFunction : public DemoBatchRPCFunction {
+ public:
+  enum class DispatchMode {
+    kAsyncAfterTakingRows,
+    kSyncAfterTakingRows,
+    kSyncBeforeTakingRows,
+  };
+
+  ClassifiedFatalBatchRPCFunction(
+      velox::rpc::RPCErrorKind kind,
+      std::string key,
+      DispatchMode mode,
+      bool backendOutcome)
+      : kind_(kind),
+        key_(std::move(key)),
+        mode_(mode),
+        backendOutcome_(backendOutcome) {}
+
+  std::string name() const override {
+    return key_;
+  }
+
+  std::string admissionKey() const override {
+    return key_;
+  }
+
+  folly::SemiFuture<std::vector<RPCResponse>> flushBatch(
+      int32_t maxRows) override {
+    ++numFlushes;
+    if (mode_ == DispatchMode::kSyncBeforeTakingRows) {
+      throw fatalError();
+    }
+    auto future = DemoBatchRPCFunction::flushBatch(maxRows);
+    if (mode_ == DispatchMode::kSyncAfterTakingRows) {
+      throw fatalError();
+    }
+    return std::move(future).deferValue(
+        [error = fatalError()](const std::vector<RPCResponse>&) {
+          return folly::makeSemiFuture<std::vector<RPCResponse>>(error);
+        });
+  }
+
+  std::atomic<int32_t> numFlushes{0};
+
+ private:
+  RpcFatalBatchError fatalError() const {
+    return backendOutcome_
+        ? RpcFatalBatchError(kind_, "fatal batch setup failure", true)
+        : RpcFatalBatchError(kind_, "fatal batch setup failure");
+  }
+
+  const velox::rpc::RPCErrorKind kind_;
+  const std::string key_;
+  const DispatchMode mode_;
+  const bool backendOutcome_;
+};
+
+class UnboundedOwnedBatchRPCFunction : public ShortTimeoutBatchRPCFunction {
+ public:
+  explicit UnboundedOwnedBatchRPCFunction(
+      std::string key,
+      std::chrono::milliseconds timeout)
+      : key_(std::move(key)), timeout_(timeout) {}
+
+  std::string name() const override {
+    return key_;
+  }
+
+  std::string admissionKey() const override {
+    return name();
+  }
+
+  bool ownsBatchTimeout() const override {
+    return true;
+  }
+
+  std::chrono::milliseconds requestTimeout() const override {
+    return timeout_;
+  }
+
+  VectorPtr buildOutput(
+      const std::vector<RPCResponse>& responses,
+      memory::MemoryPool* pool) const override {
+    return buildBatchErrorMessages(responses, pool);
+  }
+
+ private:
+  const std::string key_;
+  const std::chrono::milliseconds timeout_;
+};
+
+class OwnedTimeoutBatchRPCFunction : public DemoBatchRPCFunction {
+ public:
+  bool ownsBatchTimeout() const override {
+    return true;
+  }
+
+  std::chrono::milliseconds requestTimeout() const override {
+    return std::chrono::milliseconds(200);
+  }
+
+  std::string admissionKey() const override {
+    return "owned-timeout-batch";
+  }
+
+  folly::SemiFuture<std::vector<RPCResponse>> flushBatch(
+      int32_t maxRows) override {
+    auto responses = std::move(DemoBatchRPCFunction::flushBatch(maxRows)).get();
+    auto [promise, future] =
+        folly::makePromiseContract<std::vector<RPCResponse>>();
+    heldResponse_ = std::move(promise);
+    return std::move(future)
+        .within(std::chrono::milliseconds(100))
+        .deferError([responses = std::move(responses)](
+                        const folly::exception_wrapper& error) mutable {
+          if (!error.is_compatible_with<folly::FutureTimeout>()) {
+            error.throw_exception();
+          }
+          for (auto& response : responses) {
+            response.setError(
+                velox::rpc::RPCErrorKind::kTimeout, "owned_batch_timeout");
+            response.setCompletionOutcome(
+                velox::rpc::RPCErrorKind::kTimeout, false);
+          }
+          return std::move(responses);
+        });
+  }
+
+  VectorPtr buildOutput(
+      const std::vector<RPCResponse>& responses,
+      memory::MemoryPool* pool) const override {
+    return buildBatchErrorMessages(responses, pool);
+  }
+
+  CongestionSignal evaluateCongestion(
+      const std::vector<RPCResponse>& responses) const override {
+    if (std::none_of(
+            responses.begin(), responses.end(), [](const auto& response) {
+              return response.isBackendOutcome();
+            })) {
+      return CongestionSignal::kNone;
+    }
+    return DemoBatchRPCFunction::evaluateCongestion(responses);
   }
 
  private:
@@ -1219,6 +1402,7 @@ class RPCOperatorTest : public OperatorTestBase {
     registerRPCPlanNodeTranslator();
     registerFunction<DemoAsyncRPCFunction>("demo_rpc");
     registerFunction<ShortTimeoutBatchRPCFunction>("short_timeout_batch_rpc");
+    registerFunction<OwnedTimeoutBatchRPCFunction>("owned_timeout_batch_rpc");
     AsyncRPCFunctionRegistry::registerFunction(
         "demo_batch_rpc_held",
         []() {
@@ -1836,6 +2020,280 @@ TEST_F(RPCOperatorTest, usesFunctionBatchTimeout) {
   const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
   ASSERT_TRUE(stats.hasCustomStat(RPCOperatorStatNames::kRpcErrorKindTimeout));
   EXPECT_EQ(stats.customSum(RPCOperatorStatNames::kRpcErrorKindTimeout), 1);
+}
+
+TEST_F(RPCOperatorTest, fatalClassifiedBatchFailureDoesNotDegrade) {
+  auto input = makeNamedRowVector(
+      "prompt", makeFlatVector<StringView>({"first", "second"}));
+  auto largerInput = makeNamedRowVector(
+      "prompt",
+      makeFlatVector<StringView>({"first", "second", "third", "fourth"}));
+  using Kind = velox::rpc::RPCErrorKind;
+  using DispatchMode = ClassifiedFatalBatchRPCFunction::DispatchMode;
+  struct TestCase {
+    std::string functionName;
+    Kind kind;
+    std::string errorStat;
+    DispatchMode mode{DispatchMode::kAsyncAfterTakingRows};
+    bool backendOutcome{false};
+    bool moreInput{false};
+  };
+  const std::vector<TestCase> cases{
+      {"fatal_invalid_request_batch_rpc",
+       Kind::kInvalidRequest,
+       RPCOperatorStatNames::kRpcErrorKindInvalidRequest},
+      {"fatal_invalid_request_sync_batch_rpc",
+       Kind::kInvalidRequest,
+       RPCOperatorStatNames::kRpcErrorKindInvalidRequest,
+       DispatchMode::kSyncAfterTakingRows},
+      {"fatal_invalid_request_before_taking_rows_rpc",
+       Kind::kInvalidRequest,
+       RPCOperatorStatNames::kRpcErrorKindInvalidRequest,
+       DispatchMode::kSyncBeforeTakingRows},
+      {"fatal_backend_error_batch_rpc",
+       Kind::kBackendError,
+       RPCOperatorStatNames::kRpcErrorKindBackendError},
+      {"fatal_timeout_batch_rpc",
+       Kind::kTimeout,
+       RPCOperatorStatNames::kRpcErrorKindTimeout,
+       DispatchMode::kAsyncAfterTakingRows,
+       true},
+      {"fatal_rate_limited_batch_rpc",
+       Kind::kRateLimited,
+       RPCOperatorStatNames::kRpcErrorKindRateLimited,
+       DispatchMode::kAsyncAfterTakingRows,
+       true},
+      {"fatal_local_timeout_batch_rpc",
+       Kind::kTimeout,
+       RPCOperatorStatNames::kRpcErrorKindTimeout},
+      {"fatal_local_rate_limited_batch_rpc",
+       Kind::kRateLimited,
+       RPCOperatorStatNames::kRpcErrorKindRateLimited},
+      {"fatal_internal_error_batch_rpc",
+       Kind::kInternalError,
+       RPCOperatorStatNames::kRpcErrorKindInternal},
+      {"fatal_first_batch_stops_dispatch_rpc",
+       Kind::kInvalidRequest,
+       RPCOperatorStatNames::kRpcErrorKindInvalidRequest,
+       DispatchMode::kAsyncAfterTakingRows,
+       false,
+       true}};
+  const std::array<std::string, 5> errorStats{
+      RPCOperatorStatNames::kRpcErrorKindInvalidRequest,
+      RPCOperatorStatNames::kRpcErrorKindBackendError,
+      RPCOperatorStatNames::kRpcErrorKindTimeout,
+      RPCOperatorStatNames::kRpcErrorKindRateLimited,
+      RPCOperatorStatNames::kRpcErrorKindInternal};
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.functionName);
+    auto function = std::make_shared<ClassifiedFatalBatchRPCFunction>(
+        testCase.kind,
+        testCase.functionName,
+        testCase.mode,
+        testCase.backendOutcome);
+    registerInstance(function);
+    auto& limiter = RPCRateLimiterRegistry::global().get(testCase.functionName);
+    ASSERT_TRUE(limiter.initializeOrMatch(
+        {.adaptive = true, .ceiling = 8, .floor = 1}));
+    ASSERT_EQ(limiter.stats().capacity, 8);
+
+    CursorParameters params;
+    params.planNode =
+        PlanBuilder()
+            .values(
+                testCase.moreInput
+                    ? std::vector<RowVectorPtr>{largerInput, input}
+                    : std::vector<RowVectorPtr>{input})
+            .rpc(
+                testCase.functionName + "(prompt)",
+                RPCStreamingMode::kBatch,
+                /*dispatchBatchSize=*/2)
+            .planNode();
+    params.queryConfigs =
+        sessionFor({.adaptive = true, .ceiling = 8, .floor = 1});
+    auto cursor = TaskCursor::create(params);
+    const auto task = cursor->task();
+    try {
+      cursor->countRows();
+      ADD_FAILURE() << "Fatal batch failure produced query results";
+    } catch (const VeloxException& error) {
+      EXPECT_THAT(
+          error.message(), testing::HasSubstr("fatal batch setup failure"));
+      if (testCase.kind == Kind::kInternalError) {
+        EXPECT_NE(dynamic_cast<const VeloxRuntimeError*>(&error), nullptr);
+        EXPECT_EQ(error.exceptionType(), VeloxException::Type::kSystem);
+        EXPECT_EQ(error.errorSource(), error_source::kErrorSourceRuntime);
+        EXPECT_EQ(error.errorCode(), error_code::kInvalidState);
+      } else {
+        EXPECT_NE(dynamic_cast<const VeloxUserError*>(&error), nullptr);
+        EXPECT_EQ(error.exceptionType(), VeloxException::Type::kUser);
+        EXPECT_EQ(error.errorSource(), error_source::kErrorSourceUser);
+        EXPECT_EQ(error.errorCode(), error_code::kInvalidArgument);
+      }
+    }
+    ASSERT_TRUE(task->allDriversClosedFuture().wait(std::chrono::seconds{5}));
+    EXPECT_EQ(function->numFlushes.load(), 1);
+    const auto stats =
+        PlanNodeStats::extract(task->taskStats(), params.planNode->id());
+    EXPECT_EQ(
+        stats.hasCustomStat(RPCOperatorStatNames::kRpcErrorCount)
+            ? stats.customSum(RPCOperatorStatNames::kRpcErrorCount)
+            : 0,
+        2);
+    for (const auto& errorStat : errorStats) {
+      const auto count =
+          stats.hasCustomStat(errorStat) ? stats.customSum(errorStat) : 0;
+      EXPECT_EQ(count, errorStat == testCase.errorStat ? 2 : 0);
+    }
+    const auto limiterStats = limiter.stats();
+    EXPECT_EQ(limiterStats.pending, 0);
+    EXPECT_EQ(limiterStats.waiting, 0);
+    const bool overload = testCase.backendOutcome &&
+        (testCase.kind == Kind::kTimeout ||
+         testCase.kind == Kind::kRateLimited);
+    EXPECT_EQ(limiterStats.capacity, overload ? 4 : 8);
+  }
+}
+
+TEST_F(RPCOperatorTest, ownedBatchTimeoutPreservesLocalOutcomes) {
+  auto input = makeNamedRowVector(
+      "prompt", makeFlatVector<StringView>({"first", "second"}));
+  auto plan =
+      PlanBuilder()
+          .values(input)
+          .rpc("owned_timeout_batch_rpc(prompt)", RPCStreamingMode::kBatch)
+          .planNode();
+  const auto task =
+      AssertQueryBuilder(plan)
+          .configs({
+              {core::QueryConfig::kRpcRateLimiterAdaptiveEnabled, "true"},
+              {core::QueryConfig::kRpcRateLimiterMaxLimit, "8"},
+              {core::QueryConfig::kRpcRateLimiterMinLimit, "1"},
+          })
+          .assertResults(makeRowVector({
+              input->childAt(0),
+              makeFlatVector<StringView>(
+                  {"owned_batch_timeout", "owned_batch_timeout"}),
+          }));
+  const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  const auto sumOrZero = [&stats](const std::string& name) {
+    return stats.hasCustomStat(name) ? stats.customSum(name) : 0;
+  };
+  EXPECT_EQ(sumOrZero(RPCOperatorStatNames::kRpcErrorKindTimeout), 2);
+  EXPECT_EQ(sumOrZero(RPCOperatorStatNames::kRpcErrorKindBackendError), 0);
+  EXPECT_EQ(sumOrZero(RPCOperatorStatNames::kRpcCongestionOverloadShrinks), 0);
+}
+
+TEST_F(RPCOperatorTest, maximumOwnedBatchTimeoutDoesNotExpireImmediately) {
+  auto function = std::make_shared<UnboundedOwnedBatchRPCFunction>(
+      "maximum_owned_timeout_batch_rpc", std::chrono::milliseconds::max());
+  registerInstance(function);
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values(makeNamedRowVector(
+              "prompt", makeFlatVector<StringView>({"held"})))
+          .rpc(function->name() + "(prompt)", RPCStreamingMode::kBatch)
+          .planNode();
+  params.serialExecution = true;
+  params.queryConfigs = sessionFor({.ceiling = 1, .floor = 1});
+  auto cursor = TaskCursor::create(params);
+  SCOPE_EXIT {
+    function->releaseResponse();
+  };
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ASSERT_FALSE(cursor->moveNext(&future));
+  ASSERT_TRUE(future.valid());
+  EXPECT_FALSE(std::move(future).wait(std::chrono::milliseconds{100}));
+  function->releaseResponse();
+  ASSERT_TRUE(cursor->moveNext());
+  ASSERT_EQ(cursor->current()->size(), 1);
+  EXPECT_EQ(
+      cursor->current()
+          ->childAt(1)
+          ->asChecked<SimpleVector<StringView>>()
+          ->valueAt(0),
+      StringView("Batch response for: held"));
+  EXPECT_FALSE(cursor->moveNext());
+  ASSERT_TRUE(
+      cursor->task()->allDriversClosedFuture().wait(std::chrono::seconds{5}));
+  const auto stats = PlanNodeStats::extract(
+      cursor->task()->taskStats(), params.planNode->id());
+  EXPECT_EQ(
+      stats.hasCustomStat(RPCOperatorStatNames::kRpcErrorKindTimeout)
+          ? stats.customSum(RPCOperatorStatNames::kRpcErrorKindTimeout)
+          : 0,
+      0);
+  EXPECT_EQ(
+      RPCRateLimiterRegistry::global()
+          .get(function->admissionKey())
+          .stats()
+          .pending,
+      0);
+}
+
+TEST_F(RPCOperatorTest, ownedBatchWithoutDeadlineHasBoundedWatchdog) {
+  for (const bool expireWatchdog : {true, false}) {
+    SCOPED_TRACE(expireWatchdog);
+    auto function = std::make_shared<UnboundedOwnedBatchRPCFunction>(
+        expireWatchdog ? "unbounded_owned_timeout_batch_rpc"
+                       : "backend_timeout_owned_batch_rpc",
+        std::chrono::milliseconds{10});
+    registerInstance(function);
+    CursorParameters params;
+    params.planNode =
+        PlanBuilder()
+            .values(makeNamedRowVector(
+                "prompt", makeFlatVector<StringView>({"held"})))
+            .rpc(function->name() + "(prompt)", RPCStreamingMode::kBatch)
+            .planNode();
+    params.serialExecution = true;
+    params.queryConfigs =
+        sessionFor({.adaptive = true, .ceiling = 8, .floor = 1});
+    auto cursor = TaskCursor::create(params);
+    const auto task = cursor->task();
+    auto& limiter =
+        RPCRateLimiterRegistry::global().get(function->admissionKey());
+    SCOPE_EXIT {
+      function->releaseResponse();
+    };
+
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    ASSERT_FALSE(cursor->moveNext(&future));
+    ASSERT_TRUE(future.valid());
+    EXPECT_EQ(limiter.stats().pending, 1);
+    if (!expireWatchdog) {
+      function->failResponseWithTimeout();
+    }
+    ASSERT_TRUE(std::move(future).wait(std::chrono::seconds{5}))
+        << "An owner that missed its deadline held admission indefinitely";
+    ASSERT_TRUE(cursor->moveNext());
+    ASSERT_EQ(cursor->current()->size(), 1);
+    const auto message = cursor->current()
+                             ->childAt(1)
+                             ->asChecked<SimpleVector<StringView>>()
+                             ->valueAt(0)
+                             .str();
+    if (expireWatchdog) {
+      EXPECT_THAT(
+          message, testing::HasSubstr("RPC batch owner watchdog expired"));
+    } else {
+      EXPECT_THAT(message, testing::HasSubstr(folly::FutureTimeout{}.what()));
+      EXPECT_THAT(
+          message, testing::Not(testing::HasSubstr("owner watchdog expired")));
+    }
+    EXPECT_FALSE(cursor->moveNext());
+    ASSERT_TRUE(task->allDriversClosedFuture().wait(std::chrono::seconds{5}));
+    EXPECT_EQ(limiter.stats().pending, 0);
+    EXPECT_EQ(limiter.stats().waiting, 0);
+    EXPECT_EQ(limiter.stats().capacity, expireWatchdog ? 8 : 4);
+    const auto stats =
+        PlanNodeStats::extract(task->taskStats(), params.planNode->id());
+    EXPECT_EQ(stats.customSum(RPCOperatorStatNames::kRpcErrorKindTimeout), 1);
+
+    function->releaseResponse();
+    EXPECT_EQ(limiter.stats().pending, 0);
+  }
 }
 
 /// Null input rows should produce null in the RPC result column.

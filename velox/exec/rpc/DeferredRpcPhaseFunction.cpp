@@ -235,6 +235,9 @@ double DeferredRpcPhaseFunction::configuredAdaptiveFloor() const {
 std::chrono::milliseconds DeferredRpcPhaseFunction::requestTimeout() const {
   return backend_->requestTimeout();
 }
+bool DeferredRpcPhaseFunction::ownsBatchTimeout() const {
+  return backend_->ownsBatchTimeout();
+}
 bool DeferredRpcPhaseFunction::requiresRowInspectionBeforeAdmission() const {
   return phase_ != DeferredRpcPhase::kSubmit ||
       backend_->requiresRowInspectionBeforeAdmission();
