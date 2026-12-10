@@ -1044,6 +1044,38 @@ TEST_F(TestSchemaDescriptor, hasRepeatedFields) {
   descr_.init(schema);
   ASSERT_EQ(true, descr_.hasRepeatedFields());
   ASSERT_EQ(true, descr_.hasRepeatedFields());
+
+  for (const auto& firstGroup : NodeVector{
+           GroupNode::make("empty_group", Repetition::kOptional, {}),
+           GroupNode::make(
+               "optional_group",
+               Repetition::kOptional,
+               {int32("value", Repetition::kOptional)})}) {
+    for (const auto& repeatedField : NodeVector{
+             int64("repeated_primitive", Repetition::kRepeated),
+             GroupNode::make(
+                 "repeated_group",
+                 Repetition::kRepeated,
+                 {int32("value", Repetition::kRequired)}),
+             GroupNode::make(
+                 "nested_repeated",
+                 Repetition::kOptional,
+                 {int32("value", Repetition::kRepeated)})}) {
+      SCOPED_TRACE(firstGroup->name() + " then " + repeatedField->name());
+      descr_.init(
+          GroupNode::make(
+              "schema", Repetition::kRequired, {firstGroup, repeatedField}));
+      ASSERT_EQ(true, descr_.hasRepeatedFields());
+    }
+
+    SCOPED_TRACE(firstGroup->name());
+    descr_.init(
+        GroupNode::make(
+            "schema",
+            Repetition::kRequired,
+            {firstGroup, int64("optional_primitive", Repetition::kOptional)}));
+    ASSERT_EQ(false, descr_.hasRepeatedFields());
+  }
 }
 
 static std::string print(const NodePtr& Node) {

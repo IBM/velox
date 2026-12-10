@@ -540,7 +540,9 @@ bool GroupNode::hasRepeatedFields() const {
     }
     if (field->isGroup()) {
       const auto& group = static_cast<const GroupNode&>(*field);
-      return group.hasRepeatedFields();
+      if (group.hasRepeatedFields()) {
+        return true;
+      }
     }
   }
   return false;
