@@ -621,23 +621,6 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
       "partitioning doesn't allow for partitioning keys");
 }
 
-// Transport options configure the output side of a shuffle; an exchange that
-// carries them fails.
-TEST_F(PlanNodeTest, exchangeRejectsTransportOptions) {
-  const ShuffleOptions options{.transportOptions = "{\"rootDir\": \"/tmp\"}"};
-  VELOX_ASSERT_USER_THROW(
-      ExchangeNode("exchange", rowType_, options),
-      "Exchange transport options must be empty: {\"rootDir\": \"/tmp\"}");
-  VELOX_ASSERT_USER_THROW(
-      MergeExchangeNode(
-          "merge",
-          rowType_,
-          {std::make_shared<FieldAccessTypedExpr>(BIGINT(), "c0")},
-          {SortOrder(true, true)},
-          options),
-      "Exchange transport options must be empty: {\"rootDir\": \"/tmp\"}");
-}
-
 TEST_F(PlanNodeTest, aggregationNodeNoGroupsSpanBatches) {
   auto values = std::make_shared<ValuesNode>("values", rowData_);
 

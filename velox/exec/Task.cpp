@@ -1555,7 +1555,7 @@ bool Task::initializePartitionOutput() {
           partitionedOutputNode->kind(),
           partitionedOutputNode->numPartitions(),
           numOutputDrivers,
-          partitionedOutputNode->transportOptions());
+          planFragment_.outputTransportOptions);
     } catch (...) {
       initializeError = std::current_exception();
     }

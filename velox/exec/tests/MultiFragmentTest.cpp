@@ -817,7 +817,6 @@ TEST_P(MultiFragmentTest, partitionedOutput) {
                       core::ShuffleOptions{
                           .transportKind =
                               std::string{core::TransportKind::kInMemory},
-                          .transportOptions = /*transportOptions=*/"",
                           .serdeKind = serdeKind()},
                       source);
                 })
@@ -2809,7 +2808,8 @@ TEST_P(MultiFragmentTest, mergeSmallBatchesInExchange) {
         producerTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        1);
+        1,
+        /*transportOptions=*/"");
 
     auto cleanupGuard = folly::makeGuard([&]() {
       producerTask->requestCancel();
@@ -2876,7 +2876,11 @@ TEST_P(MultiFragmentTest, exchangeOutputBatchRows) {
     auto producerTask = makeTask(
         producerTaskId, planBuilder().values(page).gather().planNode());
     bufferManager_->initializeTask(
-        producerTask, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+        producerTask,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        1,
+        1,
+        /*transportOptions=*/"");
     auto cleanupGuard = folly::makeGuard([&]() {
       producerTask->requestCancel();
       bufferManager_->removeTask(producerTaskId);
@@ -2965,7 +2969,8 @@ TEST_P(MultiFragmentTest, splitLargeCompactRowsInExchange) {
         producerTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         kNumPartitions,
-        1);
+        1,
+        /*transportOptions=*/"");
 
     auto cleanupGuard = folly::makeGuard([&]() {
       producerTask->requestCancel();

@@ -1419,12 +1419,7 @@ ExchangeNode::ExchangeNode(
     ShuffleOptions shuffleOptions)
     : PlanNode(id),
       outputType_(std::move(type)),
-      shuffleOptions_(std::move(shuffleOptions)) {
-  VELOX_USER_CHECK(
-      shuffleOptions_.transportOptions.empty(),
-      "Exchange transport options must be empty: {}",
-      shuffleOptions_.transportOptions);
-}
+      shuffleOptions_(std::move(shuffleOptions)) {}
 
 // static
 PlanNodePtr ExchangeNode::create(const folly::dynamic& obj, void* context) {
@@ -3845,7 +3840,6 @@ folly::dynamic PartitionedOutputNode::serialize() const {
   obj["partitionFunctionSpec"] = partitionFunctionSpec_->serialize();
   obj["serdeKind"] = serdeKind();
   obj["transportKind"] = transportKind();
-  obj["transportOptions"] = transportOptions();
   obj["outputType"] = outputType_->serialize();
   return obj;
 }
@@ -3874,7 +3868,6 @@ PlanNodePtr PartitionedOutputNode::create(
               obj.getDefault(
                      "transportKind", std::string{TransportKind::kInMemory})
                   .asString(),
-          .transportOptions = obj.getDefault("transportOptions", "").asString(),
           .serdeKind = obj["serdeKind"].asString()},
       deserializeSingleSource(obj, context));
 }

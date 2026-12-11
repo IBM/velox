@@ -155,13 +155,19 @@ folly::F14FastMap<std::string, int64_t> FileExchangeSink::stats() const {
   };
 }
 
+// static
 std::shared_ptr<ExchangeSink> FileExchangeSink::create(
     const core::PartitionedOutputNode& output,
     int32_t numPartitions,
     const std::string& taskId,
+    const std::string& transportOptions,
     memory::MemoryPool* /*pool*/) {
+  VELOX_CHECK(
+      !transportOptions.empty(),
+      "File exchange sink transport options must name a root directory: {}",
+      output.id());
   return std::make_shared<FileExchangeSink>(
-      folly::parseJson(output.transportOptions())["rootDir"].asString(),
+      folly::parseJson(transportOptions)["rootDir"].asString(),
       output.id(),
       taskId,
       numPartitions);

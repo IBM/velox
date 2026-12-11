@@ -110,7 +110,8 @@ class DefaultOutputBufferManagerTest : public testing::Test {
         Task::ExecutionMode::kParallel,
         exec::Consumer{});
 
-    bufferManager_->initializeTask(task, kind, numDestinations, numDrivers);
+    bufferManager_->initializeTask(
+        task, kind, numDestinations, numDrivers, /*transportOptions=*/"");
     return task;
   }
 

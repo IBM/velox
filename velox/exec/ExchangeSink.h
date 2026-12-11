@@ -38,13 +38,14 @@ struct CommittedExchangeOutput {
 /// Writes partitioned data to a durable exchange backend.
 class ExchangeSink {
  public:
-  /// Creates the sink of task 'taskId' for 'output', which names the shuffle
-  /// and carries its transport options.  The sink writes 'numPartitions'
-  /// partitions.
+  /// Creates the sink of task 'taskId' for 'output', which names the shuffle.
+  /// The sink writes 'numPartitions' partitions. 'transportOptions' configure
+  /// it; see core::PlanFragment::outputTransportOptions.
   using Factory = std::function<std::shared_ptr<ExchangeSink>(
       const core::PartitionedOutputNode& output,
       int32_t numPartitions,
       const std::string& taskId,
+      const std::string& transportOptions,
       velox::memory::MemoryPool* pool)>;
 
   virtual ~ExchangeSink() = default;

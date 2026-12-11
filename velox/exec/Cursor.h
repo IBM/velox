@@ -88,6 +88,10 @@ struct CursorParameters {
   /// core::PlanFragment::taskUniqueId.
   std::optional<int32_t> taskUniqueId{};
 
+  /// The task's output transport options. See
+  /// core::PlanFragment::outputTransportOptions.
+  std::string outputTransportOptions{};
+
   /// Hooks for a plan containing a FixedPointNode, passed to Task::create. The
   /// task copies them, so they need to outlive only the cursor's construction.
   const FixedPointOptions* fixedPointOptions{nullptr};

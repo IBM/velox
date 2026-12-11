@@ -148,7 +148,8 @@ class UcxPartitionedOutputTest : public testing::Test {
         task,
         core::PartitionedOutputNode::Kind::kPartitioned,
         kNumPartitions,
-        /*numDrivers=*/1);
+        /*numDrivers=*/1,
+        /*transportOptions=*/"");
     return task;
   }
 
@@ -339,7 +340,8 @@ TEST_F(UcxPartitionedOutputTest, preservesColumnLessOutputRowCounts) {
       task,
       core::PartitionedOutputNode::Kind::kPartitioned,
       kNumPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   auto partitionedOutput = makePartitionedOutput(task);
   for (const auto numRows : {kFirstBatchRows, kSecondBatchRows}) {
@@ -481,7 +483,8 @@ TEST_F(UcxPartitionedOutputTest, replicatesNullPartitionKeysToAllDestinations) {
       task,
       core::PartitionedOutputNode::Kind::kPartitioned,
       kNumPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   runPartitionedOutput(task, std::move(keyColumn), stream);
 
@@ -529,7 +532,8 @@ TEST_F(UcxPartitionedOutputTest, replicatesNullFirstRowOncePerDestination) {
       task,
       core::PartitionedOutputNode::Kind::kPartitioned,
       kNumPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   runPartitionedOutput(task, std::move(keyColumn), stream);
 
@@ -576,7 +580,8 @@ TEST_F(UcxPartitionedOutputTest, replicatesNullsAcrossPartitionKeys) {
       task,
       core::PartitionedOutputNode::Kind::kPartitioned,
       kNumPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   auto partitionedOutput = makePartitionedOutput(task);
   auto table = std::make_unique<cudf::table>(std::move(columns));
@@ -624,7 +629,8 @@ TEST_F(UcxPartitionedOutputTest, routesNullPartitionKeysByHashWithoutTheFlag) {
       task,
       core::PartitionedOutputNode::Kind::kPartitioned,
       kNumPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   runPartitionedOutput(task, std::move(keyColumn), stream);
 
@@ -665,7 +671,8 @@ TEST_F(UcxPartitionedOutputTest, replicatesOneArbitraryRowWithNullFreeKeys) {
       task,
       core::PartitionedOutputNode::Kind::kPartitioned,
       kNumPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   runPartitionedOutput(task, std::move(keyColumn), stream);
 
@@ -723,7 +730,8 @@ TEST_F(UcxPartitionedOutputTest, replicatesArbitraryRowOncePerOperator) {
       task,
       core::PartitionedOutputNode::Kind::kPartitioned,
       kNumPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   auto partitionedOutput = makePartitionedOutput(task);
   feedBatch(partitionedOutput.get(), std::move(firstKeyColumn), stream);

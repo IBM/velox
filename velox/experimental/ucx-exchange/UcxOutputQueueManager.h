@@ -55,7 +55,7 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
       core::PartitionedOutputNode::Kind kind,
       int numDestinations,
       int numDrivers,
-      const std::string& transportOptions = {}) override;
+      const std::string& transportOptions) override;
 
   /// @brief Updates the number of destination buffers for a task.
   /// For broadcast mode, new destinations are backfilled with previously

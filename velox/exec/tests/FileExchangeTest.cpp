@@ -163,19 +163,18 @@ TEST_F(FileExchangeTest, taskIdWithPathSeparators) {
 
 // A sink writes under the root its transport options name, in a directory
 // named after its PartitionedOutput's plan node id.
-TEST_F(FileExchangeTest, createFromPartitionedOutput) {
-  const auto plan =
-      exec::test::PlanBuilder()
-          .setShuffleOptions({
-              .transportOptions = folly::toJson(
-                  folly::dynamic::object("rootDir", rootDirectory_)),
-          })
-          .tableScan(ROW("a", BIGINT()))
-          .gather()
-          .planNode();
+TEST_F(FileExchangeTest, create) {
+  const auto plan = exec::test::PlanBuilder()
+                        .tableScan(ROW("a", BIGINT()))
+                        .gather()
+                        .planNode();
   const auto* output = plan->as<core::PartitionedOutputNode>();
   auto sink = FileExchangeSink::create(
-      *output, output->numPartitions(), "task", pool_.get());
+      *output,
+      output->numPartitions(),
+      "task",
+      folly::toJson(folly::dynamic::object("rootDir", rootDirectory_)),
+      pool_.get());
   sink->append(0, "page");
 
   EXPECT_EQ(
@@ -183,6 +182,11 @@ TEST_F(FileExchangeTest, createFromPartitionedOutput) {
           sink->finish().locations.at(0))
           .path,
       fmt::format("{}/{}/partition_0/task.bin", rootDirectory_, output->id()));
+
+  VELOX_ASSERT_THROW(
+      FileExchangeSink::create(
+          *output, output->numPartitions(), "task", "", pool_.get()),
+      "File exchange sink transport options must name a root directory");
 }
 
 TEST_F(FileExchangeTest, exchangeOutputFileRoundTrip) {

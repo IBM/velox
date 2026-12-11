@@ -245,6 +245,7 @@ TEST_F(MaterializedOutputBufferTest, configurableOutputBatchSize) {
       [](const core::PartitionedOutputNode&,
          int32_t,
          const std::string&,
+         const std::string&,
          memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
     return std::make_shared<RecordingExchangeSink>();
   };

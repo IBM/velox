@@ -57,6 +57,11 @@ struct PlanFragment {
   /// node (0 in the canonical construction path).
   std::optional<int32_t> taskUniqueId{};
 
+  /// Configuration of the transport that writes this task's output, e.g. a
+  /// durable sink's root directory. Only that transport interprets it. Empty
+  /// when the transport needs none.
+  std::string outputTransportOptions{};
+
   /// Returns true if the fragment uses grouped execution strategy meaning that
   /// at least one pipeline has a leaf node that should run grouped execution.
   /// Note that it does not mean that all pipelines run grouped execution -

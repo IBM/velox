@@ -293,6 +293,7 @@ class TaskCursorBase : public TaskCursor {
         params.numSplitGroups,
         params.groupedExecutionLeafNodeIds};
     planFragment_.taskUniqueId = params.taskUniqueId;
+    planFragment_.outputTransportOptions = params.outputTransportOptions;
     beforeTaskStart_ = params.beforeTaskStart;
 
     if (!params.spillDirectory.empty()) {

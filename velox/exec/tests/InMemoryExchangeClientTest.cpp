@@ -293,7 +293,11 @@ TEST_P(InMemoryExchangeClientTest, stats) {
   auto task = makeTask(taskId);
 
   bufferManager_->initializeTask(
-      task, core::PartitionedOutputNode::Kind::kPartitioned, 100, 16);
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      100,
+      16,
+      /*transportOptions=*/"");
 
   auto client = std::make_shared<InMemoryExchangeClient>(
       "t",
@@ -353,7 +357,11 @@ TEST_P(InMemoryExchangeClientTest, flowControl) {
     auto task = makeTask(taskId);
 
     bufferManager_->initializeTask(
-        task, core::PartitionedOutputNode::Kind::kPartitioned, 100, 16);
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        100,
+        16,
+        /*transportOptions=*/"");
 
     // Enqueue 3 pages.
     for (auto j = 0; j < 3; ++j) {
@@ -440,7 +448,11 @@ TEST_P(InMemoryExchangeClientTest, largeSinglePage) {
       executor());
   auto task = makeTask("local://producer");
   bufferManager_->initializeTask(
-      task, core::PartitionedOutputNode::Kind::kArbitrary, 1, 1);
+      task,
+      core::PartitionedOutputNode::Kind::kArbitrary,
+      1,
+      1,
+      /*transportOptions=*/"");
   for (auto& batch : data) {
     enqueue(task->taskId(), 0, batch);
   }
@@ -666,7 +678,11 @@ TEST_P(InMemoryExchangeClientTest, acknowledge) {
       });
 
   bufferManager_->initializeTask(
-      task, core::PartitionedOutputNode::Kind::kPartitioned, 2, 1);
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      2,
+      1,
+      /*transportOptions=*/"");
   // Set the minOutputBatchBytes to be 1024 since now the client
   // will request if bytes in queue + pendingBytes < minOutputBatchBytes
   auto client = std::make_shared<InMemoryExchangeClient>(
@@ -1135,7 +1151,11 @@ TEST_P(
     auto taskId = fmt::format("local://test-source-{}", i);
     auto task = makeTask(taskId);
     bufferManager_->initializeTask(
-        task, core::PartitionedOutputNode::Kind::kPartitioned, 100, 16);
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        100,
+        16,
+        /*transportOptions=*/"");
 
     // Enqueue data
     for (int j = 0; j < 3; ++j) {
@@ -1185,7 +1205,11 @@ TEST_P(InMemoryExchangeClientTest, lazyFetching) {
     auto task = makeTask(taskId);
 
     bufferManager_->initializeTask(
-        task, core::PartitionedOutputNode::Kind::kPartitioned, 100, 16);
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        100,
+        16,
+        /*transportOptions=*/"");
 
     auto client = std::make_shared<InMemoryExchangeClient>(
         "t",
@@ -1219,7 +1243,11 @@ TEST_P(InMemoryExchangeClientTest, lazyFetching) {
     auto task = makeTask(taskId);
 
     bufferManager_->initializeTask(
-        task, core::PartitionedOutputNode::Kind::kPartitioned, 100, 16);
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        100,
+        16,
+        /*transportOptions=*/"");
 
     auto client = std::make_shared<InMemoryExchangeClient>(
         "t",
@@ -1301,7 +1329,11 @@ DEBUG_ONLY_TEST_P(InMemoryExchangeClientTest, localResponseRacingClose) {
   const std::string taskId = "local://response-racing-close";
   auto producer = makeTask(taskId);
   bufferManager_->initializeTask(
-      producer, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+      producer,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      1,
+      1,
+      /*transportOptions=*/"");
   SCOPE_EXIT {
     producer->requestCancel();
     bufferManager_->removeTask(taskId);

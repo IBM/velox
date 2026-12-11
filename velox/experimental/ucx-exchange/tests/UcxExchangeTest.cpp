@@ -235,7 +235,8 @@ TEST_P(UcxExchangeTest, basicTest) {
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         p.numPartitions,
-        p.numSrcDrivers);
+        p.numSrcDrivers,
+        /*transportOptions=*/"");
 
     sourceMocks.emplace_back(
         std::make_shared<UcxPartitionedOutputMock>(
@@ -344,7 +345,8 @@ TEST_P(UcxExchangeTest, dataIntegrityTest) {
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         p.numPartitions,
-        p.numSrcDrivers);
+        p.numSrcDrivers,
+        /*transportOptions=*/"");
 
     // Mock the UcxPartitionedOutput operator, it will produce numChunks of
     // data each containing numRowsPerChunk of data copied from the UcxTestData
@@ -464,7 +466,8 @@ TEST_P(UcxExchangeTest, bandwidthTest) {
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         p.numPartitions,
-        p.numSrcDrivers);
+        p.numSrcDrivers,
+        /*transportOptions=*/"");
 
     // Mock the UcxPartitionedOutput operator, it will produce numChunks of
     // data each containing numRowsPerChunk of data copied from the UcxTestData
@@ -577,7 +580,8 @@ TEST_P(UcxExchangeTest, realPartitionedOutputTest) {
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       p.numPartitions,
-      p.numSrcDrivers);
+      p.numSrcDrivers,
+      /*transportOptions=*/"");
 
   // Create table generator for wide tables, nullptr for narrow tables
   std::shared_ptr<BaseTableGenerator> tableGenerator;
@@ -741,7 +745,8 @@ TEST_P(UcxExchangeTest, realPartitionedOutputDataIntegrityTest) {
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       p.numPartitions,
-      numSrcDrivers);
+      numSrcDrivers,
+      /*transportOptions=*/"");
 
   // Create SourceDriverMock with the tableGenerator
   auto sourceDriver = std::make_shared<SourceDriverMock>(
@@ -844,7 +849,8 @@ TEST_F(UcxExchangeFocusedTest, sharedClientSurvivesOneExchangeClose) {
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       numPartitions,
-      numSourceDrivers);
+      numSourceDrivers,
+      /*transportOptions=*/"");
 
   auto sourceMock = std::make_shared<UcxPartitionedOutputMock>(
       srcTaskId, numSourceDrivers, numPartitions, numChunks, numRowsPerChunk);
@@ -925,7 +931,8 @@ TEST_F(UcxExchangeFocusedTest, intraNodeTaskRemovalLivelock) {
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       numPartitions,
-      /*numDrivers=*/1);
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
 
   // 2. Create sink task with exchange plan node.
   core::PlanNodeId exchangeNodeId;
@@ -997,7 +1004,8 @@ TEST_F(UcxExchangeFocusedTest, broadcastIntraNodeFallback) {
       srcTask,
       core::PartitionedOutputNode::Kind::kBroadcast,
       numDestinations,
-      numDrivers);
+      numDrivers,
+      /*transportOptions=*/"");
   // Finalize destinations for broadcast.
   queueManager()->updateOutputBuffers(srcTaskId, numDestinations, true);
 
@@ -1105,7 +1113,8 @@ TEST_F(UcxExchangeFocusedTest, broadcastIntraNodePlaceholderRace) {
       srcTask,
       core::PartitionedOutputNode::Kind::kBroadcast,
       numDestinations,
-      numDrivers);
+      numDrivers,
+      /*transportOptions=*/"");
 
   // Step 4: Finalize destinations for broadcast.
   queueManager()->updateOutputBuffers(srcTaskId, numDestinations, true);
@@ -1164,7 +1173,8 @@ TEST_F(UcxExchangeFocusedTest, batchAccumulationTest) {
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1240,7 +1250,8 @@ TEST_F(UcxExchangeFocusedTest, batchAccumulationTest) {
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1307,7 +1318,8 @@ TEST_F(UcxExchangeFocusedTest, batchAccumulationTest) {
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1377,7 +1389,8 @@ TEST_F(UcxExchangeFocusedTest, batchAccumulationTest) {
         srcTask,
         core::PartitionedOutputNode::Kind::kPartitioned,
         numPartitions,
-        numDrivers);
+        numDrivers,
+        /*transportOptions=*/"");
 
     auto sourceDriver = std::make_shared<SourceDriverMock>(
         srcTask, numDrivers, numChunks, numRowsPerChunk, dataToSend);
@@ -1452,7 +1465,8 @@ TEST_F(UcxExchangeFocusedTest, sourceTaskAbortDoesNotCrashOrHang) {
       srcTask,
       core::PartitionedOutputNode::Kind::kPartitioned,
       numPartitions,
-      numDrivers);
+      numDrivers,
+      /*transportOptions=*/"");
 
   auto sourceMock = std::make_shared<UcxPartitionedOutputMock>(
       srcTaskId, numDrivers, numPartitions, numChunks, numRowsPerChunk);

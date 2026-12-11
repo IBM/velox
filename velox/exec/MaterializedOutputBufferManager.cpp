@@ -102,7 +102,7 @@ void MaterializedOutputBufferManager::initializeTask(
     velox::core::PartitionedOutputNode::Kind /*kind*/,
     int numDestinations,
     int numDrivers,
-    const std::string& /*transportOptions*/) {
+    const std::string& transportOptions) {
   // A PartitionedOutput has no consumer in its task, so it is the plan's root.
   const auto* output = dynamic_cast<const core::PartitionedOutputNode*>(
       task->planFragment().planNode.get());
@@ -118,7 +118,8 @@ void MaterializedOutputBufferManager::initializeTask(
   }
   const auto partitions = numPartitions(*output);
   auto sinkPool = task->pool()->addLeafChild("materialized-output");
-  auto sink = sinkFactory_(*output, partitions, task->taskId(), sinkPool.get());
+  auto sink = sinkFactory_(
+      *output, partitions, task->taskId(), transportOptions, sinkPool.get());
   VELOX_CHECK_NOT_NULL(sink, "Exchange sink factory returned null");
   auto taskBuffer = std::make_shared<MaterializedOutputBuffer>(
       partitions,

@@ -534,6 +534,7 @@ target_link_libraries(
   velox_exec_test_lib
   fmt::fmt
   Folly::folly
+  GTest::gmock
   GTest::gtest
   GTest::gtest_main
 )

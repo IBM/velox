@@ -221,14 +221,22 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     options_ = makeLocalOptions();
   }
 
+  // Returns the output transport options of this test's tasks: the root
+  // directory of materialized output.
+  std::string outputTransportOptions() const {
+    if (GetParam() != Shuffle::kMaterialized) {
+      return "";
+    }
+    return folly::toJson(
+        folly::dynamic::object("rootDir", exchangeDir_->getPath()));
+  }
+
   // Returns a PlanBuilder whose shuffles use this test's transport.
   PlanBuilder planBuilder() const {
     PlanBuilder builder;
     if (GetParam() == Shuffle::kMaterialized) {
       builder.setShuffleOptions({
           .transportKind = std::string(core::TransportKind::kMaterialized),
-          .transportOptions = folly::toJson(
-              folly::dynamic::object("rootDir", exchangeDir_->getPath())),
           // Materialized output is CompactRow row groups.
           .serdeKind = "CompactRow",
       });
@@ -554,9 +562,11 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       folly::Executor* executor = nullptr) {
     auto queryCtx = core::QueryCtx::create(
         executor != nullptr ? executor : cpuExecutor_.get());
+    core::PlanFragment fragment{node};
+    fragment.outputTransportOptions = outputTransportOptions();
     return exec::Task::create(
         fmt::format("local://fixedpoint-{}-{}", label, queryCtx->queryId()),
-        core::PlanFragment{node},
+        std::move(fragment),
         /*destination=*/0,
         queryCtx,
         mode,
@@ -618,12 +628,14 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
   exec::TaskPtr startUpstreamTask(
       const PlanBuilder& plan,
       const std::shared_ptr<core::QueryCtx>& queryCtx) {
+    core::PlanFragment fragment{plan.planNode()};
+    fragment.outputTransportOptions = outputTransportOptions();
     auto task = exec::Task::create(
         fmt::format(
             "local://fixedpoint-upstream-{}-{}",
             queryCtx->queryId(),
             numUpstreamTasks_++),
-        core::PlanFragment{plan.planNode()},
+        std::move(fragment),
         /*destination=*/0,
         queryCtx,
         exec::Task::ExecutionMode::kParallel);
@@ -673,7 +685,12 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       std::optional<int32_t> workers = std::nullopt,
       const FixedPointOptions* baseOptions = nullptr) {
     const int32_t numWorkers = workers.value_or(numWorkersOf(plan));
-    auto queryCtx = core::QueryCtx::create(cpuExecutor_.get());
+    // A query id of its own keeps each run's task ids, and so its files,
+    // apart from an earlier run's in the same test.
+    auto queryCtx = core::QueryCtx::Builder()
+                        .executor(cpuExecutor_.get())
+                        .queryId(fmt::format("run{}", numWorkerRuns_++))
+                        .build();
 
     // Upstream producer task feeding the workers' initial plans.  Its
     // partitioned output is read (by partition = worker destination) by each
@@ -798,6 +815,8 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
         core::ShuffleOptions{.serdeKind = "Presto"},
         std::move(node))};
     fragment.taskUniqueId = destination;
+    // The loop's producer sub-tasks write with their worker's options.
+    fragment.outputTransportOptions = outputTransportOptions();
     auto task = exec::Task::create(
         workerTaskId(queryCtx->queryId(), destination),
         std::move(fragment),
@@ -1151,7 +1170,9 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     auto options = localOptions();
     options.iterationMaxDrivers = iterationMaxDrivers;
     AssertQueryBuilder builder(plan);
-    builder.maxDrivers(maxDrivers).fixedPointOptions(&options);
+    builder.maxDrivers(maxDrivers)
+        .fixedPointOptions(&options)
+        .outputTransportOptions(outputTransportOptions());
     if (plan->requiresSplits()) {
       builder.split(plan->id(), workersSplit({"w0"}));
     }
@@ -1182,6 +1203,9 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
 
   // Makes each upstream task id unique within a query.
   int32_t numUpstreamTasks_{0};
+
+  // Gives each runWorkers() call a query id of its own.
+  int32_t numWorkerRuns_{0};
 
   // Holds the files of materialized shuffles.
   const std::shared_ptr<common::testutil::TempDirectoryPath> exchangeDir_{
@@ -3986,6 +4010,7 @@ TEST_P(FixedPointTest, verdictOwnDriver) {
   AssertQueryBuilder(node)
       .maxDrivers(4)
       .fixedPointOptions(&options)
+      .outputTransportOptions(outputTransportOptions())
       .beforeTaskStart([&](exec::Task& task) {
         task.addSplit(node->id(), workersSplit({task.taskId()}));
         task.noMoreSplits(node->id());
@@ -4396,6 +4421,7 @@ TEST_P(FixedPointTest, stageDrivers) {
       AssertQueryBuilder(plan)
           .maxDrivers(5)
           .fixedPointOptions(&options)
+          .outputTransportOptions(outputTransportOptions())
           .split(fixedPoint->id(), workersSplit({"w0"}))
           .countResults(task),
       4);
@@ -4593,6 +4619,7 @@ DEBUG_ONLY_TEST_P(FixedPointTest, loopStartsAfterDrivers) {
       }));
   AssertQueryBuilder(countingNode())
       .fixedPointOptions(&options)
+      .outputTransportOptions(outputTransportOptions())
       .copyResults(pool());
   EXPECT_EQ(countAtDrivers, 0);
 }
@@ -5247,6 +5274,7 @@ TEST_P(FixedPointTest, fixedPointSplit) {
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(node)
             .fixedPointOptions(&options)
+            .outputTransportOptions(outputTransportOptions())
             .beforeTaskStart([&](exec::Task& task) {
               task.addSplit(node->id(), workersSplit({task.taskId()}));
               task.addSplit(node->id(), workersSplit({task.taskId()}));
@@ -5256,6 +5284,7 @@ TEST_P(FixedPointTest, fixedPointSplit) {
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(node)
             .fixedPointOptions(&options)
+            .outputTransportOptions(outputTransportOptions())
             .beforeTaskStart(
                 [&](exec::Task& task) { task.noMoreSplits(node->id()); })
             .copyResults(pool()),
@@ -5266,6 +5295,7 @@ TEST_P(FixedPointTest, fixedPointSplit) {
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(node)
             .fixedPointOptions(&options)
+            .outputTransportOptions(outputTransportOptions())
             .destination(1)
             .beforeTaskStart([&](exec::Task& task) {
               task.addSplit(node->id(), workersSplit({task.taskId()}));
@@ -5299,6 +5329,7 @@ TEST_P(FixedPointTest, fixedPointSplit) {
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(gathering)
             .fixedPointOptions(&options)
+            .outputTransportOptions(outputTransportOptions())
             .beforeTaskStart([&](exec::Task& task) {
               task.addSplit(
                   gathering->id(), workersSplit({task.taskId(), "peer"}));
@@ -5580,6 +5611,7 @@ TEST_P(FixedPointTest, parallelWithoutProducerHooks) {
   });
   AssertQueryBuilder(countingNode())
       .fixedPointOptions(&options)
+      .outputTransportOptions(outputTransportOptions())
       .assertResults(expected);
 }
 

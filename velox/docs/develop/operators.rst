@@ -829,7 +829,7 @@ distribution fields.
    * - outputType
      - A list of output columns. This is a subset of input columns possibly in a different order.
    * - shuffleOptions
-     - Transport, transport options and serialization format of the output. The transport options configure the transport's output side, e.g. a durable sink's root directory. A materialized output writes a broadcast as one copy, which every consumer reads.
+     - Transport and serialization format of the output. A materialized output writes a broadcast as one copy, which every consumer reads.
 
 ValuesNode
 ~~~~~~~~~~
@@ -866,7 +866,7 @@ streams are coming from remote exchange or shuffle.
    * - type
      - A list of columns in the input streams.
    * - shuffleOptions
-     - Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams. An exchange takes no transport options.
+     - Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams.
 
 MergeExchangeNode
 ~~~~~~~~~~~~~~~~~

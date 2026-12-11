@@ -503,17 +503,6 @@ PlanBuilder& PlanBuilder::traceScan(
   return *this;
 }
 
-namespace {
-
-// Returns the builder's 'options' without the transport options, which only an
-// output takes.
-core::ShuffleOptions exchangeOptions(core::ShuffleOptions options) {
-  options.transportOptions.clear();
-  return options;
-}
-
-} // namespace
-
 PlanBuilder& PlanBuilder::exchange(
     const RowTypePtr& outputType,
     std::optional<ShuffleOptions> shuffleOptions) {
@@ -522,7 +511,7 @@ PlanBuilder& PlanBuilder::exchange(
       nextPlanNodeId(),
       outputType,
       shuffleOptions.has_value() ? std::move(*shuffleOptions)
-                                 : exchangeOptions(shuffleOptions_));
+                                 : shuffleOptions_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
@@ -570,7 +559,7 @@ PlanBuilder& PlanBuilder::mergeExchange(
       sortingKeys,
       sortingOrders,
       shuffleOptions.has_value() ? std::move(*shuffleOptions)
-                                 : exchangeOptions(shuffleOptions_));
+                                 : shuffleOptions_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }

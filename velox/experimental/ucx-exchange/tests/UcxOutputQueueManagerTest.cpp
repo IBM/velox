@@ -69,7 +69,8 @@ class UcxOutputQueueManagerTest : public testing::Test {
     auto task = createSourceTask(
         taskId, pool_, UcxTestData::kTestRowType, maxOutputBufferSize);
 
-    queueManager_->initializeTask(task, kind, numDestinations, numDrivers);
+    queueManager_->initializeTask(
+        task, kind, numDestinations, numDrivers, /*transportOptions=*/"");
     return task;
   }
 

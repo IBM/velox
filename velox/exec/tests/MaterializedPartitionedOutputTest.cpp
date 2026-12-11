@@ -146,6 +146,7 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
             const core::PartitionedOutputNode&,
             int32_t,
             const std::string&,
+            const std::string&,
             memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
           return std::make_shared<RecordingExchangeSink>(sink);
         },
@@ -231,6 +232,7 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
           const core::PartitionedOutputNode&,
           int32_t,
           const std::string&,
+          const std::string&,
           memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
         return std::make_shared<RecordingExchangeSink>(sinkState);
       },
@@ -248,7 +250,11 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
       std::move(plan),
       core::QueryCtx::create(driverExecutor_.get()));
   manager->initializeTask(
-      task, core::PartitionedOutputNode::Kind::kPartitioned, 4, 2);
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      4,
+      2,
+      /*transportOptions=*/"");
 
   const auto outputBufferDescription = manager->toString(task->taskId());
 
@@ -287,6 +293,7 @@ TEST_F(MaterializedPartitionedOutputTest, removeOutputs) {
       [](const core::PartitionedOutputNode&,
          int32_t numPartitions,
          const std::string&,
+         const std::string&,
          memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
         return std::make_shared<RecordingExchangeSink>(
             std::make_shared<RecordingSinkState>(numPartitions));
@@ -304,7 +311,11 @@ TEST_F(MaterializedPartitionedOutputTest, removeOutputs) {
     auto task =
         makeTask(taskId, plan, core::QueryCtx::create(driverExecutor_.get()));
     manager->initializeTask(
-        task, core::PartitionedOutputNode::Kind::kPartitioned, 2, 1);
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        2,
+        1,
+        /*transportOptions=*/"");
     manager->buffer(taskId)->noMoreDrivers();
     EXPECT_THAT(
         manager->outputLocations(taskId).value(),

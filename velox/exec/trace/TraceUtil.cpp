@@ -400,13 +400,9 @@ core::PlanNodePtr getTraceNode(
         partitionedOutputNode->isReplicateNullsAndAny(),
         partitionedOutputNode->partitionFunctionSpecPtr(),
         partitionedOutputNode->outputType(),
-        [&] {
-          // The replay writes to its own output, not to the original sink.
-          auto options = partitionedOutputNode->shuffleOptions();
-          options.transportOptions.clear();
-          options.serdeKind = "Presto";
-          return options;
-        }(),
+        core::ShuffleOptions{
+            .transportKind = partitionedOutputNode->transportKind(),
+            .serdeKind = "Presto"},
         std::make_shared<DummySourceNode>(
             partitionedOutputNode->sources().front()->outputType()));
   }

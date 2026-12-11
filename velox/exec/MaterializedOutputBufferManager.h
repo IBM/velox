@@ -95,7 +95,7 @@ class MaterializedOutputBufferManager final
       velox::core::PartitionedOutputNode::Kind kind,
       int numDestinations,
       int numDrivers,
-      const std::string& transportOptions = {}) override;
+      const std::string& transportOptions) override;
 
   bool updateOutputBuffers(
       const std::string& taskId,

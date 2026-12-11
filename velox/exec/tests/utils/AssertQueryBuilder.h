@@ -58,6 +58,13 @@ class AssertQueryBuilder {
     return *this;
   }
 
+  /// Sets the task's output transport options. See
+  /// core::PlanFragment::outputTransportOptions.
+  AssertQueryBuilder& outputTransportOptions(std::string options) {
+    params_.outputTransportOptions = std::move(options);
+    return *this;
+  }
+
   /// Sets a callback invoked with the Task after it is created but before it is
   /// started, allowing tests to tweak runtime task state.
   AssertQueryBuilder& beforeTaskStart(std::function<void(Task&)> callback) {

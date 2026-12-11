@@ -883,7 +883,8 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::drainPlan(
 namespace {
 
 // Creates a sub-task of 'owner': it runs on the owner's destination, query
-// context and task unique id, and 'nested' names the loop it belongs to.
+// context, task unique id and output transport options, and 'nested' names
+// the loop it belongs to.
 exec::TaskPtr createSubTask(
     const exec::Task& owner,
     const std::string& taskId,
@@ -894,6 +895,7 @@ exec::TaskPtr createSubTask(
     const NestedFixedPoint& nested) {
   core::PlanFragment fragment{plan};
   fragment.taskUniqueId = owner.planFragment().taskUniqueId;
+  fragment.outputTransportOptions = owner.planFragment().outputTransportOptions;
   return exec::Task::create(
       taskId,
       std::move(fragment),
