@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -40,7 +41,7 @@
 #include <torch/csrc/jit/serialization/pickle.h>
 #include <torch/nativert/executor/SerialGraphExecutor.h>
 
-#include <caffe2/caffe2/serialize/file_adapter.h>
+#include <caffe2/serialize/file_adapter.h> // @manual=//caffe2/caffe2/serialize:file_adapter
 
 #include <torch/nativert/graph/GraphPasses.h>
 #include "velox/experimental/torchwave/NodePrinter.h"
@@ -541,6 +542,31 @@ std::string getDataFilePath(
     return cwd + "/" + baseDir + "/" + filePath;
   }
   return cwd + "/" + filePath;
+}
+
+bool timingChecksEnabled() {
+  static const bool enabled = [] {
+    const auto check = [] {
+      const char* skip = getenv("TORCHWAVE_SKIP_TIMING_CHECKS");
+      if (skip != nullptr && skip[0] != '\0' && std::string(skip) != "0") {
+        return false;
+      }
+      constexpr int kMinTimingSms = 80;
+      int device = 0;
+      cudaDeviceProp properties{};
+      if (cudaGetDevice(&device) != cudaSuccess ||
+          cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
+        return false;
+      }
+      return properties.multiProcessorCount >= kMinTimingSms;
+    };
+    const bool result = check();
+    if (!result) {
+      std::cout << "Skipping GPU timing checks" << std::endl;
+    }
+    return result;
+  }();
+  return enabled;
 }
 
 std::vector<char> readFile(const std::string& path) {

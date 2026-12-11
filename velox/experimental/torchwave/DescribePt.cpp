@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <ATen/core/class_type.h>
+#include <caffe2/serialize/in_memory_adapter.h> // @manual=//caffe2/caffe2/serialize:in_memory_adapter
 #include <torch/csrc/jit/serialization/import_read.h>
 #include <torch/csrc/jit/serialization/pickle.h>
 
@@ -141,7 +142,8 @@ c10::IValue pickleLoadWithTypes(const std::vector<char>& data) {
     return obj;
   };
   caffe2::serialize::PyTorchStreamReader reader(
-      std::make_unique<torch::jit::VectorReader>(data));
+      std::make_unique<caffe2::serialize::MemoryReadAdapter>(
+          data.data(), data.size()));
   return torch::jit::readArchiveAndTensors(
       "data", "", "", typeResolver, objLoader, std::nullopt, reader);
 }
@@ -168,7 +170,8 @@ void describePt(const std::string& path) {
   }
 
   caffe2::serialize::PyTorchStreamReader reader(
-      std::make_unique<torch::jit::VectorReader>(std::move(data)));
+      std::make_unique<caffe2::serialize::MemoryReadAdapter>(
+          data.data(), data.size()));
 
   torch::jit::TypeResolver typeResolver =
       [&registry](

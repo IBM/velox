@@ -29,8 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include <ATen/core/function_schema.h>
 #include <ATen/core/ivalue.h>
-#include <aten/src/ATen/core/function_schema.h>
 #include <torch/nativert/graph/Graph.h>
 
 #include "velox/experimental/torchwave/Registry.h"

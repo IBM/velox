@@ -17,6 +17,7 @@
 // The driver of the bound execution path: runs each step of a node from the
 // StepProgram built before the first execution.
 
+#include <glog/logging.h>
 #include <cstddef>
 #include <cstring>
 #include <deque>

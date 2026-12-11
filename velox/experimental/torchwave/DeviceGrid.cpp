@@ -229,6 +229,30 @@ __device__ int alignedBlocks(long long count, int assigned, int blockSize) {
   return fewer < 1 ? 1 : static_cast<int>(fewer);
 }
 
+// Sum and max over a full warp; every lane gets the result. The
+// __reduce_*_sync intrinsics need sm_80; older GPUs use shuffles.
+__device__ int warpSum(int value) {
+#if __CUDA_ARCH__ >= 800
+  return __reduce_add_sync(kFull, value);
+#else
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value += __shfl_xor_sync(kFull, value, offset);
+  }
+  return value;
+#endif
+}
+
+__device__ int warpMax(int value) {
+#if __CUDA_ARCH__ >= 800
+  return __reduce_max_sync(kFull, value);
+#else
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value = max(value, __shfl_xor_sync(kFull, value, offset));
+  }
+  return value;
+#endif
+}
+
 // Sum over the block; every thread gets the total.
 __device__ double blockSum(double value, double* scratch) {
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -952,21 +976,21 @@ __device__ void gridBody(
   const bool search = n < target && maxCost > 0;
   double fits = maxCost;
   // Each round tries one T per warp: lane k of warp 0 computes 1 / T of warp
-  // k's point, and warp k sums the blocks at its T. Returns the smallest warp
-  // whose blocks fit the target, or kWarps. Round r sets bit k of
-  // fitMasks[r % 3] for a warp that fits and clears the mask of round r + 2,
-  // which every thread has read before the barrier. The rounds judge in
-  // FP32, which issues much faster than FP64; the blocks at the T they pick
-  // are computed in FP64, as on the host.
+  // k's point, and warp k sums the blocks at its T. 'lanePoint' is the point
+  // of the calling thread's lane, so warp 0 lane k passes warp k's point.
+  // Returns the smallest warp whose blocks fit the target, or kWarps. Round r
+  // sets bit k of fitMasks[r % 3] for a warp that fits and clears the mask of
+  // round r + 2, which every thread has read before the barrier. The rounds
+  // judge in FP32, which issues much faster than FP64; the blocks at the T
+  // they pick are computed in FP64, as on the host.
   int numRounds = 0;
   double smallestPoint = 0;
-  auto smallestFitting = [&](auto pointOf) {
+  auto smallestFitting = [&](double lanePoint) {
     double* roundPoints = points[numRounds % 2];
     float* roundInverses = inverses[numRounds % 2];
     if (warp == 0 && lane < kWarps) {
-      const double point = pointOf(lane);
-      roundPoints[lane] = point;
-      roundInverses[lane] = expf(-static_cast<float>(point));
+      roundPoints[lane] = lanePoint;
+      roundInverses[lane] = expf(-static_cast<float>(lanePoint));
     }
     __syncthreads();
     const float inverse = roundInverses[warp];
@@ -1015,10 +1039,8 @@ __device__ void gridBody(
       // search; else it runs from the start.
       const double step = (high - low) / (kWarps * kWarps * kWarps);
       const double center = floor((__int_as_float(warmLogT) - low) / step);
-      const int smallest = smallestFitting([&](int k) {
-        const double point = low + step * (center - kWarps / 2 + k);
-        return point < high ? point : high;
-      });
+      const double point = low + step * (center - kWarps / 2 + lane);
+      const int smallest = smallestFitting(point < high ? point : high);
       const double bracketLow =
           low + step * (center - kWarps / 2 + smallest - 1);
       if (smallest > 0 && smallest < kWarps && bracketLow >= low) {
@@ -1030,8 +1052,8 @@ __device__ void gridBody(
       }
     }
     for (int round = firstRound; round < kRounds; ++round) {
-      const int smallest = smallestFitting(
-          [&](int k) { return low + (high - low) * k / kWarps; });
+      const int smallest =
+          smallestFitting(low + (high - low) * lane / kWarps);
       const double step = (high - low) / kWarps;
       const double oldLow = low;
       if (smallest < kWarps) {
@@ -1667,9 +1689,9 @@ __device__ void gridWarpBody(
     }
     // As in gridBody: give blocks back from the widest launches until the
     // grid fits the target.
-    int excess = __reduce_add_sync(kFull, assigned) - target;
+    int excess = warpSum(assigned) - target;
     while (excess > 0) {
-      const int widest = __reduce_max_sync(kFull, assigned);
+      const int widest = warpMax(assigned);
       if (widest <= 1) {
         break;
       }

@@ -25,7 +25,7 @@
 
 #include <folly/container/F14Map.h>
 
-#include <aten/src/ATen/core/function_schema.h>
+#include <ATen/core/function_schema.h>
 #include <torch/nativert/executor/OpKernel.h>
 #include <torch/nativert/graph/Graph.h>
 

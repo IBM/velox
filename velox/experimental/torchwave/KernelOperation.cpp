@@ -21,6 +21,7 @@
 #include "velox/experimental/torchwave/WaveGraph.h"
 
 #include <folly/container/F14Set.h>
+#include <glog/logging.h>
 #include <algorithm>
 #include <cmath>
 #include <sstream>

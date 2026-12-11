@@ -88,6 +88,14 @@ std::string getDataFilePath(
 /// Reads a file into a vector of chars.
 std::vector<char> readFile(const std::string& path);
 
+/// Whether a test may assert on GPU clocks or times, e.g. that one plan's
+/// blocks run shorter than another's. Such claims depend on the GPU's width
+/// and on clock noise, so they hold on a large GPU with room to spare and may
+/// fail on a small one. False when TORCHWAVE_SKIP_TIMING_CHECKS is set to
+/// anything but 0, as GitHub CI does, or when the GPU has fewer than 80 SMs.
+/// A test still checks its results and its plan when this is false.
+bool timingChecksEnabled();
+
 /// Loads reference values saved by Python via torch.save([v1, v2, ...], path).
 /// Values may be tensors or scalars.
 std::vector<c10::IValue> loadReferenceValues(const std::string& path);

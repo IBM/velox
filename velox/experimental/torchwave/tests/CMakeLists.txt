@@ -12,30 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-set(TORCHWAVE_TEST_DATA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/data)
-
-# Generate element_test.pt2 and element_test_results.pt at build time.
-add_custom_command(
-  OUTPUT
-    ${TORCHWAVE_TEST_DATA_DIR}/element_test.pt2
-    ${TORCHWAVE_TEST_DATA_DIR}/element_test_results.pt
-  COMMAND
-    ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/element_test_run_pt2.py --output_dir
-    ${TORCHWAVE_TEST_DATA_DIR}
-  DEPENDS
-    ${CMAKE_CURRENT_SOURCE_DIR}/element_test_run_pt2.py
-    ${CMAKE_CURRENT_SOURCE_DIR}/element_test.py
-  COMMENT "Generating element_test.pt2 and reference results"
-)
-
-add_custom_target(
-  element_test_data
-  DEPENDS
-    ${TORCHWAVE_TEST_DATA_DIR}/element_test.pt2
-    ${TORCHWAVE_TEST_DATA_DIR}/element_test_results.pt
-)
+# The tests read the graphs and reference results committed under data/,
+# relative to this directory.
 
 add_library(torchwave_executor_test_base CompiledPlan.cpp DataGen.cpp ExecutorTestBase.cpp)
 
@@ -49,8 +27,6 @@ target_link_libraries(
 )
 
 add_executable(torchwave_executor_test ExecutorTest.cpp)
-
-add_dependencies(torchwave_executor_test element_test_data)
 
 target_link_libraries(
   torchwave_executor_test
@@ -79,11 +55,44 @@ target_link_libraries(
   CUDA::cudart
 )
 
-add_test(NAME torchwave_packed_input_test COMMAND torchwave_packed_input_test)
+add_test(
+  NAME torchwave_packed_input_test
+  COMMAND torchwave_packed_input_test
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_tests_properties(
+  torchwave_packed_input_test
+  PROPERTIES LABELS cuda_driver ENVIRONMENT FB_TEST=1
+)
+
+add_executable(torchwave_sym_shape_test SymShapeTest.cpp)
+
+target_link_libraries(
+  torchwave_sym_shape_test
+  torch_wave
+  GTest::gmock
+  GTest::gtest
+  GTest::gtest_main
+)
+
+add_test(NAME torchwave_sym_shape_test COMMAND torchwave_sym_shape_test)
+
+add_executable(torchwave_grid_count_test GridCountTest.cpp)
+
+target_link_libraries(torchwave_grid_count_test torch_wave GTest::gtest GTest::gtest_main)
+
+add_test(NAME torchwave_grid_count_test COMMAND torchwave_grid_count_test)
 
 add_executable(torchwave_alloc_group_test AllocGroupTest.cpp)
 
-target_link_libraries(torchwave_alloc_group_test torch_wave GTest::gtest Folly::folly CUDA::cudart)
+target_link_libraries(
+  torchwave_alloc_group_test
+  torch_wave
+  GTest::gmock
+  GTest::gtest
+  Folly::folly
+  CUDA::cudart
+)
 
 add_test(
   NAME torchwave_alloc_group_test
@@ -166,7 +175,7 @@ target_link_libraries(
   CUDA::cudart
 )
 
-target_include_directories(torchwave_kernel_ld_test SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
+target_compile_options(torchwave_kernel_ld_test PRIVATE ${TORCHWAVE_TORCH_INCLUDES})
 
 add_test(NAME torchwave_kernel_ld_test COMMAND torchwave_kernel_ld_test)
 set_tests_properties(torchwave_kernel_ld_test PROPERTIES LABELS cuda_driver)

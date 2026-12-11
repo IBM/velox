@@ -22,7 +22,7 @@
 
 #include <folly/init/Init.h>
 
-#include <caffe2/caffe2/serialize/file_adapter.h>
+#include <caffe2/serialize/file_adapter.h> // @manual=//caffe2/caffe2/serialize:file_adapter
 #include <caffe2/serialize/inline_container.h> // @manual=//caffe2/caffe2/serialize:inline_container
 #include "velox/experimental/torchwave/Compile.h"
 #include "velox/experimental/torchwave/DescribePt.h"

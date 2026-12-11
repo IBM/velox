@@ -23,7 +23,7 @@
 #include <folly/init/Init.h>
 #include <glog/logging.h>
 
-#include <caffe2/caffe2/serialize/file_adapter.h>
+#include <caffe2/serialize/file_adapter.h> // @manual=//caffe2/caffe2/serialize:file_adapter
 #include <caffe2/serialize/inline_container.h> // @manual=//caffe2/caffe2/serialize:inline_container
 
 #include <torch/csrc/export/pt2_archive_constants.h>

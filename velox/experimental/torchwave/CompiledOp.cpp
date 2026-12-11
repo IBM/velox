@@ -38,6 +38,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/chrono/Hardware.h>
 #include <gflags/gflags.h>
+#include <glog/logging.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>

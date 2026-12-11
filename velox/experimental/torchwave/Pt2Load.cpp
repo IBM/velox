@@ -22,7 +22,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
-#include <caffe2/caffe2/serialize/file_adapter.h>
+#include <caffe2/serialize/file_adapter.h> // @manual=//caffe2/caffe2/serialize:file_adapter
 #include <caffe2/serialize/inline_container.h> // @manual=//caffe2/caffe2/serialize:inline_container
 #include <torch/csrc/export/pt2_archive_constants.h> // @manual
 #include <torch/csrc/utils/generated_serialization_types.h>

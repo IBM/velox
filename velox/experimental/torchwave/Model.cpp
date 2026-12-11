@@ -19,7 +19,7 @@
 
 #include <algorithm>
 
-#include <caffe2/caffe2/serialize/file_adapter.h>
+#include <caffe2/serialize/file_adapter.h> // @manual=//caffe2/caffe2/serialize:file_adapter
 #include <torch/csrc/export/pt2_archive_constants.h>
 #include <torch/nativert/executor/Weights.h>
 #include <torch/nativert/graph/GraphPasses.h>

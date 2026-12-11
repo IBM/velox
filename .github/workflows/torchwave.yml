@@ -1,0 +1,218 @@
+# Copyright (c) Facebook, Inc. and its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Builds TorchWave (velox/experimental/torchwave) against a released libtorch
+# and runs its tests. No other job sets VELOX_ENABLE_TORCHWAVE=ON.
+#
+# The build job compiles CUDA for sm_70 and runs the tests that need no GPU.
+# The GPU job runs the rest on a T4 (sm_75) twice: once with the generated
+# kernels compiled for the T4, and once with them compiled for sm_70
+# (WAVE_CUDA_ARCH=70: PTX that the driver compiles for the T4), so code that
+# needs a newer GPU than sm_70 fails here.
+#
+# libtorch comes from the CUDA 12.6 build: PyTorch's CUDA 13 builds do not
+# support sm_70.
+
+name: TorchWave
+
+on:
+  schedule:
+    - cron: 0 6 * * *
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - velox/experimental/torchwave/**
+      - velox/experimental/wave/**
+      - .github/workflows/torchwave.yml
+  push:
+    branches:
+      - main
+    paths:
+      - velox/experimental/torchwave/**
+      - velox/experimental/wave/**
+      - .github/workflows/torchwave.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+
+env:
+  LIBTORCH_VERSION: 2.14.1
+  LIBTORCH_CUDA: cu126
+  TESTS_DIR: _build/release/velox/experimental/torchwave/tests
+
+jobs:
+  build:
+    name: Build TorchWave
+    if: ${{ !github.event.repository.fork }}
+    runs-on: 32-core-ubuntu
+    container: ghcr.io/velox-foundation/velox-dev:adapters
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      VELOX_DEPENDENCY_SOURCE: SYSTEM
+      TORCH_DIR: /opt/libtorch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install libtorch
+        run: |
+          # ATen's CUDA headers include the CUDA libraries' headers, which the
+          # adapters image does not have.
+          dnf install -y unzip libcublas-devel-12-9 libcusparse-devel-12-9 \
+            libcusolver-devel-12-9 libcurand-devel-12-9 libcufft-devel-12-9 cuda-nvtx-12-9
+          url="https://download.pytorch.org/libtorch/${LIBTORCH_CUDA}/libtorch-shared-with-deps-${LIBTORCH_VERSION}%2B${LIBTORCH_CUDA}.zip"
+          curl -sSfL -o /tmp/libtorch.zip "$url"
+          unzip -q /tmp/libtorch.zip -d /opt
+          rm /tmp/libtorch.zip
+          cat /opt/libtorch/build-version /opt/libtorch/build-hash
+
+      - uses: apache/infrastructure-actions/stash/restore@3354c1565d4b0e335b78a76aedd82153a9e144d4
+        continue-on-error: true
+        timeout-minutes: 30
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-torchwave
+
+      - name: Build
+        run: |
+          source /opt/rh/gcc-toolset-14/enable
+          export CC=gcc CXX=g++
+          cmake -B _build/release -GNinja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DVELOX_MONO_LIBRARY=OFF \
+            -DVELOX_BUILD_TESTING=ON \
+            -DVELOX_ENABLE_TORCHWAVE=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=70 \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+            -DCMAKE_CUDA_FLAGS="-ccbin /opt/rh/gcc-toolset-14/root/usr/bin" \
+            -DTREAT_WARNINGS_AS_ERRORS=1 \
+            -DENABLE_ALL_WARNINGS=ON
+          targets=$(sed -n 's/^add_executable(\(torchwave_[a-z_]*\).*/\1/p' \
+            velox/experimental/torchwave/tests/CMakeLists.txt)
+          cmake --build _build/release -j 32 --target torch_wave torch_wave_graph_view $targets
+
+      - uses: apache/infrastructure-actions/stash/save@bd72894b857767d42834c186c90767d5c86624bb
+        continue-on-error: true
+        timeout-minutes: 20
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-torchwave
+
+      - name: Run Tests Without a GPU
+        working-directory: ${{ env.TESTS_DIR }}
+        # The tests load libcuda even when they do not use a GPU; the image
+        # has no driver, so use CUDA's compat copy.
+        run: |
+          LD_LIBRARY_PATH=/usr/local/cuda-12.9/compat \
+            ctest --label-exclude cuda_driver --output-on-failure
+
+      - name: Package Tests for the GPU Job
+        run: |
+          # The build image and GPU runner use different distributions, so
+          # keep versioned dependencies even when ldd finds them in /usr/lib64.
+          # Leave the loader, glibc, compiler runtimes, and CUDA driver to the
+          # runner. Use its NVRTC too: libtorch lacks the NVRTC builtins library.
+          mkdir -p "$TESTS_DIR/libs"
+          find "$TESTS_DIR" -maxdepth 1 -name 'torchwave_*' -type f -executable -exec ldd {} + |
+            awk '
+              $2 == "=>" && $3 ~ /^\// &&
+              $1 !~ /^lib(c|dl|m|mvec|pthread|resolv|rt|util|stdc\+\+|gcc_s)\.so(\.|$)/ &&
+              $1 !~ /^libcuda\.so(\.|$)|^libnvrtc/ { print $3 }
+            ' |
+            sort -u |
+            xargs -I {} cp -L {} "$TESTS_DIR/libs/"
+          # Fail here, not on the GPU runner, if a library is neither shipped
+          # nor left to the runner.
+          missing=$(find "$TESTS_DIR" -maxdepth 1 -name 'torchwave_*' -type f -executable -exec ldd {} + |
+            awk -v libs="$TESTS_DIR/libs" '
+              $2 == "=>" &&
+              $1 !~ /^lib(c|dl|m|mvec|pthread|resolv|rt|util|stdc\+\+|gcc_s)\.so(\.|$)/ &&
+              $1 !~ /^libcuda\.so(\.|$)|^libnvrtc/ &&
+              system("test -e \"" libs "/" $1 "\"") != 0 { print $1 }
+            ' | sort -u)
+          if [ -n "$missing" ]; then
+            echo "Not packaged: $missing"
+            exit 1
+          fi
+          tar -cf torchwave-tests.tar \
+            "$TESTS_DIR"/torchwave_* "$TESTS_DIR/libs" "$TESTS_DIR/CTestTestfile.cmake"
+
+      - name: Upload Tests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: torchwave-tests
+          path: torchwave-tests.tar
+          retention-days: 3
+
+  gpu-tests:
+    name: TorchWave GPU Tests
+    needs: build
+    runs-on: 4-core-ubuntu-gpu-t4
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Empty: kernels for the T4 itself. 70: kernels for sm_70.
+        cuda-arch: ['', '70']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: velox/experimental/torchwave/tests
+          persist-credentials: false
+
+      - name: Install Packages
+        run: |
+          # NVRTC and the CUDA headers compile the generated kernels.
+          sudo apt-get update && sudo apt-get install -y cmake cuda-toolkit-12-9
+          nvidia-smi
+
+      - name: Download Tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: torchwave-tests
+
+      - name: Unpack Tests
+        run: |
+          tar -xf torchwave-tests.tar
+          # The build ran in a container with the workspace at
+          # /__w/velox/velox.
+          sed -i "s|/__w/velox/velox|${GITHUB_WORKSPACE}|g" "$TESTS_DIR/CTestTestfile.cmake"
+
+      - name: Run GPU Tests
+        working-directory: ${{ env.TESTS_DIR }}
+        env:
+          WAVE_CUDA_ARCH: ${{ matrix.cuda-arch }}
+          WAVE_NVRTC_INCLUDE_PATH: /usr/local/cuda-12.9/include
+          # Claims about GPU clocks, e.g. that a plan's longest block is
+          # shorter, hold on a large GPU but are noise on the T4: the tests
+          # check results and plans only.
+          TORCHWAVE_SKIP_TIMING_CHECKS: 1
+        run: |
+          export LD_LIBRARY_PATH="/usr/local/cuda-12.9/lib64:$PWD/libs:${LD_LIBRARY_PATH:-}"
+          # One test at a time: test binaries running at once would compete
+          # for the GPU's memory and SMs. No reruns: a test that fails only
+          # sometimes is a bug to fix, not to retry.
+          ctest --label-regex cuda_driver --output-on-failure --timeout 3600
