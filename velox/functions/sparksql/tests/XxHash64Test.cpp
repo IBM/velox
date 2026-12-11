@@ -161,6 +161,12 @@ TEST_F(XxHash64Test, double) {
   EXPECT_EQ(xxhash64<double>(0), -5252525462095825812);
   EXPECT_EQ(xxhash64<double>(1), -2162451265447482029);
   EXPECT_EQ(xxhash64<double>(limits::quiet_NaN()), -3127944061524951246);
+  EXPECT_EQ(
+      xxhash64<double>(std::bit_cast<double>(uint64_t{0x7ff8000000000001})),
+      -3127944061524951246);
+  EXPECT_EQ(
+      xxhash64<double>(std::bit_cast<double>(uint64_t{0xfff0000000000001})),
+      -3127944061524951246);
   EXPECT_EQ(xxhash64<double>(limits::infinity()), 5810986238603807492);
   EXPECT_EQ(xxhash64<double>(-limits::infinity()), 5326262080505358431);
 }
@@ -173,6 +179,12 @@ TEST_F(XxHash64Test, float) {
   EXPECT_EQ(xxhash64<float>(0), 3614696996920510707);
   EXPECT_EQ(xxhash64<float>(1), 700633588856507837);
   EXPECT_EQ(xxhash64<float>(limits::quiet_NaN()), 2692338816207849720);
+  EXPECT_EQ(
+      xxhash64<float>(std::bit_cast<float>(uint32_t{0x7fc00001})),
+      2692338816207849720);
+  EXPECT_EQ(
+      xxhash64<float>(std::bit_cast<float>(uint32_t{0xff800001})),
+      2692338816207849720);
   EXPECT_EQ(xxhash64<float>(limits::infinity()), -5940311692336719973);
   EXPECT_EQ(xxhash64<float>(-limits::infinity()), -7580553461823983095);
 }
@@ -358,6 +370,12 @@ TEST_F(XxHash64Test, simd) {
   runSIMDHashAndAssert<std::string>("Spark", -4294468057691064905, 33);
   runSIMDHashAndAssert<float>(1, 700633588856507837, 77);
   runSIMDHashAndAssert<double>(1, -2162451265447482029, 1000);
+  runSIMDHashAndAssert<float>(
+      std::bit_cast<float>(uint32_t{0x7fc00001}), 2692338816207849720, 77);
+  runSIMDHashAndAssert<double>(
+      std::bit_cast<double>(uint64_t{0x7ff8000000000001}),
+      -3127944061524951246,
+      1000);
   runSIMDHashAndAssert<Timestamp>(
       Timestamp::fromMicros(12345678), 782671362992292307, 1000);
 

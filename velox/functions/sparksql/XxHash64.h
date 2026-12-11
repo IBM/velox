@@ -20,6 +20,7 @@
 #include <folly/CPortability.h>
 
 #include "velox/common/base/BitUtil.h"
+#include "velox/functions/sparksql/JavaFloatingPoint.h"
 #include "velox/type/StringView.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
@@ -55,16 +56,15 @@ class XxHash64 final {
     return fmix(hash);
   }
 
-  /// Hashes a float value, treating -0.0f as +0.0f.
+  // Spark hashes both signed zeros as zero and uses Java's canonical NaN bits.
   FOLLY_ALWAYS_INLINE static uint64_t hashFloat(float input, uint64_t seed) {
-    return hashInt32(
-        input == -0.f ? 0 : *reinterpret_cast<uint32_t*>(&input), seed);
+    const auto inputBits = input == 0.0f ? 0 : JavaFloatingPoint::bits(input);
+    return hashInt32(static_cast<int32_t>(inputBits), seed);
   }
 
-  /// Hashes a double value, treating -0.0 as +0.0.
   FOLLY_ALWAYS_INLINE static uint64_t hashDouble(double input, uint64_t seed) {
-    return hashInt64(
-        input == -0. ? 0 : *reinterpret_cast<uint64_t*>(&input), seed);
+    const auto inputBits = input == 0.0 ? 0 : JavaFloatingPoint::bits(input);
+    return hashInt64(static_cast<int64_t>(inputBits), seed);
   }
 
   /// Hashes a byte sequence.
