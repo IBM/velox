@@ -519,6 +519,10 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     "nimble.dictionary.sort_alphabet",
     false);
 
+/* static */ Config::Entry<bool> Config::MAINLY_CONSTANT_NESTED_ESTIMATE(
+    "nimble.mainlyconstant.nested_estimate",
+    false);
+
 /* static */ Config::Entry<bool> Config::FIXED_BIT_WIDTH_TYPED_LANES(
     "nimble.fixedbitwidth.typed_lanes",
     false);

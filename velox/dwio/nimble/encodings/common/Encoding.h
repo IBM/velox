@@ -190,6 +190,18 @@ class Encoding {
     /// indices up in the stored alphabet whatever its order.
     bool sortDictionaryAlphabet{false};
 
+    /// When true, MainlyConstantEncoding::estimateSize prices both children of
+    /// numeric streams as the nested selection in encode() picks them: as the
+    /// candidate with the lowest size times read factor. The is-common bitmap
+    /// is priced among SparseBool, Constant and Trivial. The other values are
+    /// priced over their own range and unique count among FixedBitWidth,
+    /// Constant, Trivial and, for integers, Dictionary. When false, it prices
+    /// the bitmap as SparseBool and the other values as FixedBitWidth over the
+    /// range of the whole stream. String streams always keep the default
+    /// estimate. Only the writer reads this option.
+    // TODO: Enable by default.
+    bool mainlyConstantNestedEstimate{false};
+
     /// When true, FixedBitWidthEncoding stores eligible integer chunks as
     /// typed lanes: values in whole 16-, 32- or type-width lanes, handed to
     /// compression with a typed DataType instead of Undefined, so typed

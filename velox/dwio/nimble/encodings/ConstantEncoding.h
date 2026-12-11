@@ -69,16 +69,22 @@ class ConstantEncodingBase
     if (!statistics.isConstant()) {
       return std::nullopt;
     }
-    NIMBLE_CHECK_LE(rowCount, std::numeric_limits<uint32_t>::max());
-    const uint64_t outerEncodingSize = Encoding::serializePrefixSize(
-        static_cast<uint32_t>(rowCount), options.useVarintRowCount);
     if constexpr (isStringType<physicalType>()) {
       const uint64_t valueSize = statistics.max().size() + sizeof(uint32_t);
-      return outerEncodingSize + valueSize;
+      return estimatePrefixSize(rowCount, options) + valueSize;
     } else {
-      const uint64_t valueSize = sizeof(physicalType);
-      return outerEncodingSize + valueSize;
+      return estimateSize(rowCount, options);
     }
+  }
+
+  /// Estimates Constant size for 'rowCount' rows of one fixed-width value,
+  /// without statistics. Container encodings use it to price a child they have
+  /// not materialized.
+  static uint64_t estimateSize(
+      size_t rowCount,
+      const Encoding::Options& options) {
+    static_assert(!isStringType<physicalType>());
+    return estimatePrefixSize(rowCount, options) + sizeof(physicalType);
   }
 
   void reset() final {}
@@ -311,6 +317,17 @@ class ConstantEncodingBase
   }
 
   physicalType value_;
+
+ private:
+  // Returns the size of the encoding prefix for 'rowCount' rows. The prefix
+  // stores the row count as a varint with Options::useVarintRowCount.
+  static uint64_t estimatePrefixSize(
+      size_t rowCount,
+      const Encoding::Options& options) {
+    NIMBLE_CHECK_LE(rowCount, std::numeric_limits<uint32_t>::max());
+    return Encoding::serializePrefixSize(
+        static_cast<uint32_t>(rowCount), options.useVarintRowCount);
+  }
 };
 
 template <typename T>

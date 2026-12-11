@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -23,6 +24,8 @@
 #include <utility>
 #include <vector>
 #include "velox/dwio/nimble/common/Constants.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/StatsUtil.h"
 #include "velox/dwio/nimble/common/Types.h"
 
 #include "absl/container/flat_hash_map.h" // @manual=fbsource//third-party/abseil-cpp:container__flat_hash_map
@@ -110,6 +113,20 @@ class UniqueValueCounts {
     return mostFrequent_;
   }
 
+  /// Returns the smallest and the largest value other than mostFrequent(), or
+  /// std::nullopt when there is no other value. Also finds mostFrequent() when
+  /// it is not cached yet, in the same pass over the unique values.
+  std::optional<MinMax<T>> uncommonRange() const noexcept {
+    static_assert(nimble::isNumericType<T>());
+    if (uniqueCounts_.size() < 2) {
+      return std::nullopt;
+    }
+    if (!uncommonRange_.has_value()) {
+      populateUncommonRange();
+    }
+    return uncommonRange_;
+  }
+
   uint64_t uniqueStringBytes() const noexcept {
     static_assert(nimble::isStringType<T>());
     if (!uniqueStringBytes_.has_value()) {
@@ -141,8 +158,55 @@ class UniqueValueCounts {
       : uniqueCounts_{std::move(uniqueCounts)} {}
 
  private:
+  // Finds the range of the values other than the most frequent one, and the
+  // most frequent value itself, in one pass. Tracks the two smallest and the
+  // two largest values, since the most frequent value is known only at the end.
+  void populateUncommonRange() const noexcept {
+    NIMBLE_CHECK(
+        !uncommonRange_.has_value(), "The uncommon range is already computed");
+    NIMBLE_CHECK_GE(uniqueCounts_.size(), 2);
+    auto mostFrequentEntry = uniqueCounts_.cbegin();
+    T smallest = mostFrequentEntry->first;
+    T secondSmallest = mostFrequentEntry->first;
+    T largest = mostFrequentEntry->first;
+    T secondLargest = mostFrequentEntry->first;
+    for (auto it = std::next(mostFrequentEntry); it != uniqueCounts_.cend();
+         ++it) {
+      const T value = it->first;
+      if (it->second > mostFrequentEntry->second ||
+          (it->second == mostFrequentEntry->second &&
+           value < mostFrequentEntry->first)) {
+        mostFrequentEntry = it;
+      }
+      if (value < smallest) {
+        secondSmallest = smallest;
+        smallest = value;
+      } else if (secondSmallest == smallest || value < secondSmallest) {
+        secondSmallest = value;
+      }
+      if (value > largest) {
+        secondLargest = largest;
+        largest = value;
+      } else if (secondLargest == largest || value > secondLargest) {
+        secondLargest = value;
+      }
+    }
+    const auto& [mostFrequentValue, mostFrequentCount] = *mostFrequentEntry;
+    if (!mostFrequent_.has_value()) {
+      mostFrequent_.emplace(mostFrequentValue, mostFrequentCount);
+    }
+    uncommonRange_.emplace(
+        MinMax<T>{
+            .min = mostFrequentValue == smallest ? secondSmallest : smallest,
+            .max = mostFrequentValue == largest ? secondLargest : largest,
+        });
+  }
+
   MapType uniqueCounts_;
   mutable std::optional<std::pair<T, uint64_t>> mostFrequent_;
+  // Caches uncommonRange(). Unset until the first call with at least two
+  // unique values.
+  mutable std::optional<MinMax<T>> uncommonRange_;
   mutable std::optional<uint64_t> uniqueStringBytes_;
 };
 

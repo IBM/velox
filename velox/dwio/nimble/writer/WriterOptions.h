@@ -59,6 +59,7 @@ struct WriterOptions {
         .blockBitPackingBlockSize = blockBitPackingBlockSize,
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
         .sortDictionaryAlphabet = sortDictionaryAlphabet,
+        .mainlyConstantNestedEstimate = mainlyConstantNestedEstimate,
         .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
         .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
         .fixedBitWidthTypedLanesOpenzlLevel =
@@ -346,6 +347,12 @@ struct WriterOptions {
   /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
   /// without consulting the Nimble team (oncall: dwios).
   bool sortDictionaryAlphabet{false};
+
+  /// When true, MainlyConstant size estimates price their children with the
+  /// nested candidates. See Encoding::Options::mainlyConstantNestedEstimate.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  bool mainlyConstantNestedEstimate{false};
 
   /// Stores eligible FixedBitWidth chunks as typed lanes (see
   /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the

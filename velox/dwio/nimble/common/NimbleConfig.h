@@ -325,6 +325,11 @@ class Config : public velox::config::ConfigBase {
   /// their gaps. See WriterOptions::sortDictionaryAlphabet.
   static Entry<bool> SORT_DICTIONARY_ALPHABET;
 
+  /// Prices the children of MainlyConstant size estimates with the nested
+  /// candidates. See WriterOptions::mainlyConstantNestedEstimate.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> MAINLY_CONSTANT_NESTED_ESTIMATE;
+
   /// Stores eligible FixedBitWidth chunks as typed lanes. Maps to
   /// WriterOptions::fixedBitWidthTypedLanes. Off by default.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration

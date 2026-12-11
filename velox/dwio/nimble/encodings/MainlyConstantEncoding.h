@@ -16,7 +16,10 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <folly/CPortability.h>
@@ -95,7 +98,9 @@ class MainlyConstantEncodingBase
   static uint64_t estimateSize(
       uint64_t rowCount,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options = {}) {
+      const Encoding::Options& options = {},
+      std::span<const std::pair<EncodingType, float>>
+          nestedEncodingReadFactors = {}) {
     // Assumptions:
     // We store one entry for the common value.
     // Number of uncommon values is total item count minus the max unique
@@ -106,15 +111,26 @@ class MainlyConstantEncodingBase
     // will most likely be stored as SparseBool. Therefore, for each
     // uncommon value there will be an index. These indices will most likely
     // be stored bit-packed, with bit width of max(rowCount).
+    // With Encoding::Options::mainlyConstantNestedEstimate, both children of
+    // numeric streams are instead priced as the nested selection picks them.
+
+    const auto& uniqueCounts = statistics.uniqueCounts().value();
+    if constexpr (!isStringType<physicalType>()) {
+      if (options.mainlyConstantNestedEstimate) {
+        // Call uncommonRange() before mostFrequent(): it finds the most
+        // frequent value in the same pass, so the nested estimate scans the
+        // unique values once.
+        uniqueCounts.uncommonRange();
+      }
+    }
 
     // Find most common item count.
-    const auto& uniqueCounts = statistics.uniqueCounts().value();
     const auto maxUniqueCount = uniqueCounts.mostFrequent().value();
     // Deduce uncommon values count
     const uint64_t uncommonCount = rowCount - maxUniqueCount.second;
     // Uncommon values (sparse bool) bitmap will have index per value,
     // stored bit packed.
-    const uint64_t isCommonEncodingSize =
+    const uint64_t isCommonSparseBoolSize =
         SparseBoolEncoding::estimateSize(rowCount, uncommonCount, options);
 
     if constexpr (isStringType<physicalType>()) {
@@ -149,16 +165,25 @@ class MainlyConstantEncodingBase
               options);
       const uint64_t outerEncodingSize = EncodingPrefix::kFixedPrefixSize +
           2 * sizeof(uint32_t) + commonValueSize + sizeof(uint32_t);
-      return outerEncodingSize + otherValuesSize + isCommonEncodingSize;
+      return outerEncodingSize + otherValuesSize + isCommonSparseBoolSize;
     } else {
       const uint64_t commonValueSize = sizeof(physicalType);
-      // Other values are encoded as a FixedBitWidth child.
-      // TODO(nimble): restore precise other-values estimation (materialize the
-      // non-common values and compare Dictionary / Constant / nested-ALP
-      // candidates), bounded so it stays cheap on dense columns.
-      const uint64_t otherValuesSize =
-          FixedBitWidthEncoding<physicalType>::estimateSize(
-              uncommonCount, statistics.min(), statistics.max(), options);
+      // Without Options::mainlyConstantNestedEstimate, the other values are
+      // priced as FixedBitWidth over the range of the whole stream.
+      const bool useNestedEstimate = options.mainlyConstantNestedEstimate;
+      const uint64_t isCommonEncodingSize = useNestedEstimate
+          ? estimateIsCommonSize(
+                rowCount,
+                uncommonCount,
+                isCommonSparseBoolSize,
+                nestedEncodingReadFactors,
+                options)
+          : isCommonSparseBoolSize;
+      const uint64_t otherValuesSize = useNestedEstimate && uncommonCount > 0
+          ? estimateOtherValuesSize(
+                uncommonCount, statistics, nestedEncodingReadFactors, options)
+          : FixedBitWidthEncoding<physicalType>::estimateSize(
+                uncommonCount, statistics.min(), statistics.max(), options);
       const uint64_t outerEncodingSize = EncodingPrefix::kFixedPrefixSize +
           2 * sizeof(uint32_t) + commonValueSize;
       return outerEncodingSize + otherValuesSize + isCommonEncodingSize;
@@ -595,6 +620,114 @@ class MainlyConstantEncodingBase
         uncommonCount,
         "Unexpected uncommon value count.");
     return streams;
+  }
+
+  // Estimates the is-common bitmap as the nested candidate with the lowest
+  // size times read factor among SparseBool, Constant and Trivial, as the
+  // nested selection in encode() picks it. Falls back to SparseBool when none
+  // of them is a candidate.
+  static uint64_t estimateIsCommonSize(
+      uint64_t rowCount,
+      uint64_t uncommonCount,
+      uint64_t isCommonSparseBoolSize,
+      std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+      const Encoding::Options& options) {
+    std::optional<uint64_t> bestSize;
+    double minCost{std::numeric_limits<double>::max()};
+    for (const auto& [encodingType, readFactor] : nestedEncodingReadFactors) {
+      std::optional<uint64_t> size;
+      // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+      switch (encodingType) {
+        case EncodingType::SparseBool:
+          size = isCommonSparseBoolSize;
+          break;
+        case EncodingType::Constant:
+          if (uncommonCount == 0) {
+            size = ConstantEncoding<bool>::estimateSize(rowCount, options);
+          }
+          break;
+        case EncodingType::Trivial:
+          size = TrivialEncoding<bool>::estimateSize(rowCount);
+          break;
+        default:
+          break;
+      }
+      if (!size.has_value()) {
+        continue;
+      }
+      const double cost = static_cast<double>(size.value()) * readFactor;
+      if (cost < minCost) {
+        minCost = cost;
+        bestSize = size;
+      }
+    }
+    return bestSize.value_or(isCommonSparseBoolSize);
+  }
+
+  // Estimates the 'uncommonCount' other values over the range and unique count
+  // of the values in 'statistics' other than the most frequent one, as the
+  // nested candidate with the lowest size times read factor among
+  // FixedBitWidth, Constant, Trivial and, for integers, Dictionary. Falls back
+  // to FixedBitWidth when none of them is a candidate.
+  // TODO: Add nested ALP candidates for floating point values.
+  static uint64_t estimateOtherValuesSize(
+      uint64_t uncommonCount,
+      const Statistics<physicalType>& statistics,
+      std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+      const Encoding::Options& options) {
+    const auto& uniqueCounts = statistics.uniqueCounts().value();
+    const auto uncommonRange = uniqueCounts.uncommonRange();
+    NIMBLE_CHECK(
+        uncommonRange.has_value(),
+        "Uncommon rows must have an uncommon value.");
+    const physicalType uncommonMin = uncommonRange->min;
+    const physicalType uncommonMax = uncommonRange->max;
+    const uint64_t numUniqueUncommonValues = uniqueCounts.size() - 1;
+    const uint64_t fixedBitWidthSize =
+        FixedBitWidthEncoding<physicalType>::estimateSize(
+            uncommonCount, uncommonMin, uncommonMax, options);
+    std::optional<uint64_t> bestSize;
+    double minCost{std::numeric_limits<double>::max()};
+    for (const auto& [encodingType, readFactor] : nestedEncodingReadFactors) {
+      std::optional<uint64_t> size;
+      // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+      switch (encodingType) {
+        case EncodingType::FixedBitWidth:
+          size = fixedBitWidthSize;
+          break;
+        case EncodingType::Constant:
+          if (numUniqueUncommonValues == 1) {
+            size = ConstantEncoding<physicalType>::estimateSize(
+                uncommonCount, options);
+          }
+          break;
+        case EncodingType::Trivial:
+          size = TrivialEncoding<physicalType>::estimateSize(uncommonCount);
+          break;
+        case EncodingType::Dictionary:
+          if constexpr (isIntegralType<T>()) {
+            size = DictionaryEncoding<physicalType>::estimateIntegralSize(
+                uncommonCount,
+                numUniqueUncommonValues,
+                uncommonMin,
+                uncommonMax,
+                nestedEncodingReadFactors,
+                options);
+          }
+          break;
+        default:
+          break;
+      }
+      if (!size.has_value()) {
+        continue;
+      }
+      const double cost = static_cast<double>(size.value()) * readFactor;
+      if (cost < minCost) {
+        minCost = cost;
+        bestSize = size;
+      }
+    }
+    return bestSize.value_or(fixedBitWidthSize);
   }
 
   static std::string_view encodeOtherValues(

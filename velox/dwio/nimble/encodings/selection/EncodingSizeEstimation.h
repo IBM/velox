@@ -135,7 +135,7 @@ struct EncodingSizeEstimation {
         // candidate. MainlyConstantEncoding::estimateSize already supports
         // usePerBlockStats + blockSize params.
         return MainlyConstantEncoding<T>::estimateSize(
-            entryCount, statistics, options);
+            entryCount, statistics, options, nestedEncodingReadFactors);
       }
       case EncodingType::Trivial: {
         return TrivialEncoding<physicalType>::estimateSize(entryCount);

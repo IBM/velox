@@ -284,6 +284,45 @@ TEST(StatisticsTest, mostFrequent) {
       std::nullopt);
 }
 
+TEST(StatisticsTest, uncommonRange) {
+  using Range = std::optional<std::pair<uint32_t, uint32_t>>;
+  const auto uncommonRange = [](const std::vector<uint32_t>& data) -> Range {
+    const auto range = nimble::Statistics<uint32_t>::create(data)
+                           .uniqueCounts()
+                           .value()
+                           .uncommonRange();
+    if (!range.has_value()) {
+      return std::nullopt;
+    }
+    return std::make_pair(range->min, range->max);
+  };
+
+  // The most frequent value is the smallest, the largest, or in between.
+  EXPECT_EQ(uncommonRange({0, 0, 0, 1'000, 7, 1'003}), Range({7, 1'003}));
+  EXPECT_EQ(uncommonRange({9, 9, 9, 1, 5, 3}), Range({1, 5}));
+  EXPECT_EQ(uncommonRange({5, 5, 1, 9, 5}), Range({1, 9}));
+
+  // A tie goes to the smallest value, as in mostFrequent().
+  EXPECT_EQ(uncommonRange({4, 4, 2, 2, 8}), Range({4, 8}));
+
+  // One uncommon value is both ends of the range.
+  EXPECT_EQ(uncommonRange({6, 6, 3}), Range({3, 3}));
+
+  // No uncommon value.
+  EXPECT_EQ(uncommonRange({6, 6}), std::nullopt);
+  EXPECT_EQ(uncommonRange({}), std::nullopt);
+}
+
+TEST(StatisticsTest, uncommonRangeBeforeMostFrequent) {
+  // 2 and 4 tie for the most frequent value.
+  const std::vector<uint32_t> data{4, 4, 2, 2, 8};
+  const auto statistics = nimble::Statistics<uint32_t>::create(data);
+  const auto& uniqueCounts = statistics.uniqueCounts().value();
+  uniqueCounts.uncommonRange();
+  EXPECT_EQ(
+      uniqueCounts.mostFrequent(), std::make_pair(uint32_t{2}, uint64_t{2}));
+}
+
 TYPED_TEST(StatisticsNumericTests, create) {
   using T = TypeParam;
   using ValueType = typename T::valueType;
