@@ -618,6 +618,32 @@ TEST_F(ComparisonsTest, testSIMDComparsion) {
   runSIMDCompareAndAssert<TypeKind::VARBINARY>(777);
 }
 
+TEST_F(ComparisonsTest, sparseComparisonWords) {
+  constexpr vector_size_t size = 257;
+  const auto left =
+      makeFlatVector<int64_t>(size, [](auto row) { return row % 5; });
+  const auto right =
+      makeFlatVector<int64_t>(size, [](auto row) { return row % 7; });
+  const auto input = makeRowVector({left, right});
+  SelectivityVector rows(size, false);
+  for (const vector_size_t row : {1, 63, 65, 94, 127, 129, 191, 255}) {
+    rows.setValid(row, true);
+  }
+  rows.updateBounds();
+
+  for (const bool initialValue : {false, true}) {
+    VectorPtr result =
+        makeFlatVector<bool>(size, [&](auto /*row*/) { return initialValue; });
+    const auto actual =
+        evaluate<FlatVector<bool>>("lessthan(c0, c1)", input, rows, result);
+    const auto expected = makeFlatVector<bool>(size, [&](auto row) {
+      return rows.isValid(row) ? left->valueAt(row) < right->valueAt(row)
+                               : initialValue;
+    });
+    velox::test::assertEqualVectors(expected, actual);
+  }
+}
+
 TEST_F(ComparisonsTest, lessthan) {
   EXPECT_EQ(lessthan<int64_t>(1, 1), false);
   EXPECT_EQ(lessthan<int32_t>(1, 2), true);

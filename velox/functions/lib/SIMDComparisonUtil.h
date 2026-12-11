@@ -82,7 +82,7 @@ void applyAutoSimdComparisonInternal(
     const B* __restrict rawB,
     Compare cmp,
     VectorPtr& result) {
-  int8_t tempBuffer[64];
+  int8_t tempBuffer[64]{};
   int8_t* __restrict resultData = tempBuffer;
   const vector_size_t rowsBegin = rows.begin();
   const vector_size_t rowsEnd = rows.end();
