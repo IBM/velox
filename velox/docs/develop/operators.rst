@@ -829,7 +829,7 @@ distribution fields.
    * - outputType
      - A list of output columns. This is a subset of input columns possibly in a different order.
    * - shuffleOptions
-     - Transport, transport options and serialization format of the output. The transport options configure the transport's output side, e.g. a durable sink's root directory.
+     - Transport, transport options and serialization format of the output. The transport options configure the transport's output side, e.g. a durable sink's root directory. A materialized output writes a broadcast as one copy, which every consumer reads.
 
 ValuesNode
 ~~~~~~~~~~
@@ -1228,8 +1228,9 @@ The node holds:
   StateSourceNode; it either replaces its contents on each write or appends to
   them. A hash table entry is built once and probed with a StateHashJoinNode.
 * A body: plans that run as concurrent sub-tasks in each iteration, connected
-  by shuffles when the fixed point runs on several workers. The rows the root
-  plan produces are written to the output state entry.
+  by shuffles when the fixed point runs on several workers. The shuffles use
+  the transport the plan names, streaming or durable. The rows the root plan
+  produces are written to the output state entry.
 * A convergence configuration: an optional plan, run after each iteration,
   whose single BOOLEAN output stops the loop when true, and an iteration limit
   that always applies.

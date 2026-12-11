@@ -16,6 +16,7 @@
 
 #include "velox/exec/FileExchangeSink.h"
 
+#include <folly/String.h>
 #include <folly/dynamic.h>
 #include <folly/hash/Checksum.h>
 #include <folly/json.h>
@@ -66,7 +67,10 @@ std::string FileExchangeSink::partitionDir(int32_t partition) const {
 }
 
 std::string FileExchangeSink::partitionFile(int32_t partition) const {
-  return fmt::format("{}/{}.bin", partitionDir(partition), taskId_);
+  return fmt::format(
+      "{}/{}.bin",
+      partitionDir(partition),
+      folly::uriEscape<std::string>(taskId_));
 }
 
 FileExchangeSink::PartitionWriter& FileExchangeSink::partitionWriter(
@@ -152,15 +156,15 @@ folly::F14FastMap<std::string, int64_t> FileExchangeSink::stats() const {
 }
 
 std::shared_ptr<ExchangeSink> FileExchangeSink::create(
-    const std::string& config,
+    const core::PartitionedOutputNode& output,
+    int32_t numPartitions,
     const std::string& taskId,
     memory::MemoryPool* /*pool*/) {
-  auto parsed = folly::parseJson(config);
   return std::make_shared<FileExchangeSink>(
-      parsed["rootDir"].asString(),
-      parsed["exchangeId"].asString(),
+      folly::parseJson(output.transportOptions())["rootDir"].asString(),
+      output.id(),
       taskId,
-      parsed["numPartitions"].asInt());
+      numPartitions);
 }
 
 } // namespace facebook::velox::exec

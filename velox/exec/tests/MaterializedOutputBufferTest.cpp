@@ -109,7 +109,7 @@ TEST_F(MaterializedOutputBufferTest, singleDriverSinglePartition) {
 
   EXPECT_TRUE(buffer.noMoreDrivers());
   EXPECT_TRUE(sink->finished_);
-  EXPECT_EQ(buffer.outputLocations().size(), 1);
+  EXPECT_EQ(buffer.outputLocations().value().size(), 1);
 }
 
 TEST_F(MaterializedOutputBufferTest, multiplePartitions) {
@@ -123,7 +123,7 @@ TEST_F(MaterializedOutputBufferTest, multiplePartitions) {
 
   EXPECT_TRUE(buffer.noMoreDrivers());
   EXPECT_GT(buffer.stats().at("totalBytesWritten"), 0);
-  EXPECT_EQ(buffer.outputLocations().size(), 3);
+  EXPECT_EQ(buffer.outputLocations().value().size(), 3);
 }
 
 TEST_F(MaterializedOutputBufferTest, multipleDrivers) {
@@ -147,7 +147,7 @@ TEST_F(MaterializedOutputBufferTest, multipleDrivers) {
   }
 
   EXPECT_TRUE(sink->finished_);
-  EXPECT_EQ(buffer->outputLocations().size(), 2);
+  EXPECT_EQ(buffer->outputLocations().value().size(), 2);
 }
 
 TEST_F(MaterializedOutputBufferTest, iobufChainAppend) {
@@ -242,7 +242,8 @@ TEST_F(MaterializedOutputBufferTest, rejectsEnqueueAfterClose) {
 
 TEST_F(MaterializedOutputBufferTest, configurableOutputBatchSize) {
   ExchangeSink::Factory sinkFactory =
-      [](const std::string&,
+      [](const core::PartitionedOutputNode&,
+         int32_t,
          const std::string&,
          memory::MemoryPool*) -> std::shared_ptr<ExchangeSink> {
     return std::make_shared<RecordingExchangeSink>();

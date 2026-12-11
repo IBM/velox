@@ -29,6 +29,10 @@ namespace facebook::velox::connector {
 struct ConnectorSplit;
 } // namespace facebook::velox::connector
 
+namespace facebook::velox::core {
+class PartitionedOutputNode;
+} // namespace facebook::velox::core
+
 namespace facebook::velox::exec {
 
 /// Hooks an application passes to Task::create for a plan containing a
@@ -57,30 +61,68 @@ struct FixedPointOptions {
     std::vector<NestingStep> nesting;
   };
 
-  /// Returns the task id under which this worker creates the producer whose
-  /// root is the PartitionedOutput 'planNodeId', in 'iteration' of the loop at
-  /// 'self'.  Required for a fixed point whose stages are joined by shuffle.
-  /// The id MUST encode the iteration: producers are re-created every
-  /// iteration, and an id reused across iterations lets a consumer read a stale
-  /// producer.
-  std::function<std::string(
-      const LoopAddress& self,
-      int32_t iteration,
-      const std::string& planNodeId)>
-      producerTaskId;
+  /// Identifies one producer of a loop: the stage whose root is the
+  /// PartitionedOutput 'planNodeId', run by the worker at 'loop' in
+  /// 'iteration'.  A producer is created anew every iteration.
+  struct ProducerAddress {
+    LoopAddress loop;
+    int32_t iteration;
+    std::string planNodeId;
+  };
 
-  /// Returns the split through which a consumer reads its partition of the
-  /// producer whose root is 'planNodeId', created by 'peer' in 'iteration'. The
-  /// split is added to the consumer's Exchange, so the application returns
-  /// whatever split its ExchangeSource expects.  Required with
-  /// 'producerTaskId'.  The two hooks must agree: the split
-  /// producerSplit(peer, i, id) returns reads the task that 'peer' created
-  /// under producerTaskId(peer, i, id).
-  std::function<std::shared_ptr<connector::ConnectorSplit>(
-      const LoopAddress& peer,
-      int32_t iteration,
-      const std::string& planNodeId)>
-      producerSplit;
+  /// The splits through which a consumer reads a producer.
+  using ProducerSplits =
+      std::vector<std::shared_ptr<connector::ConnectorSplit>>;
+
+  /// Returns the task id under which this worker creates 'producer', whose
+  /// 'loop' is this worker's.  Required for a fixed point whose stages are
+  /// joined by shuffle.  The id MUST encode the iteration: an id reused across
+  /// iterations lets a consumer read a stale producer.
+  std::function<std::string(const ProducerAddress& producer)> producerTaskId;
+
+  /// Resolves to the splits through which worker 'consumer' reads 'producer',
+  /// which a peer created; 'output' is the producer's root.  Which partition
+  /// of the output the consumer reads depends on the transport: a streaming
+  /// broadcast keeps a buffer per consumer, a durable one writes one copy.
+  /// The splits are added to the consumer's Exchange, so the application
+  /// returns whatever splits the ExchangeSource of the plan's transport
+  /// expects, and resolves the future once they can be read.  The loop starts
+  /// a consumer when its first split arrives, or once every future it waits on
+  /// has resolved with no splits.  For example:
+  ///  - A streaming transport resolves at once, with one split that reads the
+  ///    live producer task; the consumer's Exchange asks that task for its
+  ///    partition.
+  ///  - A durable transport resolves once the producer has committed, with
+  ///    one split per committed location of the consumer's partition --
+  ///    'consumer', or 0 for a broadcast -- or none when the partition has
+  ///    no rows.
+  /// Required with 'producerTaskId'.  The two hooks must agree: the splits
+  /// for 'producer' read the task the peer created under
+  /// producerTaskId(producer).  A failed future fails the caller's loop.
+  /// Once the producer or any worker of the query fails, the application must,
+  /// within bounded time, fail a pending future or end the caller's task, as
+  /// for awaitVerdict.  The loop stops waiting, and requests 'cancel', once
+  /// the caller's tasks for the iteration have finished or its own task ends.
+  /// Runs on the orchestration executor, so it may not block.
+  std::function<folly::SemiFuture<ProducerSplits>(
+      const ProducerAddress& producer,
+      const core::PartitionedOutputNode& output,
+      int32_t consumer,
+      folly::CancellationToken cancel)>
+      producerSplits;
+
+  /// Called when this worker has finished 'iteration' of the loop at 'self':
+  /// every stage it runs in that iteration has finished.  A producer whose
+  /// output outlives it, such as one that commits durable files, may still be
+  /// read by a slower peer at that point, so an application with such a
+  /// transport frees an iteration's output once every worker of the loop has
+  /// reported that iteration.  A failed iteration is not reported; the
+  /// application frees its output with the query's.  Only a loop whose
+  /// workers read each other's output reports; a loop that runs on one worker
+  /// leaves nothing for a peer to read.  Optional.  Runs on the
+  /// orchestration executor, so it may not block.
+  std::function<void(const LoopAddress& self, int32_t iteration)>
+      iterationFinished;
 
   /// Returns the task id for a sub-task this worker creates that no peer reads
   /// -- an initial plan, a serial body, or the root of the body's or the

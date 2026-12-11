@@ -34,6 +34,14 @@ struct MaterializedOutputBatchConfig {
 };
 
 /// Owns materialized output buffers for all tasks using one exchange transport.
+/// A broadcast writes one partition, 0, which every consumer reads; see
+/// numPartitions().
+///
+/// The manager keeps the output locations of a task that has ended until
+/// removeOutputs() or until the manager is destroyed. An application installs
+/// one manager per query, on its QueryCtx (see OutputTransportRegistry), and
+/// removes the outputs of a task once it no longer reads them, such as when it
+/// frees a fixed point iteration's files.
 class MaterializedOutputBufferManager final
     : public velox::exec::OutputBufferManager,
       public std::enable_shared_from_this<MaterializedOutputBufferManager> {
@@ -46,13 +54,38 @@ class MaterializedOutputBufferManager final
   /// Returns the configured serialization batch size for a destination count.
   int64_t outputBatchSizeBytes(int32_t numDestinations) const;
 
+  /// Returns the number of partitions 'output' writes: 1 for a broadcast,
+  /// whose one copy every consumer reads, else the output's partition count.
+  static int32_t numPartitions(const core::PartitionedOutputNode& output) {
+    return output.isBroadcast() ? 1 : output.numPartitions();
+  }
+
+  /// Returns the partition of 'output' that consumer task 'consumer' reads: 0
+  /// for a broadcast, whose one copy every consumer reads, else 'consumer'.
+  static int32_t consumerPartition(
+      const core::PartitionedOutputNode& output,
+      int32_t consumer) {
+    return output.isBroadcast() ? 0 : consumer;
+  }
+
   /// Returns the task buffer used by its materialized output operators.
   std::shared_ptr<MaterializedOutputBuffer> buffer(
       const std::string& taskId) const;
 
-  /// Returns committed output locations for a completed task.
-  folly::F14FastMap<int32_t, std::string> outputLocations(
+  /// Returns the committed output locations of 'taskId', by partition, once
+  /// its output has committed.  Returns std::nullopt before that, for a task
+  /// that ended without committing, and for a task this manager does not
+  /// know.  A partition with no rows has no location, so a committed task
+  /// with no rows returns an empty map.
+  std::optional<folly::F14FastMap<int32_t, std::string>> outputLocations(
       const std::string& taskId) const;
+
+  /// Forgets the output locations of 'taskId', whose output the application
+  /// no longer reads.  outputLocations() returns std::nullopt for it after
+  /// that.  May be called before the manager removes the task, which can
+  /// happen after the task completes: the manager then forgets the locations
+  /// as it removes the task.
+  void removeOutputs(const std::string& taskId);
 
   /// Creates the Velox transport entry paired with this manager.
   std::shared_ptr<velox::exec::OutputTransportEntry> transportEntry();
@@ -90,6 +123,12 @@ class MaterializedOutputBufferManager final
     std::shared_ptr<MaterializedOutputBuffer> buffer;
     std::shared_ptr<velox::memory::MemoryPool> sinkPool;
     int64_t maxBufferedBytes;
+    // Whether the output broadcasts: it writes one partition, which every
+    // consumer reads, for any number of consumers.
+    bool broadcast;
+    // Whether removeOutputs() was called before the task was removed, so that
+    // removeTask() does not keep its locations.
+    bool outputsRemoved{false};
   };
 
   mutable std::mutex mutex_;
@@ -97,7 +136,11 @@ class MaterializedOutputBufferManager final
   const int64_t maxBufferedBytes_;
   const MaterializedOutputBatchConfig outputBatchConfig_;
   std::unordered_map<std::string, TaskBuffer> buffers_;
-  std::unordered_map<std::string, folly::F14FastMap<int32_t, std::string>>
+  // The committed output locations of each removed task whose outputs have
+  // not been removed; std::nullopt for a task removed without committing.
+  std::unordered_map<
+      std::string,
+      std::optional<folly::F14FastMap<int32_t, std::string>>>
       completedOutputs_;
 };
 

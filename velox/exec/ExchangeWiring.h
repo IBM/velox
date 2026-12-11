@@ -16,7 +16,11 @@
 
 #pragma once
 
+#include <folly/futures/Future.h>
+
 #include <functional>
+#include <memory>
+#include <vector>
 
 #include "velox/core/MultiStagePlan.h"
 #include "velox/exec/Split.h"
@@ -28,8 +32,8 @@ class Task;
 /// Wires the exchanges between the tasks running the stages of a
 /// core::MultiStagePlan.  Every runtime wires them the same way -- a query
 /// runner running the stages of a query, or a fixed point running the stages of
-/// its body on its workers each iteration; only the split that reaches a
-/// producer task differs.
+/// its body on its workers each iteration; only the splits through which a
+/// consumer reads a producer, and when they can be read, differ.
 ///
 /// For each consumer task, the runtime calls addInputSplits(); for each task of
 /// a producer, updateOutputBuffers() with the number of tasks of its consumer.
@@ -44,17 +48,40 @@ class ExchangeWiring {
       const core::PlanNode& producerRoot,
       int32_t numConsumerTasks);
 
-  /// Gives 'task', a task running 'consumer', one split per producer task for
-  /// each of 'consumer's inputs, then marks each exchange complete, once the
-  /// splits of every stage it reads are added.
-  /// 'numProducerTasks' returns how many tasks run the stage with the given
-  /// id, and 'split' returns the split reaching one of them.
+  /// Adds the splits of 'task', a task of stage 'consumer', for every
+  /// exchange 'consumer' reads, then marks each exchange complete.  For each
+  /// producer task, 'split' returns the split through which 'task' reads it.
+  /// 'numProducerTasks' returns the number of tasks of a producer stage.
   static void addInputSplits(
       Task& task,
       const core::Stage& consumer,
       const std::function<int32_t(int32_t producerStageId)>& numProducerTasks,
       const std::function<Split(int32_t producerStageId, int32_t producer)>&
           split);
+
+  /// Same as above, but the splits arrive asynchronously, for producers whose
+  /// output can be read only later, e.g. once committed to durable storage.
+  ///
+  /// For each producer task, 'splits' returns a future of the splits through
+  /// which 'task' reads it.  The future resolves once they can be read, and
+  /// may resolve with none.
+  ///
+  /// Calls 'start' as soon as 'task' can run: when the first split arrives;
+  /// if no producer has splits for 'task', once every future has resolved;
+  /// at once if 'consumer' reads no exchange.  Adds the splits and calls
+  /// 'start' on 'executor', not on the thread that resolves a future.
+  ///
+  /// Returns a future that completes once every exchange is complete, or
+  /// fails with the first failure.  The caller aborts 'task' on failure.
+  static folly::SemiFuture<folly::Unit> addInputSplits(
+      std::shared_ptr<Task> task,
+      const core::Stage& consumer,
+      const std::function<int32_t(int32_t producerStageId)>& numProducerTasks,
+      const std::function<folly::SemiFuture<std::vector<Split>>(
+          int32_t producerStageId,
+          int32_t producer)>& splits,
+      std::function<void()> start,
+      folly::Executor::KeepAlive<> executor);
 };
 
 } // namespace facebook::velox::exec

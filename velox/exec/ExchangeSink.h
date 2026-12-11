@@ -26,6 +26,7 @@
 #include <string_view>
 
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/core/PlanNode.h"
 
 namespace facebook::velox::exec {
 
@@ -37,8 +38,12 @@ struct CommittedExchangeOutput {
 /// Writes partitioned data to a durable exchange backend.
 class ExchangeSink {
  public:
+  /// Creates the sink of task 'taskId' for 'output', which names the shuffle
+  /// and carries its transport options.  The sink writes 'numPartitions'
+  /// partitions.
   using Factory = std::function<std::shared_ptr<ExchangeSink>(
-      const std::string& config,
+      const core::PartitionedOutputNode& output,
+      int32_t numPartitions,
       const std::string& taskId,
       velox::memory::MemoryPool* pool)>;
 

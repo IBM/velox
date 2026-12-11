@@ -29,9 +29,11 @@ namespace facebook::velox::exec {
 /// Writes one task attempt's partitioned output to durable files.
 class FileExchangeSink final : public ExchangeSink {
  public:
-  /// Creates a sink from serialized transport options.
+  /// Creates a sink that writes under the 'rootDir' of the output's transport
+  /// options, in a directory named after the output's plan node id.
   static std::shared_ptr<ExchangeSink> create(
-      const std::string& config,
+      const core::PartitionedOutputNode& output,
+      int32_t numPartitions,
       const std::string& taskId,
       memory::MemoryPool* pool);
 
@@ -71,7 +73,8 @@ class FileExchangeSink final : public ExchangeSink {
   // Returns the directory containing one partition's task files.
   std::string partitionDir(int32_t partition) const;
 
-  // Returns the single paged file written for one partition.
+  // Returns the single paged file written for one partition, named after the
+  // task id with the characters that would form a path escaped.
   std::string partitionFile(int32_t partition) const;
 
   // Returns the partition writer state, opening its file lazily.

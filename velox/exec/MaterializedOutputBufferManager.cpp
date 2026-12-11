@@ -66,17 +66,20 @@ MaterializedOutputBufferManager::buffer(const std::string& taskId) const {
   return it->second.buffer;
 }
 
-folly::F14FastMap<int32_t, std::string>
+std::optional<folly::F14FastMap<int32_t, std::string>>
 MaterializedOutputBufferManager::outputLocations(
     const std::string& taskId) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto it = buffers_.find(taskId); it != buffers_.end()) {
+    if (it->second.outputsRemoved) {
+      return std::nullopt;
+    }
     return it->second.buffer->outputLocations();
   }
   if (auto it = completedOutputs_.find(taskId); it != completedOutputs_.end()) {
     return it->second;
   }
-  return {};
+  return std::nullopt;
 }
 
 std::shared_ptr<velox::exec::OutputTransportEntry>
@@ -96,20 +99,29 @@ MaterializedOutputBufferManager::transportEntry() {
 
 void MaterializedOutputBufferManager::initializeTask(
     std::shared_ptr<velox::exec::Task> task,
-    velox::core::PartitionedOutputNode::Kind kind,
+    velox::core::PartitionedOutputNode::Kind /*kind*/,
     int numDestinations,
     int numDrivers,
-    const std::string& transportOptions) {
+    const std::string& /*transportOptions*/) {
+  // A PartitionedOutput has no consumer in its task, so it is the plan's root.
+  const auto* output = dynamic_cast<const core::PartitionedOutputNode*>(
+      task->planFragment().planNode.get());
+  VELOX_CHECK_NOT_NULL(
+      output, "Materialized output must be the root of the task's plan");
   VELOX_CHECK(
-      kind == velox::core::PartitionedOutputNode::Kind::kPartitioned ||
-          kind == velox::core::PartitionedOutputNode::Kind::kBroadcast,
+      output->isPartitioned() || output->isBroadcast(),
       "Unsupported materialized output kind: {}",
-      kind);
+      output->kind());
+  const bool broadcast = output->isBroadcast();
+  if (!broadcast) {
+    VELOX_CHECK_EQ(numDestinations, output->numPartitions());
+  }
+  const auto partitions = numPartitions(*output);
   auto sinkPool = task->pool()->addLeafChild("materialized-output");
-  auto sink = sinkFactory_(transportOptions, task->taskId(), sinkPool.get());
+  auto sink = sinkFactory_(*output, partitions, task->taskId(), sinkPool.get());
   VELOX_CHECK_NOT_NULL(sink, "Exchange sink factory returned null");
   auto taskBuffer = std::make_shared<MaterializedOutputBuffer>(
-      numDestinations,
+      partitions,
       std::move(sink),
       maxBufferedBytes_,
       MaterializedOutputBuffer::kDefaultDrainThreshold,
@@ -123,7 +135,8 @@ void MaterializedOutputBufferManager::initializeTask(
               TaskBuffer{
                   .buffer = std::move(taskBuffer),
                   .sinkPool = std::move(sinkPool),
-                  .maxBufferedBytes = maxBufferedBytes_})
+                  .maxBufferedBytes = maxBufferedBytes_,
+                  .broadcast = broadcast})
           .second,
       "Materialized output is already configured for task: {}",
       task->taskId());
@@ -133,8 +146,15 @@ bool MaterializedOutputBufferManager::updateOutputBuffers(
     const std::string& taskId,
     int numDestinations,
     bool noMoreBuffers) {
-  auto taskBuffer = buffer(taskId);
-  VELOX_CHECK_EQ(taskBuffer->numPartitions(), numDestinations);
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = buffers_.find(taskId);
+  VELOX_CHECK(
+      it != buffers_.end(),
+      "Materialized output is not configured for task: {}",
+      taskId);
+  if (!it->second.broadcast) {
+    VELOX_CHECK_EQ(it->second.buffer->numPartitions(), numDestinations);
+  }
   VELOX_CHECK(noMoreBuffers);
   return true;
 }
@@ -152,8 +172,19 @@ void MaterializedOutputBufferManager::removeTask(const std::string& taskId) {
   if (it == buffers_.end()) {
     return;
   }
-  completedOutputs_[taskId] = it->second.buffer->outputLocations();
+  if (!it->second.outputsRemoved) {
+    completedOutputs_[taskId] = it->second.buffer->outputLocations();
+  }
   buffers_.erase(it);
+}
+
+void MaterializedOutputBufferManager::removeOutputs(const std::string& taskId) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto it = buffers_.find(taskId); it != buffers_.end()) {
+    it->second.outputsRemoved = true;
+    return;
+  }
+  completedOutputs_.erase(taskId);
 }
 
 std::optional<velox::exec::OutputBufferStats>

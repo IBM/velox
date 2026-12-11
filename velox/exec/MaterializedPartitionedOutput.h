@@ -99,11 +99,12 @@ class MaterializedPartitionedOutput : public Operator {
   void recordBufferStats();
 
   bool shouldReplicate() const {
-    return !broadcast_ && replicateNullsAndAny_ && numDestinations_ > 1;
+    return replicateNullsAndAny_ && numDestinations_ > 1;
   }
 
+  // Partitions written; 1 for a broadcast, whose one copy every consumer
+  // reads.
   const int32_t numDestinations_;
-  const bool broadcast_;
   const std::vector<column_index_t> outputChannels_;
   const std::vector<column_index_t> keyChannels_;
   std::unique_ptr<core::PartitionFunction> partitionFunction_;

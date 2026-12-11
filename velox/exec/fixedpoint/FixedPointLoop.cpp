@@ -182,24 +182,40 @@ folly::coro::Task<T> awaitWhileRunning(
 }
 
 // Waits for each of 'tasks' to finish without holding a thread.  If one fails,
-// or 'ended' is requested first, aborts the rest and rethrows the error.
+// or 'ended' is requested first, aborts the rest and rethrows the error.  Any
+// task can fail first: a streaming producer waits for the readers of its
+// partitions, so it outlives a consumer that failed until it is aborted.
 // Callers pass a named vector: GCC 11 fails to compile a braced list in a
 // co_await operand.
 folly::coro::Task<void> awaitTasks(
     std::vector<exec::TaskPtr> tasks,
     const folly::CancellationToken& ended,
     std::string_view taskId) {
-  for (const auto& task : tasks) {
+  std::vector<exec::TaskPtr> running = tasks;
+  while (!running.empty()) {
+    std::vector<folly::SemiFuture<folly::Unit>> finishes;
+    finishes.reserve(running.size());
+    for (const auto& task : running) {
+      finishes.push_back(task->taskCompletionFuture());
+    }
     auto finished = co_await folly::coro::co_awaitTry(awaitWhileRunning(
-        ended, task->taskCompletionFuture(), "its sub-tasks", taskId));
+        ended,
+        folly::collectAny(std::move(finishes)).deferValue([](auto&& first) {
+          first.second.throwUnlessValue();
+          return first.first;
+        }),
+        "its sub-tasks",
+        taskId));
     if (finished.hasException()) {
       abortAndWait(tasks);
       finished.throwUnlessValue();
     }
+    const auto& task = running[finished.value()];
     if (auto error = task->error()) {
       abortAndWait(tasks);
       std::rethrow_exception(error);
     }
+    running.erase(running.begin() + finished.value());
   }
 }
 
@@ -262,8 +278,8 @@ FixedPointLoop::FixedPointLoop(
           options_.producerTaskId,
           "A shuffling fixed point requires FixedPointOptions::producerTaskId");
       VELOX_CHECK_NOT_NULL(
-          options_.producerSplit,
-          "A shuffling fixed point requires FixedPointOptions::producerSplit");
+          options_.producerSplits,
+          "A shuffling fixed point requires FixedPointOptions::producerSplits");
     }
   }
   VELOX_CHECK_NOT_NULL(
@@ -541,6 +557,9 @@ folly::coro::Task<void> FixedPointLoop::run() {
     folly::stop_watch<std::chrono::nanoseconds> iterationTimer;
     co_await runIteration(iteration);
     const bool iterationConverged = co_await converged();
+    if (options_.iterationFinished && !workers_.empty()) {
+      options_.iterationFinished(address(workerIndex_), iteration);
+    }
     stats_.wlock()->iterationWallNanos.addValue(
         iterationTimer.elapsed().count());
     if (iterationConverged) {
@@ -1040,9 +1059,17 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
   // This worker creates one sub-task per stage it runs, each inheriting its
   // destination so StateSource resolves this worker's state and each Exchange
   // pulls this worker's partition.  Each producer is created under the task id
-  // from producerTaskId(), which the peers' producerSplit() calls reach.
+  // from producerTaskId(), which the peers' producerSplits() calls reach.
   std::vector<exec::TaskPtr> tasks;
   tasks.reserve(local.size());
+  // Stops waiting for splits once the iteration's tasks have finished: a
+  // consumer that ended early, e.g. under a limit, has stopped reading.
+  folly::CancellationSource stopWiring;
+  SCOPE_EXIT {
+    stopWiring.requestCancellation();
+  };
+  const auto splitsToken = folly::cancellation_token_merge(
+      cancellation_.getToken(), stopWiring.getToken());
   // The budget goes to the plans this worker runs, except a root that produces
   // the verdict: it runs on one driver of its own.
   const bool runsVerdict = producesVerdict && runsRoot;
@@ -1074,7 +1101,7 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
       const auto createId = p == root
           ? subTaskId()
           : options_.producerTaskId(
-                address(workerIndex_), iteration, stagePlan->id());
+                {address(workerIndex_), iteration, stagePlan->id()});
       // The root produces the rows written back to the output state entry;
       // collect them through a consumer.  Every other stage shuffles to its
       // reader via PartitionedOutput and needs no consumer.
@@ -1103,40 +1130,66 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
           nesting));
     }
 
-    for (size_t k = 0; k < tasks.size(); ++k) {
-      tasks[k]->start(planDrivers[k]);
-      if (local[k] != root) {
-        ExchangeWiring::updateOutputBuffers(
-            *tasks[k],
-            *stages[local[k]].plan,
-            numTasks(*plan.consumer(stages[local[k]].id)));
-      }
-    }
+    // Starts the sub-task running local stage 'k', on the drivers the budget
+    // gives it.  Captures by value: a consumer starts from a split's callback.
+    auto starter = [&](size_t k) {
+      return [task = tasks[k],
+              drivers = planDrivers[k],
+              producer = local[k] != root,
+              stagePlan = stages[local[k]].plan,
+              numConsumerTasks = local[k] != root
+                  ? numTasks(*plan.consumer(stages[local[k]].id))
+                  : 0]() {
+        task->start(drivers);
+        if (producer) {
+          ExchangeWiring::updateOutputBuffers(
+              *task, *stagePlan, numConsumerTasks);
+        }
+      };
+    };
 
-    // Wire each Exchange to the producer of the stage it reads on every
-    // worker that runs it, through the split producerSplit() returns.  A
-    // peer's producer is created by the peer's task, and its read is held
-    // until it exists (peers run concurrently, near lockstep).
+    // A consumer reads its partition of the stage it reads on every worker
+    // that runs it, through the splits producerSplits() resolves to, and
+    // starts when the first arrives, so it takes drivers only once it has
+    // something to read.  A stage that reads no Exchange starts now.
+    // A failure to get a stage's splits fails its task.
     for (size_t k = 0; k < tasks.size(); ++k) {
       ExchangeWiring::addInputSplits(
-          *tasks[k],
+          tasks[k],
           stages[local[k]],
           [&](int32_t producerStageId) {
             return numTasks(plan.stage(producerStageId));
           },
           [&](int32_t producerStageId, int32_t producer) {
-            return exec::Split(options_.producerSplit(
-                address(producer),
-                iteration,
-                plan.stage(producerStageId).plan->id()));
+            const auto& producerOutput =
+                *plan.stage(producerStageId)
+                     .plan->as<core::PartitionedOutputNode>();
+            return options_
+                .producerSplits(
+                    {address(producer), iteration, producerOutput.id()},
+                    producerOutput,
+                    workerIndex_,
+                    splitsToken)
+                .deferValue([](FixedPointOptions::ProducerSplits&& splits) {
+                  return std::vector<exec::Split>(
+                      std::make_move_iterator(splits.begin()),
+                      std::make_move_iterator(splits.end()));
+                });
+          },
+          starter(k),
+          folly::getKeepAliveToken(options_.orchestrationExecutor))
+          .via(&folly::InlineExecutor::instance())
+          .thenError([task = tasks[k]](const folly::exception_wrapper& error) {
+            task->setError(error.to_exception_ptr());
           });
     }
   }
 
-  // Waiting on every task is an implicit cross-worker barrier: a producer task
-  // finishes only once all the consumers wired to it have drained their
-  // partition, so no worker advances to the next iteration until all peers in
-  // the topology have shuffled.
+  // Waiting on every task ends this worker's part of the iteration.  With a
+  // streaming transport it is also a barrier across workers: a producer
+  // finishes only once every consumer wired to it has drained its partition.
+  // A producer that commits its output finishes once it has committed, and
+  // the application frees that output (see iterationFinished).
   co_await awaitTasks(tasks, cancellation_.getToken(), owner_->taskId());
   for (size_t k = 0; k < tasks.size(); ++k) {
     addSubTaskStats(*stages[local[k]].plan, tasks[k]->taskStats());

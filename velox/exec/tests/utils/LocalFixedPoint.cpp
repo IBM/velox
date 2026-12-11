@@ -25,18 +25,14 @@
 namespace facebook::velox::exec::test {
 namespace {
 
-// Returns the "local://" task id of the producer 'planNodeId' of the loop at
-// 'address' in 'iteration'.
-std::string producerId(
-    const FixedPointOptions::LoopAddress& address,
-    int32_t iteration,
-    const std::string& planNodeId) {
+// Returns the "local://" task id of 'producer'.
+std::string producerId(const FixedPointOptions::ProducerAddress& producer) {
   return fmt::format(
       "local://{}{}.it{}.{}",
-      address.worker,
-      LocalFixedPoint::nestingSuffix(address.nesting),
-      iteration,
-      planNodeId);
+      producer.loop.worker,
+      LocalFixedPoint::nestingSuffix(producer.loop.nesting),
+      producer.iteration,
+      producer.planNodeId);
 }
 
 } // namespace
@@ -47,14 +43,17 @@ const FixedPointOptions& LocalFixedPoint::options() {
     FixedPointOptions options;
     options.orchestrationExecutor = orchestrationExecutor();
     options.producerTaskId = producerId;
-    options.producerSplit = [](const FixedPointOptions::LoopAddress& peer,
-                               int32_t iteration,
-                               const std::string& planNodeId)
-        -> std::shared_ptr<connector::ConnectorSplit> {
-      return std::make_shared<RemoteConnectorSplit>(
-          LocalExchangeSource::subTaskLocation(
-              producerId(peer, iteration, planNodeId), peer.worker));
-    };
+    options.producerSplits =
+        [](const FixedPointOptions::ProducerAddress& producer,
+           const core::PartitionedOutputNode& /*output*/,
+           int32_t /*consumer*/,
+           const folly::CancellationToken& /*cancel*/) {
+          return folly::makeSemiFuture(
+              FixedPointOptions::ProducerSplits{
+                  std::make_shared<RemoteConnectorSplit>(
+                      LocalExchangeSource::subTaskLocation(
+                          producerId(producer), producer.loop.worker))});
+        };
     options.subTaskId = [](const std::string& workerTaskId, int64_t counter) {
       return fmt::format("{}.sub{}", workerTaskId, counter);
     };

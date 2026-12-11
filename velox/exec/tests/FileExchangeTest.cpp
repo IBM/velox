@@ -20,16 +20,21 @@
 
 #include <fmt/format.h>
 #include <folly/hash/Checksum.h>
+#include <folly/json/json.h>
 #include <folly/testing/TestUtil.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/file/tests/FaultyFileSystem.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/exec/Exchange.h"
 #include "velox/exec/FileExchangeFormat.h"
 #include "velox/exec/FileExchangeSink.h"
 #include "velox/exec/FileExchangeSource.h"
+#include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/PlanBuilder.h"
 
 namespace facebook::velox::exec {
 namespace {
@@ -136,6 +141,48 @@ TEST_F(FileExchangeTest, multiplePagesShareOnePartitionFile) {
   ASSERT_EQ(pages.size(), 2);
   EXPECT_EQ(pageData(*pages[0]), "first page");
   EXPECT_EQ(pageData(*pages[1]), "second page");
+}
+
+// A task id is any string, so the file named after it escapes characters that
+// would form a path, such as '/'.
+TEST_F(FileExchangeTest, taskIdWithPathSeparators) {
+  FileExchangeSink sink(
+      rootDirectory_, "exchange", "local://worker/sub.it0", 1);
+  sink.append(0, "page");
+  const auto output = sink.finish();
+
+  const auto expectedPath = fmt::format(
+      "{}/exchange/partition_0/local%3a%2f%2fworker%2fsub.it0.bin",
+      rootDirectory_);
+  EXPECT_EQ(
+      file_exchange::ExchangeOutputFile::deserialize(output.locations.at(0))
+          .path,
+      expectedPath);
+  EXPECT_TRUE(std::filesystem::exists(expectedPath));
+}
+
+// A sink writes under the root its transport options name, in a directory
+// named after its PartitionedOutput's plan node id.
+TEST_F(FileExchangeTest, createFromPartitionedOutput) {
+  const auto plan =
+      exec::test::PlanBuilder()
+          .setShuffleOptions({
+              .transportOptions = folly::toJson(
+                  folly::dynamic::object("rootDir", rootDirectory_)),
+          })
+          .tableScan(ROW("a", BIGINT()))
+          .gather()
+          .planNode();
+  const auto* output = plan->as<core::PartitionedOutputNode>();
+  auto sink = FileExchangeSink::create(
+      *output, output->numPartitions(), "task", pool_.get());
+  sink->append(0, "page");
+
+  EXPECT_EQ(
+      file_exchange::ExchangeOutputFile::deserialize(
+          sink->finish().locations.at(0))
+          .path,
+      fmt::format("{}/{}/partition_0/task.bin", rootDirectory_, output->id()));
 }
 
 TEST_F(FileExchangeTest, exchangeOutputFileRoundTrip) {
@@ -294,6 +341,27 @@ TEST_F(FileExchangeTest, missingFileIsRejected) {
   EXPECT_THROW(
       source.request(std::numeric_limits<uint32_t>::max(), {}),
       VeloxRuntimeError);
+}
+
+// A query whose Exchange reads a missing file fails with the file's error.
+TEST_F(FileExchangeTest, queryReadingMissingFileFails) {
+  ExchangeSource::registerFactory(FileExchangeSourceFactory::toFactory());
+  const file_exchange::ExchangeOutputFile outputFile{
+      .path = fmt::format("{}/missing.bin", rootDirectory_),
+      .size = 1,
+      .checksum = 0,
+  };
+  const auto plan = exec::test::PlanBuilder()
+                        .setShuffleOptions({.serdeKind = "CompactRow"})
+                        .exchange(ROW("a", BIGINT()))
+                        .planNode();
+  auto resultPool = pool_->addLeafChild("results");
+  VELOX_ASSERT_THROW(
+      exec::test::AssertQueryBuilder(plan)
+          .split(Split(
+              std::make_shared<RemoteConnectorSplit>(outputFile.serialize())))
+          .copyResults(resultPool.get()),
+      "No such file or directory");
 }
 
 TEST_F(FileExchangeTest, corruptedFileIsRejected) {

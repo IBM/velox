@@ -113,8 +113,13 @@ class MaterializedOutputBuffer {
   /// Returns sink and buffer runtime counters.
   folly::F14FastMap<std::string, int64_t> stats() const;
 
-  /// Returns committed output locations after noMoreData().
-  folly::F14FastMap<int32_t, std::string> outputLocations() const;
+  /// Returns the committed output locations, by partition, once the output
+  /// has committed; std::nullopt before that, or if the output was aborted
+  /// before it committed.  An abort after commit keeps the locations.  A
+  /// partition
+  /// with no rows has no location.
+  std::optional<folly::F14FastMap<int32_t, std::string>> outputLocations()
+      const;
 
   /// Allocates a RowGroup IOBuf tracked by the configured memory pool.
   std::unique_ptr<folly::IOBuf> allocateTrackedIOBuf(size_t size);

@@ -491,11 +491,13 @@ folly::F14FastMap<std::string, int64_t> MaterializedOutputBuffer::stats()
   return result;
 }
 
-folly::F14FastMap<int32_t, std::string>
+std::optional<folly::F14FastMap<int32_t, std::string>>
 MaterializedOutputBuffer::outputLocations() const {
   std::lock_guard<std::mutex> lock(lifecycleMutex_);
-  return output_.has_value() ? output_->locations
-                             : folly::F14FastMap<int32_t, std::string>{};
+  if (!output_.has_value()) {
+    return std::nullopt;
+  }
+  return output_->locations;
 }
 
 } // namespace facebook::velox::exec
