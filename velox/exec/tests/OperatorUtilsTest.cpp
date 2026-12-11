@@ -501,6 +501,111 @@ TEST_F(OperatorUtilsTest, gatherCopyEncoding) {
   gatherCopyTest(rowType, reversedRowType, 5, false);
 }
 
+TEST_F(OperatorUtilsTest, gatherCopyScalarFastPathAndTrailingNullSources) {
+  const std::string longStrA(32, 'a');
+  const std::string longStrB(32, 'b');
+  auto batchA = makeRowVector({
+      makeNullableFlatVector<std::string>({longStrA, "inline", std::nullopt}),
+      makeArrayVector<int32_t>({{1, 2}, {3}, {}}),
+  });
+  auto batchB = makeRowVector({
+      makeNullableFlatVector<std::string>({longStrB}),
+      makeArrayVector<int32_t>({{4, 5}}),
+  });
+  auto allNullBatch = makeRowVector({
+      makeNullableFlatVector<std::string>(
+          std::vector<std::optional<std::string>>{std::nullopt}),
+      makeArrayVector<int32_t>({{6}}),
+  });
+
+  // Leave trailing nullptr entries beyond 'count' (count = 5 < size = 8).
+  std::vector<const RowVector*> sources = {
+      batchA.get(),
+      batchA.get(),
+      batchB.get(),
+      batchA.get(),
+      allNullBatch.get(),
+      nullptr,
+      nullptr,
+      nullptr,
+  };
+  std::vector<vector_size_t> sourceIndices = {0, 1, 0, 2, 0, 0, 0, 0};
+
+  auto target = BaseVector::create<RowVector>(ROW({VARCHAR()}), 5, pool());
+  gatherCopy(target.get(), 0, 5, sources, sourceIndices, {{0, 0}});
+
+  // Verify scalarGatherCopy ran zero-copy (sharing string buffers rather than
+  // copying bytes) even though column 1 of batchA/batchB is an ARRAY.
+  const auto* targetFlat = target->childAt(0)->asFlatVector<StringView>();
+  const auto* srcFlatA = batchA->childAt(0)->asFlatVector<StringView>();
+  const auto* srcFlatB = batchB->childAt(0)->asFlatVector<StringView>();
+  ASSERT_FALSE(targetFlat->isNullAt(0));
+  EXPECT_EQ(targetFlat->valueAtFast(0).data(), srcFlatA->valueAtFast(0).data());
+  EXPECT_EQ(targetFlat->valueAtFast(1), StringView("inline"));
+  EXPECT_EQ(targetFlat->valueAtFast(2).data(), srcFlatB->valueAtFast(0).data());
+  EXPECT_TRUE(targetFlat->isNullAt(3));
+  EXPECT_TRUE(targetFlat->isNullAt(4));
+  EXPECT_EQ(targetFlat->stringBuffers().size(), 2);
+
+  // Reusing 'target' (which already has a populated nulls buffer at rows 3..4)
+  // and overwriting rows 3..4 with non-null values must clear stale null bits.
+  std::vector<const RowVector*> overwriteSources = {batchA.get(), batchB.get()};
+  std::vector<vector_size_t> overwriteIndices = {1, 0};
+  gatherCopy(target.get(), 3, 2, overwriteSources, overwriteIndices, {{0, 0}});
+  EXPECT_FALSE(targetFlat->isNullAt(3));
+  EXPECT_EQ(targetFlat->valueAtFast(3), StringView("inline"));
+  EXPECT_FALSE(targetFlat->isNullAt(4));
+  EXPECT_EQ(targetFlat->valueAtFast(4).data(), srcFlatB->valueAtFast(0).data());
+}
+
+TEST_F(OperatorUtilsTest, gatherCopyOpaqueAndUnknown) {
+  struct Payload {
+    int value{0};
+  };
+  auto p1 = std::make_shared<Payload>(Payload{11});
+  auto p2 = std::make_shared<Payload>(Payload{22});
+  auto opaqueType = OPAQUE<Payload>();
+  auto rowType = ROW({opaqueType, UNKNOWN()});
+
+  auto batchA = makeRowVector({
+      makeFlatVector<std::shared_ptr<void>>(
+          2,
+          [&](vector_size_t row) -> std::shared_ptr<void> {
+            return row == 0 ? p1 : nullptr;
+          },
+          [](vector_size_t row) { return row == 1; },
+          opaqueType),
+      makeAllNullFlatVector<UnknownValue>(2),
+  });
+  auto batchB = makeRowVector({
+      makeFlatVector<std::shared_ptr<void>>(
+          1,
+          [&](vector_size_t) -> std::shared_ptr<void> { return p2; },
+          nullptr,
+          opaqueType),
+      makeAllNullFlatVector<UnknownValue>(1),
+  });
+
+  std::vector<const RowVector*> sources = {
+      batchA.get(), batchB.get(), batchA.get()};
+  std::vector<vector_size_t> sourceIndices = {0, 0, 1};
+  auto target = BaseVector::create<RowVector>(rowType, 3, pool());
+  gatherCopy(target.get(), 0, 3, sources, sourceIndices);
+
+  const auto* targetOpaque =
+      target->childAt(0)->asFlatVector<std::shared_ptr<void>>();
+  ASSERT_FALSE(targetOpaque->isNullAt(0));
+  EXPECT_EQ(
+      std::static_pointer_cast<Payload>(targetOpaque->valueAt(0))->value, 11);
+  ASSERT_FALSE(targetOpaque->isNullAt(1));
+  EXPECT_EQ(
+      std::static_pointer_cast<Payload>(targetOpaque->valueAt(1))->value, 22);
+  EXPECT_TRUE(targetOpaque->isNullAt(2));
+  for (vector_size_t i{0}; i < 3; ++i) {
+    EXPECT_TRUE(target->childAt(1)->isNullAt(i));
+  }
+}
+
 TEST_F(OperatorUtilsTest, gatherMerge) {
   gatherMergeTest(1234, 2, 10, false);
   gatherMergeTest(1234, 2, 100, false);

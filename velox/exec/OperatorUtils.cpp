@@ -38,44 +38,43 @@ void scalarGatherCopy(
 
   using T = typename TypeTraits<kind>::NativeType;
   auto* flatVector = target->template asUnchecked<FlatVector<T>>();
-  uint64_t* rawNulls = nullptr;
-  if (std::is_same_v<T, StringView>) {
-    for (int i = 0; i < count; ++i) {
-      VELOX_DCHECK(!sources[i]->mayHaveNulls());
-      if (sources[i]
-              ->childAt(sourceColumnChannel)
-              ->isNullAt(sourceIndices[i])) {
-        if (rawNulls == nullptr) [[unlikely]] {
-          rawNulls = target->mutableRawNulls();
-        }
-        bits::setNull(rawNulls, targetIndex + i, true);
-        continue;
-      }
-      auto* source = sources[i]->childAt(sourceColumnChannel).get();
-      flatVector->setNoCopy(
-          targetIndex + i,
-          source->template asUnchecked<FlatVector<T>>()->valueAt(
-              sourceIndices[i]));
-      flatVector->acquireSharedStringBuffers(source);
+  uint64_t* rawNulls{nullptr};
+  const RowVector* lastRowVector{nullptr};
+  const FlatVector<T>* sourceColumn{nullptr};
+  const uint64_t* sourceNulls{nullptr};
+  bool sourceAllNull{false};
+  folly::F14FastSet<const BaseVector*> acquiredSources;
+
+  for (int i = 0; i < count; ++i) {
+    const RowVector* rowVector = sources[i];
+    VELOX_CHECK_NOT_NULL(rowVector);
+    VELOX_DCHECK(!rowVector->mayHaveNulls());
+    if (rowVector != lastRowVector) {
+      lastRowVector = rowVector;
+      sourceColumn = rowVector->childAt(sourceColumnChannel)
+                         ->template asUnchecked<FlatVector<T>>();
+      sourceNulls = sourceColumn->rawNulls();
+      sourceAllNull = (sourceColumn->values() == nullptr);
     }
-  } else {
-    for (int i = 0; i < count; ++i) {
-      VELOX_DCHECK(!sources[i]->mayHaveNulls());
-      if (sources[i]
-              ->childAt(sourceColumnChannel)
-              ->isNullAt(sourceIndices[i])) {
-        if (rawNulls == nullptr) [[unlikely]] {
-          rawNulls = target->mutableRawNulls();
-        }
-        bits::setNull(rawNulls, targetIndex + i, true);
-        continue;
+    VELOX_DCHECK_NOT_NULL(sourceColumn);
+    const vector_size_t sourceIndex = sourceIndices[i];
+    if (sourceAllNull ||
+        (sourceNulls != nullptr && bits::isBitNull(sourceNulls, sourceIndex))) {
+      if (rawNulls == nullptr) [[unlikely]] {
+        rawNulls = target->mutableRawNulls();
       }
-      flatVector->set(
-          targetIndex + i,
-          sources[i]
-              ->childAt(sourceColumnChannel)
-              ->template asUnchecked<FlatVector<T>>()
-              ->valueAt(sourceIndices[i]));
+      bits::setNull(rawNulls, targetIndex + i, true);
+      continue;
+    }
+    if constexpr (std::is_same_v<T, StringView>) {
+      const StringView stringValue = sourceColumn->valueAtFast(sourceIndex);
+      flatVector->setNoCopy(targetIndex + i, stringValue);
+      if (!stringValue.isInline() &&
+          acquiredSources.insert(sourceColumn).second) {
+        flatVector->acquireSharedStringBuffers(sourceColumn);
+      }
+    } else {
+      flatVector->set(targetIndex + i, sourceColumn->valueAt(sourceIndex));
     }
   }
 }
@@ -103,11 +102,30 @@ void gatherCopy(
     const std::vector<const RowVector*>& sources,
     const std::vector<vector_size_t>& sourceIndices,
     column_index_t sourceChannel) {
-  const bool flattenSources =
-      std::all_of(sources.begin(), sources.end(), [](const auto& source) {
-        return source->isFlatEncoding();
-      });
-  if (target->isScalar() && flattenSources) {
+  bool flattenSources{
+      target->isFlatEncoding() && target->type()->isPrimitiveType() &&
+      target->typeKind() != TypeKind::UNKNOWN};
+  if (flattenSources) {
+    const RowVector* lastSource{nullptr};
+    for (vector_size_t i{0}; i < count; ++i) {
+      const RowVector* source = sources[i];
+      if (source == nullptr) {
+        flattenSources = false;
+        break;
+      }
+      if (source == lastSource) {
+        continue;
+      }
+      lastSource = source;
+      if (source->mayHaveNulls() ||
+          source->childAt(sourceChannel)->encoding() !=
+              VectorEncoding::Simple::FLAT) {
+        flattenSources = false;
+        break;
+      }
+    }
+  }
+  if (flattenSources) {
     VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
         scalarGatherCopy,
         target->type()->kind(),
