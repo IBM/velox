@@ -163,7 +163,10 @@ named_type : type_single_word        { $$ = std::make_pair("", $1); }
  * These values are passed as parameters to BIGINT_ENUM type.
  */
 enum_map_entries : enum_map_entry { $$ = $1; }
-            | enum_map_entries COMMA enum_map_entry { $$ = $1 + ", " + $3; }
+            | enum_map_entries COMMA enum_map_entry {
+                    $1.append(", ").append($3);
+                    $$ = std::move($1);
+                }
             ;
 
 /*
