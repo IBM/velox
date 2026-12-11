@@ -44,15 +44,11 @@ Unnest::Unnest(
           OperatorType::kUnnest),
       withOrdinality_(unnestNode->hasOrdinality()),
       withMarker_(unnestNode->hasMarker()),
+      splitOutput_(unnestNode->splitOutput().value_or(
+          driverCtx->queryConfig().unnestSplitOutput())),
       maxOutputSize_(
-          // If splitOutput is set to true in the UnnestNode or it's not set at
-          // all and it's enabled in the QueryConfig.
-          ((unnestNode->splitOutput().has_value() &&
-            unnestNode->splitOutput().value()) ||
-           (!unnestNode->splitOutput().has_value() &&
-            driverCtx->queryConfig().unnestSplitOutput()))
-              ? outputBatchRows()
-              : std::numeric_limits<vector_size_t>::max()) {
+          splitOutput_ ? outputBatchRows()
+                       : std::numeric_limits<vector_size_t>::max()) {
   const auto& inputType = unnestNode->sources()[0]->outputType();
   const auto& unnestVariables = unnestNode->unnestVariables();
   const auto& unnestNames = unnestNode->unnestNames();
@@ -219,7 +215,12 @@ Unnest::RowRange Unnest::extractRowRange(vector_size_t inputSize) const {
       }
     }
     ++numInputRows;
-    if (numInnerRows + remainingInnerRows > maxOutputSize_) {
+    const auto outputSize =
+        static_cast<int64_t>(numInnerRows) + remainingInnerRows;
+    if (outputSize > maxOutputSize_) {
+      VELOX_USER_CHECK(
+          splitOutput_,
+          "Unnest output exceeds the maximum vector size with output splitting disabled");
       // A single row's output needs to be split into multiple batches.
       // Determines the range to process the first and last rows partially,
       // rather than processing from 0 to 'rawMaxSizes_[row]'.
@@ -233,7 +234,7 @@ Unnest::RowRange Unnest::extractRowRange(vector_size_t inputSize) const {
       break;
     }
     // Process this row completely.
-    numInnerRows += remainingInnerRows;
+    numInnerRows = static_cast<vector_size_t>(outputSize);
     if (numInnerRows == maxOutputSize_) {
       break;
     }

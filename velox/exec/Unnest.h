@@ -142,6 +142,7 @@ class Unnest : public Operator {
 
   const bool withOrdinality_;
   const bool withMarker_;
+  const bool splitOutput_;
   // The maximum number of output batch rows.
   const vector_size_t maxOutputSize_;
 
