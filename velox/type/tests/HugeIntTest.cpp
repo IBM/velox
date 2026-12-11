@@ -99,10 +99,13 @@ TEST(HugeIntTest, parse) {
       "1A",
       "Invalid character A in the string.",
       "Invalid character {} in the string.");
-  testParseError(
-      "",
-      "Empty string cannot be converted to int128_t",
-      "Empty string cannot be converted to int128_t.");
+  for (const auto* input : {"", "-", "+", "   "}) {
+    SCOPED_TRACE(input);
+    testParseError(
+        input,
+        std::string{"Input string contains no digits: "} + input,
+        "Input string contains no digits: {}");
+  }
   testParseError(
       "-170141183460469231731687303715884105729",
       "out of range of int128_t",
@@ -115,4 +118,26 @@ TEST(HugeIntTest, parse) {
       "170141183460469231731687303715884105730",
       "out of range of int128_t",
       "Value is out of range of int128_t: {}");
+}
+
+TEST(HugeIntTest, parseEndpoints) {
+  testParse(
+      std::numeric_limits<int128_t>::max() - 1,
+      "170141183460469231731687303715884105726");
+  testParse(
+      std::numeric_limits<int128_t>::min() + 1,
+      "-170141183460469231731687303715884105727");
+
+  testParseError(
+      "1701411834604692317316873037158841057270",
+      "out of range of int128_t",
+      "Value is out of range of int128_t: {}");
+  testParseError(
+      "-170141183460469231731687303715884105728x",
+      "Invalid character x in the string.",
+      "Invalid character {} in the string.");
+  testParseError(
+      "170141183460469231731687303715884105727\xff",
+      "Invalid character \xff in the string.",
+      "Invalid character {} in the string.");
 }
