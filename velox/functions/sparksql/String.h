@@ -1215,8 +1215,8 @@ struct ConvFunction {
     }
     // Consistent with spark, only supports fromBase belonging to [2, 36]
     // and toBase belonging to [2, 36] or [-36, -2].
-    if (fromBase < kMinBase || fromBase > kMaxBase ||
-        std::abs(toBase) < kMinBase || std::abs(toBase) > kMaxBase) {
+    if (fromBase < kMinBase || fromBase > kMaxBase || toBase < -kMaxBase ||
+        toBase > kMaxBase || (toBase > -kMinBase && toBase < kMinBase)) {
       return false;
     }
     return true;
@@ -1272,7 +1272,11 @@ struct ConvFunction {
       uint64_t unsignedInput,
       bool isNegativeInput) {
     if (isNegativeInput) {
-      return (uint64_t)(-std::abs((int64_t)unsignedInput));
+      if (unsignedInput >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return kMaxUnsignedInt64_;
+      }
+      return uint64_t{0} - unsignedInput;
     }
     return unsignedInput;
   }
