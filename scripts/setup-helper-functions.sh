@@ -72,6 +72,19 @@ function github_checkout {
   fi
 }
 
+# compiler_supports_mcpu <mcpu>
+# Probes whether the C++ compiler accepts -mcpu=<mcpu>. Older compilers
+# (e.g. gcc-toolset-12) predate newer Arm cores and reject their -mcpu
+# values, which fails the build at the first dependency it configures.
+function compiler_supports_mcpu {
+  local mcpu="$1"
+  # CXX may legitimately carry extra flags, so word-split it into an array.
+  # shellcheck disable=SC2206
+  local cxx_flags=(${CXX:-g++})
+  echo 'int main() { return 0; }' |
+    "${cxx_flags[@]}" -mcpu="$mcpu" -x c++ -c -o /dev/null - 2>/dev/null
+}
+
 # get_cxx_flags [$CPU_ARCH]
 # Echos appropriate compiler flags.
 # If $CPU_ARCH is set then we use that else we determine best possible set of flags
@@ -184,9 +197,18 @@ function get_cxx_flags {
           echo -n "-mcpu=neoverse-v2 "
         fi
       elif [ "$ARM_CPU_PRODUCT" = "$Neoverse_V3" ]; then
-        echo -n "-mcpu=neoverse-v3 "
+        if compiler_supports_mcpu "neoverse-v3"; then
+          echo -n "-mcpu=neoverse-v3 "
+        else
+          # Older compilers (e.g. gcc-toolset-12) predate V3 support.
+          echo -n "-mcpu=neoverse-v2 "
+        fi
       elif [ "$ARM_CPU_PRODUCT" = "$Neoverse_V3AE" ]; then
-        echo -n "-mcpu=neoverse-v3ae "
+        if compiler_supports_mcpu "neoverse-v3ae"; then
+          echo -n "-mcpu=neoverse-v3ae "
+        else
+          echo -n "-mcpu=neoverse-v2 "
+        fi
       else
         echo -n "-march=armv8-a+crc+crypto "
       fi
