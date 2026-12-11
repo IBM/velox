@@ -104,10 +104,6 @@ int main(int argc, char** argv) {
       // https://github.com/facebookincubator/velox/issues/17124
       // Correctness mismatches and OOM during KLL sketch operations.
       "approx_percentile",
-      // TODO: temporarily skip functions due to incompatibilities with
-      // Spark 4.3.
-      "corr",
-      "covar_samp",
   };
 
   using facebook::velox::exec::test::TransformResultVerifier;
