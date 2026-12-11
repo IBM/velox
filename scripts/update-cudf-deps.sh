@@ -45,7 +45,9 @@ ARG="${2:-}"
 [[ -z $ARG ]] && echo "Error: $MODE requires an argument" && usage && exit 1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CMAKE_FILE="$SCRIPT_DIR/../CMake/resolve_dependency_modules/cudf.cmake"
+CMAKE_DIR="$SCRIPT_DIR/../CMake/resolve_dependency_modules"
+CMAKE_FILE="$CMAKE_DIR/cudf.cmake"
+RAPIDS_CMAKE_FILE="$CMAKE_DIR/rapids-cmake-source.cmake"
 
 # Use gh CLI if available or fall back to curl supporting GitHub token for higher rate limits.
 GH_TOKEN="${GH_TOKEN:-}"
@@ -159,24 +161,28 @@ get_ucxx_branch() {
 
 update_dependency() {
   local var=$1 commit=$2 date=$3 checksum=$4 version=$5 source_ref=${6:-}
-  if [[ -n $source_ref ]]; then
-    sed -Ei "s|# ${var} commit [a-f0-9]+ from [0-9-]+( \\([^)]* branch\\))?|# ${var} commit ${commit:0:7} from ${date} (${source_ref} branch)|" "$CMAKE_FILE"
-  else
-    sed -i "s/# ${var} commit [a-f0-9]* from [0-9-]*/# ${var} commit ${commit:0:7} from ${date}/" "$CMAKE_FILE"
+  local target_file="$CMAKE_FILE"
+  if [[ $var == "rapids_cmake" ]]; then
+    target_file="$RAPIDS_CMAKE_FILE"
   fi
-  sed -i "s/set(VELOX_${var}_COMMIT [a-f0-9]*)/set(VELOX_${var}_COMMIT ${commit})/" "$CMAKE_FILE"
+  if [[ -n $source_ref ]]; then
+    sed -Ei "s|# ${var} commit [a-f0-9]+ from [0-9-]+( \\([^)]* branch\\))?|# ${var} commit ${commit:0:7} from ${date} (${source_ref} branch)|" "$target_file"
+  else
+    sed -i "s/# ${var} commit [a-f0-9]* from [0-9-]*/# ${var} commit ${commit:0:7} from ${date}/" "$target_file"
+  fi
+  sed -i "s/set(VELOX_${var}_COMMIT [a-f0-9]*)/set(VELOX_${var}_COMMIT ${commit})/" "$target_file"
 
   if [[ $var == "cudf" ]]; then
-    sed -i "s/set(VELOX_${var}_VERSION [0-9.]* CACHE/set(VELOX_${var}_VERSION ${version} CACHE/" "$CMAKE_FILE"
+    sed -i "s/set(VELOX_${var}_VERSION [0-9.]* CACHE/set(VELOX_${var}_VERSION ${version} CACHE/" "$target_file"
   else
-    sed -i "s/set(VELOX_${var}_VERSION [0-9.]*)/set(VELOX_${var}_VERSION ${version})/" "$CMAKE_FILE"
+    sed -i "s/set(VELOX_${var}_VERSION [0-9.]*)/set(VELOX_${var}_VERSION ${version})/" "$target_file"
   fi
 
   awk -v var="VELOX_${var}_BUILD_SHA256_CHECKSUM" -v sum="$checksum" '
     $0 ~ var { found=1 }
     found && /^[[:space:]]*[a-f0-9]{64}[[:space:]]*$/ { sub(/[a-f0-9]{64}/, sum); found=0 }
     { print }
-  ' "$CMAKE_FILE" >"${CMAKE_FILE}.tmp" && mv "${CMAKE_FILE}.tmp" "$CMAKE_FILE"
+  ' "$target_file" >"${target_file}.tmp" && mv "${target_file}.tmp" "$target_file"
 }
 
 if [[ $MODE == "--pr" ]]; then
@@ -243,7 +249,7 @@ elif [[ $MODE == "--commit" ]]; then
   echo "  SHA256: ${CHECKSUMS[cudf]}"
   echo
 
-  echo "Updating $CMAKE_FILE..."
+  echo "Updating $CMAKE_FILE and $RAPIDS_CMAKE_FILE..."
   for dep in rapids_cmake rmm kvikio ucxx cudf; do
     update_dependency "$dep" "${COMMITS[$dep]}" "${DATES[$dep]}" "${CHECKSUMS[$dep]}" "${VERSIONS[$dep]}" "${SOURCE_REFS[$dep]}"
   done
@@ -287,7 +293,7 @@ elif [[ $MODE == "--branch" ]]; then
     echo
   done
 
-  echo "Updating $CMAKE_FILE..."
+  echo "Updating $CMAKE_FILE and $RAPIDS_CMAKE_FILE..."
   for dep in rapids_cmake rmm kvikio ucxx cudf; do
     update_dependency "$dep" "${COMMITS[$dep]}" "${DATES[$dep]}" "${CHECKSUMS[$dep]}" "${VERSIONS[$dep]}" "${SOURCE_REFS[$dep]}"
   done
