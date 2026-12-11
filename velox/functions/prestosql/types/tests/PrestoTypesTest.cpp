@@ -16,7 +16,6 @@
 
 #include <gtest/gtest.h>
 
-#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/types/BigintEnumRegistration.h"
 #include "velox/functions/prestosql/types/BigintEnumType.h"
 #include "velox/functions/prestosql/types/BingTileType.h"
@@ -37,13 +36,19 @@
 #include "velox/functions/prestosql/types/VarcharEnumRegistration.h"
 #include "velox/functions/prestosql/types/VarcharEnumType.h"
 #include "velox/functions/prestosql/types/parser/TypeParser.h"
-#include "velox/type/Time.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox {
 namespace {
 
-TEST(PrestoTypeSqlTest, primitive) {
+class PrestoTypesTest : public testing::Test, public test::VectorTestBase {
+ protected:
+  static void SetUpTestSuite() {
+    memory::MemoryManager::testingSetInstance({});
+  }
+};
+
+TEST_F(PrestoTypesTest, toSqlPrimitive) {
   EXPECT_EQ(PrestoTypes::toSql(BOOLEAN()), "BOOLEAN");
   EXPECT_EQ(PrestoTypes::toSql(TINYINT()), "TINYINT");
   EXPECT_EQ(PrestoTypes::toSql(SMALLINT()), "SMALLINT");
@@ -58,7 +63,7 @@ TEST(PrestoTypeSqlTest, primitive) {
   EXPECT_EQ(PrestoTypes::toSql(UNKNOWN()), "UNKNOWN");
 }
 
-TEST(PrestoTypeSqlTest, custom) {
+TEST_F(PrestoTypesTest, toSqlCustom) {
   EXPECT_EQ(
       PrestoTypes::toSql(TIMESTAMP_WITH_TIME_ZONE()),
       "TIMESTAMP WITH TIME ZONE");
@@ -77,7 +82,7 @@ TEST(PrestoTypeSqlTest, custom) {
   EXPECT_EQ(PrestoTypes::toSql(BINGTILE()), "BINGTILE");
 }
 
-TEST(PrestoTypeSqlTest, enums) {
+TEST_F(PrestoTypesTest, toSqlEnums) {
   registerBigintEnumType();
   registerVarcharEnumType();
 
@@ -104,7 +109,7 @@ TEST(PrestoTypeSqlTest, enums) {
       *varcharEnum);
 }
 
-TEST(PrestoTypeSqlTest, complex) {
+TEST_F(PrestoTypesTest, toSqlComplex) {
   EXPECT_EQ(PrestoTypes::toSql(ARRAY(BOOLEAN())), "ARRAY(BOOLEAN)");
   EXPECT_EQ(
       PrestoTypes::toSql(ARRAY(ARRAY(INTEGER()))), "ARRAY(ARRAY(INTEGER))");
@@ -115,7 +120,7 @@ TEST(PrestoTypeSqlTest, complex) {
       "MAP(VARCHAR, ARRAY(BIGINT))");
 }
 
-TEST(PrestoTypeSqlTest, row) {
+TEST_F(PrestoTypesTest, toSqlRow) {
   EXPECT_EQ(
       PrestoTypes::toSql(ROW({{"a", BOOLEAN()}, {"b", INTEGER()}})),
       "ROW(a BOOLEAN, b INTEGER)");
@@ -135,7 +140,7 @@ TEST(PrestoTypeSqlTest, row) {
       PrestoTypes::toSql(ROW({{"123", INTEGER()}})), "ROW(\"123\" INTEGER)");
 }
 
-TEST(PrestoTypeSqlTest, decimal) {
+TEST_F(PrestoTypesTest, toSqlDecimal) {
   EXPECT_EQ(PrestoTypes::toSql(DECIMAL(10, 2)), "DECIMAL(10, 2)");
   EXPECT_EQ(PrestoTypes::toSql(DECIMAL(38, 0)), "DECIMAL(38, 0)");
   EXPECT_EQ(PrestoTypes::toSql(DECIMAL(3, 3)), "DECIMAL(3, 3)");
@@ -144,7 +149,7 @@ TEST(PrestoTypeSqlTest, decimal) {
 // Tests PrestoTypes::valueToString which extends Type::valueToString with
 // Presto custom type formatting. Tests are grouped by physical type and use
 // the same raw values to illustrate the difference in output.
-TEST(PrestoTypeSqlTest, valueToString) {
+TEST_F(PrestoTypesTest, valueToString) {
   // int64_t types: BIGINT, DECIMAL, TIME, BINGTILE, TIMESTAMP WITH TIME ZONE,
   // TIME WITH TIME ZONE. Same raw value 45'123 is formatted differently
   // depending on the logical type.
@@ -266,15 +271,7 @@ TEST(PrestoTypeSqlTest, valueToString) {
 // Tests PrestoTypes::valueToString(DecodedVector) which handles nulls,
 // Presto custom types, and complex types. Uses dictionary-encoded vectors
 // with reversed indices to verify proper index handling.
-class PrestoTypesDecodedTest : public testing::Test,
-                               public test::VectorTestBase {
- protected:
-  static void SetUpTestSuite() {
-    memory::MemoryManager::testingSetInstance({});
-  }
-};
-
-TEST_F(PrestoTypesDecodedTest, nulls) {
+TEST_F(PrestoTypesTest, nulls) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeNullableFlatVector<int64_t>({std::nullopt, int64_t{45'123}}));
@@ -285,7 +282,7 @@ TEST_F(PrestoTypesDecodedTest, nulls) {
 
 // int64_t: BIGINT (built-in) vs TIMESTAMP WITH TIME ZONE (custom).
 // Same underlying vector, different type interpretation.
-TEST_F(PrestoTypesDecodedTest, bigintAndTimestampWithTimeZone) {
+TEST_F(PrestoTypesTest, bigintAndTimestampWithTimeZone) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeFlatVector<int64_t>({int64_t{45'123}, int64_t{45'124}}));
@@ -304,7 +301,7 @@ TEST_F(PrestoTypesDecodedTest, bigintAndTimestampWithTimeZone) {
 
 // Array: same underlying vector interpreted as ARRAY(INTEGER) vs
 // ARRAY(DATE). Uses > 5 elements to verify no truncation.
-TEST_F(PrestoTypesDecodedTest, array) {
+TEST_F(PrestoTypesTest, array) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeArrayVector<int32_t>({
@@ -343,7 +340,7 @@ TEST_F(PrestoTypesDecodedTest, array) {
 
 // Map: same underlying vector interpreted as MAP(INTEGER, INTEGER) vs
 // MAP(INTEGER, DATE). Uses > 5 entries to verify no truncation.
-TEST_F(PrestoTypesDecodedTest, map) {
+TEST_F(PrestoTypesTest, map) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeMapVector<int32_t, int32_t>(
@@ -389,7 +386,7 @@ TEST_F(PrestoTypesDecodedTest, map) {
 
 // ROW (built-in) vs IPPREFIX (custom ROW type). Same underlying RowVector,
 // different type produces different output.
-TEST_F(PrestoTypesDecodedTest, rowAndIpPrefix) {
+TEST_F(PrestoTypesTest, rowAndIpPrefix) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeRowVector({
@@ -426,7 +423,7 @@ TEST_F(PrestoTypesDecodedTest, rowAndIpPrefix) {
 }
 
 // ROW with > 5 fields to verify no truncation.
-TEST_F(PrestoTypesDecodedTest, rowManyFields) {
+TEST_F(PrestoTypesTest, rowManyFields) {
   auto dictionary = wrapInDictionary(
       makeIndices({1, 0}),
       makeRowVector({
@@ -466,7 +463,7 @@ TEST_F(PrestoTypesDecodedTest, rowManyFields) {
 }
 
 // Test for UNKNOWN scalar type
-TEST_F(PrestoTypesDecodedTest, unknownScalar) {
+TEST_F(PrestoTypesTest, unknownScalar) {
   auto unknownVector = makeAllNullFlatVector<UnknownValue>(3);
   DecodedVector decoded(*unknownVector);
 
@@ -481,7 +478,7 @@ concept HasCreate = requires { T::create(); };
 
 // These types would otherwise inherit their base scalar type's create() and
 // return that type: JsonType::create() would return VARCHAR.
-TEST(PrestoTypeSqlTest, customTypesHaveNoCreate) {
+TEST_F(PrestoTypesTest, customTypesHaveNoCreate) {
   static_assert(!HasCreate<BingTileType>);
   static_assert(!HasCreate<HyperLogLogType>);
   static_assert(!HasCreate<IPAddressType>);
