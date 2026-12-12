@@ -433,8 +433,9 @@ jobs:
       - name: Check Wave Nimble GPU Changes
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: wave-nimble-changes
-        # The Wave Nimble reader tests need a GPU; the wave-nimble-gpu-tests
-        # job runs them on the binaries this build uploads.
+        # The Wave tests need a GPU; the wave-nimble-gpu-tests job runs the
+        # Wave operator, expression fuzzer and Nimble reader tests on the
+        # binaries this build uploads.
         if: ${{ inputs.is-full-mode && ! inputs.use-clang && always() }}
         with:
           filters: |
@@ -451,7 +452,7 @@ jobs:
           mkdir -p "$WAVE_TESTS_DIR/wave-libs"
           # The libraries of the tests except those of the C runtime and the
           # CUDA driver, which the GPU runner has.
-          for exe in velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
             ldd "$WAVE_TESTS_DIR/$exe"
           done |
             sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
@@ -467,6 +468,8 @@ jobs:
           name: wavenimblegputests
           path: |
             velox/experimental/wave/exec/tests/CMakeLists.txt
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_exec_test
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_expression_fuzzer_test
             _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_test
             _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_fuzzer_test
             _build/release/velox/experimental/wave/exec/tests/CTestTestfile.cmake
@@ -658,7 +661,7 @@ jobs:
           # The test file names the build container's workspace.
           sed -i "s|/__w/velox/velox|${GITHUB_WORKSPACE}|g" "$WAVE_TESTS_DIR/CTestTestfile.cmake"
           (cd "$WAVE_TESTS_DIR" && tar -xf wave-libs.tar)
-          for exe in velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
             patchelf --force-rpath --set-rpath '$ORIGIN/wave-libs' "$WAVE_TESTS_DIR/$exe"
             chmod +x "$WAVE_TESTS_DIR/$exe"
           done
@@ -673,7 +676,8 @@ jobs:
           # Verbose, so that the log shows the GPU and the kernel launches of
           # each test.
           ctest -V --no-tests=error --timeout 2400 \
-            -R '^velox_wave_nimble_(fuzzer_)?test$' 2>&1 | tee /tmp/wave-gpu-tests.log
+            -R '^velox_wave_(exec|expression_fuzzer|nimble|nimble_fuzzer)_test$' 2>&1 |
+            tee /tmp/wave-gpu-tests.log
           "$GITHUB_WORKSPACE/.github/scripts/check-gpu-test-log.sh" \
             /tmp/wave-gpu-tests.log "Wave GPU" "Wave GPU kernel launches in "
 

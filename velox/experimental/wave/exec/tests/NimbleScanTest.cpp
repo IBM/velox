@@ -2477,6 +2477,47 @@ TEST_F(NimbleScanTest, arraysAndMaps) {
           std::static_pointer_cast<RowVector>(expected->slice(3001, 9000)));
 }
 
+// Expressions read the elements of scanned arrays. The scan makes the element
+// vectors after it filled the operands of the expressions' kernel.
+TEST_F(NimbleScanTest, arrayElementsInExpressions) {
+  constexpr int32_t kVectorSize = 2'500;
+  for (auto i = 0; i < 4; ++i) {
+    const int64_t first = i * kVectorSize;
+    vectors_.push_back(makeRowVector(
+        {"a", "rn"},
+        {makeArrayVector<int64_t>(
+             kVectorSize,
+             [&](auto row) { return (first + row) % 5; },
+             [&](auto row, auto index) { return (first + row) * 10 + index; }),
+         makeFlatVector<int64_t>(
+             kVectorSize, [&](auto row) { return first + row; })}));
+  }
+  auto split = writeFile(
+      vectors_, {openLayout(ARRAY(BIGINT())), openLayout(BIGINT())}, 2);
+  std::vector<std::optional<int64_t>> firsts;
+  std::vector<std::vector<int64_t>> reversed;
+  for (int64_t row = 0; row < 4 * kVectorSize; ++row) {
+    const auto size = row % 5;
+    firsts.push_back(
+        size > 0 ? std::optional<int64_t>(row * 10) : std::nullopt);
+    auto& values = reversed.emplace_back();
+    for (auto index = size; index > 0; --index) {
+      values.push_back(row * 10 + index - 1);
+    }
+  }
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(asRowType(vectors_[0]->type()))
+                  .project({"element_at(a, 1)", "reverse(a)", "rn"})
+                  .planNode();
+  AssertQueryBuilder(plan)
+      .split(wave::test::copySplit(split))
+      .assertResults(makeRowVector(
+          {makeNullableFlatVector<int64_t>(firsts),
+           makeArrayVector<int64_t>(reversed),
+           makeFlatVector<int64_t>(
+               4 * kVectorSize, [](auto row) { return row; })}));
+}
+
 // Reads arrays with offsets (Nimble ArrayWithOffsets), which store a run of
 // equal arrays once: at the top level, in a nullable struct, as the values of
 // a map, and as the values of a flat map read as a struct.

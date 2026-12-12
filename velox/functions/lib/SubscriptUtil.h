@@ -409,7 +409,7 @@ class SubscriptImpl : public exec::Subscript {
   // Normalize indices from 1 or 0-based into always 0-based (according to
   // indexStartsAtOne template parameter - no-op if it's false).
   template <typename I>
-  vector_size_t adjustIndex(I index, bool& isZeroSubscriptError) const {
+  int64_t adjustIndex(I index, bool& isZeroSubscriptError) const {
     // If array indices start at 1.
     if constexpr (indexStartsAtOne) {
       if (UNLIKELY(index == 0)) {
@@ -432,7 +432,7 @@ class SubscriptImpl : public exec::Subscript {
   template <typename I>
   vector_size_t getIndex(
       I originalIndex,
-      vector_size_t index,
+      int64_t index,
       vector_size_t row,
       const vector_size_t* rawSizes,
       const vector_size_t* rawOffsets,
@@ -476,7 +476,7 @@ class SubscriptImpl : public exec::Subscript {
 
     // Resultant index is the sum of the offset in the input array and the
     // index.
-    return rawOffsets[indices[row]] + index;
+    return rawOffsets[indices[row]] + static_cast<vector_size_t>(index);
   }
 
  private:

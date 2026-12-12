@@ -876,6 +876,14 @@ TEST_F(ElementAtTest, allFlavors1) {
     EXPECT_EQ(elementAtSimple("element_at(C0, -3)", {arrayVector}), 10);
     EXPECT_EQ(
         elementAtSimple("element_at(C0, -4)", {arrayVector}), std::nullopt);
+
+    // BIGINT indices outside the int32 range.
+    EXPECT_EQ(
+        elementAtSimple("element_at(C0, 4294967297)", {arrayVector}),
+        std::nullopt);
+    EXPECT_EQ(
+        elementAtSimple("element_at(C0, -4294967297)", {arrayVector}),
+        std::nullopt);
   }
   // Case 2: Empty values vector
   auto emptyValues = makeFlatVector<int64_t>({});
@@ -1041,6 +1049,14 @@ TEST_F(ElementAtTest, allFlavors2) {
 
     EXPECT_EQ(elementAtSimple("try(C0[-1])", {arrayVector}), std::nullopt);
     EXPECT_EQ(elementAtSimple("try(C0[-4])", {arrayVector}), std::nullopt);
+
+    // BIGINT indices outside the int32 range.
+    VELOX_ASSERT_THROW(
+        elementAtSimple("C0[4294967297]", {arrayVector}),
+        "Array subscript index out of bounds, Index: 4294967297 Array size: 3");
+    VELOX_ASSERT_THROW(
+        elementAtSimple("C0[-4611686018427387904]", {arrayVector}),
+        "Array subscript index cannot be negative, Index: -4611686018427387904");
   }
 
   // Case 2: Empty values vector
