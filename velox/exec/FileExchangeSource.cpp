@@ -32,12 +32,8 @@ FileExchangeSource::FileExchangeSource(
     int32_t destination,
     std::shared_ptr<ExchangeQueue> queue,
     memory::MemoryPool* pool)
-    : ExchangeSource(taskId, destination, queue, pool) {
-  auto outputFile = file_exchange::ExchangeOutputFile::deserialize(taskId);
-  filePath_ = std::move(outputFile.path);
-  expectedFileSize_ = outputFile.size;
-  expectedChecksum_ = outputFile.checksum;
-}
+    : ExchangeSource(taskId, destination, queue, pool),
+      files_(file_exchange::ExchangeSplit::deserialize(taskId).files) {}
 
 bool FileExchangeSource::shouldRequestLocked() {
   if (atEnd_ || closed_) {
@@ -50,25 +46,35 @@ void FileExchangeSource::openFile() {
   if (file_ != nullptr) {
     return;
   }
-  fileSystem_ = filesystems::getFileSystem(filePath_, nullptr);
-  file_ = fileSystem_->openFileForRead(filePath_);
+  fileSystem_ = filesystems::getFileSystem(file().path, nullptr);
+  file_ = fileSystem_->openFileForRead(file().path);
   const auto fileSize = file_->size();
   VELOX_CHECK_EQ(
-      fileSize,
-      expectedFileSize_,
-      "File exchange size mismatch for {}",
-      filePath_);
+      fileSize, file().size, "File exchange size mismatch for {}", file().path);
 }
 
 std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
-  if (fileBytesRead_ == expectedFileSize_) {
+  while (fileIndex_ < files_.size()) {
+    openFile();
+    if (fileBytesRead_ < file().size) {
+      break;
+    }
+    verifyChecksum();
+    file_.reset();
+    fileBytesRead_ = 0;
+    fileChecksum_ = ~0U;
+    ++fileIndex_;
+  }
+  if (fileIndex_ == files_.size()) {
     return nullptr;
   }
+  const auto& filePath = file().path;
+  const auto fileSize = file().size;
   VELOX_CHECK_GE(
-      expectedFileSize_ - fileBytesRead_,
+      fileSize - fileBytesRead_,
       sizeof(file_exchange::PageSize),
       "Incomplete page-size header in file: {}",
-      filePath_);
+      filePath);
 
   file_exchange::PageSize encodedPageSize;
   const auto encodedPageSizeData = file_->pread(
@@ -77,7 +83,7 @@ std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
       encodedPageSizeData.size(),
       sizeof(file_exchange::PageSize),
       "Incomplete page-size header in file: {}",
-      filePath_);
+      filePath);
   fileChecksum_ = folly::crc32c(
       reinterpret_cast<const uint8_t*>(&encodedPageSize),
       sizeof(file_exchange::PageSize),
@@ -87,9 +93,9 @@ std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
   const auto pageSize = file_exchange::decodePageSize(encodedPageSize);
   VELOX_CHECK_LE(
       pageSize,
-      expectedFileSize_ - fileBytesRead_,
+      fileSize - fileBytesRead_,
       "Incomplete page payload in file: {}",
-      filePath_);
+      filePath);
   auto buffer = folly::IOBuf::create(pageSize);
   const auto pageData =
       file_->pread(fileBytesRead_, pageSize, buffer->writableData());
@@ -97,7 +103,7 @@ std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
       pageData.size(),
       pageSize,
       "Incomplete page payload in file: {}",
-      filePath_);
+      filePath);
   fileChecksum_ =
       folly::crc32c(buffer->writableData(), pageSize, fileChecksum_);
   fileBytesRead_ += pageSize;
@@ -108,9 +114,9 @@ std::unique_ptr<SerializedPageBase> FileExchangeSource::readPage() {
 void FileExchangeSource::verifyChecksum() const {
   VELOX_CHECK_EQ(
       fileChecksum_,
-      expectedChecksum_,
+      file().checksum,
       "File exchange checksum mismatch for {}",
-      filePath_);
+      file().path);
 }
 
 void FileExchangeSource::enqueuePage(std::unique_ptr<SerializedPageBase> page) {
@@ -131,7 +137,6 @@ void FileExchangeSource::enqueueEnd() {
     if (endEnqueued_) {
       return;
     }
-    verifyChecksum();
     endEnqueued_ = true;
     atEnd_ = true;
     queue_->enqueueLocked(nullptr, promises);
@@ -150,7 +155,6 @@ folly::SemiFuture<ExchangeSource::Response> FileExchangeSource::request(
         Response{.bytes = 0, .atEnd = false, .remainingBytes = {}});
   }
 
-  openFile();
   int64_t bytes{0};
   bool atEnd{false};
   while (bytes == 0 || bytes < maxBytes) {
@@ -179,7 +183,7 @@ std::shared_ptr<ExchangeSource> FileExchangeSourceFactory::operator()(
     int32_t destination,
     std::shared_ptr<ExchangeQueue> queue,
     memory::MemoryPool* pool) {
-  if (file_exchange::ExchangeOutputFile::serialized(taskId)) {
+  if (file_exchange::ExchangeSplit::serialized(taskId)) {
     return std::make_shared<FileExchangeSource>(
         taskId, destination, std::move(queue), pool);
   }

@@ -63,9 +63,9 @@ struct NestedFixedPoint {
   /// created the sub-task.
   std::shared_ptr<std::atomic_int64_t> uniqueRowIdPool{};
 
-  /// The workers the nested loop runs on, by destination: those of the
-  /// enclosing loop that run the stage it is nested in.
-  std::vector<std::string> workers{};
+  /// Whether the enclosing loop's workers read their peers, so the nested
+  /// loop's, which are among them, do too.
+  bool readsPeers{false};
 
   /// The enclosing loop's nesting.  The nested loop appends a step naming
   /// itself and 'iteration'.
@@ -85,8 +85,9 @@ struct NestedFixedPoint {
 /// One FixedPointLoop is one worker: its owning task's destination is the
 /// worker / shard index.  A fixed point that reads its peers
 /// (FixedPointNode::readsPeers()) runs as N peer tasks; the application creates
-/// them like any partitioned stage (via Task::create) and names every worker to
-/// each of them with a FixedPointSplit.  A fixed point that reads no peers may
+/// them like any partitioned stage (via Task::create), with destinations 0 to
+/// N - 1, and connects them through FixedPointOptions.  A fixed point that
+/// reads no peers may
 /// also run as several tasks, each an independent loop over the rows its
 /// initial plans read.
 ///
@@ -102,9 +103,8 @@ struct NestedFixedPoint {
 ///  - start() starts the loop on the orchestration executor alongside the
 ///    task's drivers; serial next() runs the loop on the caller's thread before
 ///    its first batch.
-///  - addSplit() hands the loop the splits it routes -- the FixedPointSplit
-///    on the FixedPointNode, or an initial plan's source splits -- and
-///    the task's own drivers every other split.
+///  - addSplit() hands the loop an initial plan's source splits, and the
+///    task's own drivers every other split.
 ///  - A failed loop fails the task.
 ///  - taskStats() covers the task's own pipeline and the loop's plans (see
 ///    addStats()).
@@ -134,14 +134,13 @@ class FixedPointLoop {
       const FixedPointOptions* fixedPointOptions,
       const NestedFixedPoint* nested);
 
-  /// Whether splits for 'planNodeId' go to this loop: the FixedPointNode, whose
-  /// split names the workers, or a source in an initial plan.
+  /// Whether splits for 'planNodeId' go to this loop: a source in an initial
+  /// plan.
   bool takesSplits(const core::PlanNodeId& planNodeId) const {
     return splitTargets_.contains(planNodeId);
   }
 
-  /// Captures the application's splits -- the FixedPointSplit naming the
-  /// workers, or an initial plan's source splits.
+  /// Captures an initial plan's source splits.
   void addSplit(const core::PlanNodeId& planNodeId, exec::Split&& split);
 
   void noMoreSplits(const core::PlanNodeId& planNodeId);
@@ -236,24 +235,14 @@ class FixedPointLoop {
   // maxIterations) + finalize().  Called by runSerially() and start().
   folly::coro::Task<void> run();
 
-  // Waits for the FixedPointSplit naming the workers of a top-level loop that
-  // reads its peers, and checks it.  Called before the first plan that needs
-  // the workers: the first iteration, or an initial plan hosting a nested
-  // loop (see consumePlan()).  The other initial plans run while the
-  // application names the workers.
-  folly::coro::Task<void> awaitWorkers();
-
   // Gives 'task' the splits held for 'sourceId' and forwards later ones to it
   // as they arrive, through noMoreSplits. A serial loop requires the splits to
   // be complete, since its caller cannot add splits while the loop runs.
   void routeSplits(const exec::TaskPtr& task, const core::PlanNodeId& sourceId);
 
   // Nesting state for a sub-task this loop creates in 'iteration' (0 for an
-  // initial plan), with this loop's state and its pool.  A loop nested in the
-  // sub-task runs on 'workers'.
-  NestedFixedPoint subTaskNesting(
-      int32_t iteration,
-      std::vector<std::string> workers);
+  // initial plan), with this loop's state and its pool.
+  NestedFixedPoint subTaskNesting(int32_t iteration);
 
   // Phase 1: runs each state's initial plan and stores this worker's shard.
   folly::coro::Task<void> initializeState();
@@ -364,32 +353,18 @@ class FixedPointLoop {
   const core::FixedPointNode* const node_;
 
   int32_t workerIndex_{0};
-  int32_t numWorkers_{1};
+
+  // Whether this loop's workers read their peers: the FixedPointNode's
+  // readsPeers() for a top-level loop, the enclosing loop's for a nested one.
+  bool readsPeers_{false};
 
   // Guards the splits an application adds, from several threads perhaps,
   // until the loop reads them.
   std::mutex splitsMutex_;
 
-  // The workers this loop runs on, by destination: from the FixedPointSplit
-  // of a top-level loop, taken by awaitWorkers(), or from the enclosing loop.
-  // Empty for a top-level loop that reads no peers.  Written only on the
-  // loop's thread, before any plan reads it.
-  std::vector<std::string> workers_;
-
   // Where this loop sits within its worker (see
   // FixedPointOptions::LoopAddress).
   std::vector<FixedPointOptions::NestingStep> nesting_;
-
-  // Resolved by noMoreSplits() on the fixed point itself (see
-  // awaitWorkers()).
-  folly::SharedPromise<folly::Unit> workersComplete_;
-
-  // The workers the FixedPointSplit names, from addSplit(), which an
-  // application may call from any thread.  Guarded by splitsMutex_.
-  std::optional<std::vector<std::string>> splitWorkers_;
-
-  // Set once awaitWorkers() has received and checked the workers.
-  bool workersReady_{false};
 
   // Requested once the owning task ends: the loop stops waiting on its peers
   // and the application, which then no longer need to answer.

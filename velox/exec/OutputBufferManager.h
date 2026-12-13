@@ -34,7 +34,8 @@ class Task;
 /// downstream consumer -- 'numDestinations' of them. For kPartitioned output
 /// the destination count is fixed at initializeTask(); for broadcast and
 /// arbitrary output consumers register while the task runs, so the count grows
-/// via updateOutputBuffers(). 'numDrivers' is how many producing drivers feed
+/// via updateOutputBuffers(), unless the transport's options fix it at
+/// initializeTask(). 'numDrivers' is how many producing drivers feed
 /// the buffer.
 ///
 /// Covers only the control plane (task lifecycle) and observability. The data

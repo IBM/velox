@@ -28,12 +28,13 @@ namespace facebook::velox::exec {
 /// Holds the latest convergence verdict of each fixed point loop, for an
 /// application that carries verdicts from worker 0 to its peers in memory:
 /// FixedPointOptions::publishVerdict on worker 0 publishes into it, and
-/// awaitVerdict on every other worker gets from it. Both hooks receive worker
-/// 0's FixedPointOptions::LoopAddress, which keys the verdict.
+/// awaitVerdict on every other worker gets from it. A loop's verdicts are
+/// keyed by the application's name for its worker 0, unique within the
+/// process, such as worker 0's task id, and by the loop's nesting.
 ///
 ///   FixedPointVerdicts verdicts;
-///   verdicts.publish(workerZero, iteration, converged);  // On worker 0.
-///   auto verdict = verdicts.get(workerZero, iteration);  // On a peer.
+///   verdicts.publish(workerZeroTaskId, nesting, iteration, converged);
+///   auto verdict = verdicts.get(workerZeroTaskId, nesting, iteration);
 ///
 /// Worker 0 can run ahead of its peers, but it starts iteration t+1 only when
 /// the verdict for t is "not converged". So keeping each loop's latest
@@ -43,17 +44,19 @@ namespace facebook::velox::exec {
 ///  - a later iteration waits until worker 0 publishes it.
 class FixedPointVerdicts {
  public:
-  /// Records worker 0's verdict for 'iteration' of its loop.
+  /// Records worker 0's verdict for 'iteration' of its loop at 'nesting'.
   void publish(
-      const FixedPointOptions::LoopAddress& workerZero,
+      const std::string& workerZero,
+      const std::vector<FixedPointOptions::NestingStep>& nesting,
       int32_t iteration,
       bool converged);
 
-  /// Returns the verdict for 'iteration' of the loop of 'workerZero'. It
-  /// resolves to false at once for an iteration before the loop's latest, and
-  /// otherwise once worker 0 publishes the verdict.
+  /// Returns the verdict for 'iteration' of the loop at 'nesting' of
+  /// 'workerZero'. It resolves to false at once for an iteration before the
+  /// loop's latest, and otherwise once worker 0 publishes the verdict.
   folly::SemiFuture<bool> get(
-      const FixedPointOptions::LoopAddress& workerZero,
+      const std::string& workerZero,
+      const std::vector<FixedPointOptions::NestingStep>& nesting,
       int32_t iteration);
 
   /// Drops the verdicts of the loops whose worker 0 is 'worker'.

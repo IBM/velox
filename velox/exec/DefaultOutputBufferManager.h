@@ -46,6 +46,16 @@ class DefaultOutputBufferManager : public OutputBufferManager {
 
   // Lifecycle.
 
+  /// Returns the output transport options of 'output' when 'numReaders' tasks
+  /// read it, all known before it runs: for a broadcast or arbitrary output,
+  /// the buffer then starts with that many destinations and takes no more.
+  /// Empty for a partitioned output, whose plan gives the count, and for an
+  /// output of another transport, which takes options of its own.
+  static std::string transportOptions(
+      const core::PartitionedOutputNode& output,
+      int32_t numReaders);
+
+  /// 'transportOptions' is empty, or what transportOptions() returns.
   void initializeTask(
       std::shared_ptr<Task> task,
       core::PartitionedOutputNode::Kind kind,

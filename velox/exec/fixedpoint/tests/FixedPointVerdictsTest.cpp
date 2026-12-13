@@ -28,17 +28,16 @@ namespace {
 // publishes it, and each loop of worker 0 has its own verdict.
 TEST(FixedPointVerdictsTest, publishAndGet) {
   FixedPointVerdicts verdicts;
-  const FixedPointOptions::LoopAddress loop{"w0", {}};
-  const FixedPointOptions::LoopAddress nestedLoop{
-      "w0", {{.planNodeId = "1", .iteration = 0}}};
+  const std::vector<FixedPointOptions::NestingStep> nested{
+      {.planNodeId = "1", .iteration = 0}};
 
-  auto early = verdicts.get(loop, 0);
+  auto early = verdicts.get("w0", {}, 0);
   ASSERT_FALSE(early.isReady());
-  verdicts.publish(loop, 0, true);
+  verdicts.publish("w0", {}, 0, true);
   ASSERT_TRUE(std::move(early).get());
-  ASSERT_TRUE(verdicts.get(loop, 0).get());
+  ASSERT_TRUE(verdicts.get("w0", {}, 0).get());
 
-  ASSERT_FALSE(verdicts.get(nestedLoop, 0).isReady());
+  ASSERT_FALSE(verdicts.get("w0", nested, 0).isReady());
 }
 
 // The store keeps each loop's latest iteration. A request for it gets its
@@ -46,15 +45,14 @@ TEST(FixedPointVerdictsTest, publishAndGet) {
 // 0 starts an iteration only after one that did not converge.
 TEST(FixedPointVerdictsTest, latestIteration) {
   FixedPointVerdicts verdicts;
-  const FixedPointOptions::LoopAddress loop{"w0", {}};
 
-  verdicts.publish(loop, 0, false);
-  auto next = verdicts.get(loop, 1);
+  verdicts.publish("w0", {}, 0, false);
+  auto next = verdicts.get("w0", {}, 1);
   ASSERT_FALSE(next.isReady());
-  verdicts.publish(loop, 1, true);
+  verdicts.publish("w0", {}, 1, true);
   ASSERT_TRUE(std::move(next).get());
 
-  auto earlier = verdicts.get(loop, 0);
+  auto earlier = verdicts.get("w0", {}, 0);
   ASSERT_TRUE(earlier.isReady());
   ASSERT_FALSE(std::move(earlier).get());
 }
@@ -65,23 +63,22 @@ TEST(FixedPointVerdictsTest, latestIteration) {
 // passed, and a fast peer's request for the next iteration waits for it.
 TEST(FixedPointVerdictsTest, runAhead) {
   FixedPointVerdicts verdicts;
-  const FixedPointOptions::LoopAddress loop{"w0", {}};
 
-  verdicts.publish(loop, 0, false);
-  verdicts.publish(loop, 1, false);
-  verdicts.publish(loop, 2, false);
+  verdicts.publish("w0", {}, 0, false);
+  verdicts.publish("w0", {}, 1, false);
+  verdicts.publish("w0", {}, 2, false);
 
-  auto fast = verdicts.get(loop, 3);
+  auto fast = verdicts.get("w0", {}, 3);
   ASSERT_FALSE(fast.isReady());
 
   for (int32_t iteration = 0; iteration < 3; ++iteration) {
     SCOPED_TRACE(iteration);
-    auto slow = verdicts.get(loop, iteration);
+    auto slow = verdicts.get("w0", {}, iteration);
     ASSERT_TRUE(slow.isReady());
     ASSERT_FALSE(std::move(slow).get());
   }
 
-  verdicts.publish(loop, 3, true);
+  verdicts.publish("w0", {}, 3, true);
   ASSERT_TRUE(std::move(fast).get());
 }
 
@@ -89,26 +86,23 @@ TEST(FixedPointVerdictsTest, runAhead) {
 // request that skips an unpublished verdict is an internal error.
 TEST(FixedPointVerdictsTest, skippedVerdict) {
   FixedPointVerdicts verdicts;
-  const FixedPointOptions::LoopAddress loop{"w0", {}};
 
-  auto pending = verdicts.get(loop, 0);
+  auto pending = verdicts.get("w0", {}, 0);
   VELOX_ASSERT_THROW(
-      verdicts.get(loop, 1),
+      verdicts.get("w0", {}, 1),
       "Fixed point verdict must be published before the next is requested: w0");
 }
 
 // Erasing worker 0 drops the verdicts of all its loops.
 TEST(FixedPointVerdictsTest, erase) {
   FixedPointVerdicts verdicts;
-  const FixedPointOptions::LoopAddress loop{"w0", {}};
-  const FixedPointOptions::LoopAddress otherTask{"w1", {}};
 
-  verdicts.publish(loop, 3, true);
-  verdicts.publish(otherTask, 3, true);
+  verdicts.publish("w0", {}, 3, true);
+  verdicts.publish("w1", {}, 3, true);
   verdicts.erase("w0");
 
-  ASSERT_FALSE(verdicts.get(loop, 0).isReady());
-  ASSERT_TRUE(verdicts.get(otherTask, 3).get());
+  ASSERT_FALSE(verdicts.get("w0", {}, 0).isReady());
+  ASSERT_TRUE(verdicts.get("w1", {}, 3).get());
 }
 
 } // namespace

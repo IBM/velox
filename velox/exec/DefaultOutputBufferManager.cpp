@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 #include "velox/exec/DefaultOutputBufferManager.h"
+
+#include <folly/json.h>
+
 #include "velox/core/PlanNode.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/exec/PartitionedOutput.h"
@@ -250,13 +253,48 @@ void DefaultOutputBufferManager::getDataWhenCreated(
   }
 }
 
+namespace {
+constexpr std::string_view kNumDestinations{"numDestinations"};
+} // namespace
+
+// static
+std::string DefaultOutputBufferManager::transportOptions(
+    const core::PartitionedOutputNode& output,
+    int32_t numReaders) {
+  if (output.isPartitioned() ||
+      output.transportKind() != core::TransportKind::kInMemory) {
+    return "";
+  }
+  return folly::toJson(folly::dynamic::object(kNumDestinations, numReaders));
+}
+
 void DefaultOutputBufferManager::initializeTask(
     std::shared_ptr<Task> task,
     core::PartitionedOutputNode::Kind kind,
     int numDestinations,
     int numDrivers,
-    const std::string& /*transportOptions*/) {
+    const std::string& transportOptions) {
   const auto taskId = task->taskId();
+  // A runtime that knows every reader up front names them in the options, so
+  // a broadcast or arbitrary buffer need not wait for them to register.
+  std::optional<int> numReaders;
+  if (!transportOptions.empty()) {
+    const auto options = folly::parseJson(transportOptions);
+    const auto* count = options.get_ptr(kNumDestinations);
+    VELOX_USER_CHECK(
+        count != nullptr && count->isInt(),
+        "In-memory output transport options must give {}: {}",
+        kNumDestinations,
+        transportOptions);
+    numReaders = count->asInt();
+    VELOX_USER_CHECK(
+        kind != core::PartitionedOutputNode::Kind::kPartitioned,
+        "A partitioned output takes its number of destinations from the plan: "
+        "{}",
+        taskId);
+    VELOX_USER_CHECK_GT(
+        *numReaders, 0, "Output buffer needs a destination: {}", taskId);
+  }
 
   std::shared_ptr<OutputBuffer> buffer;
   PendingBuffer pending;
@@ -276,6 +314,9 @@ void DefaultOutputBufferManager::initializeTask(
       eraseSubTaskId(pendingSubTaskIds_, pending.parentTaskId, taskId);
     }
   });
+  if (numReaders.has_value()) {
+    buffer->updateOutputBuffers(*numReaders, /*noMoreBuffers=*/true);
+  }
   for (auto destination : pending.deletedDestinations) {
     buffer->deleteResults(destination);
   }

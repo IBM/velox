@@ -40,7 +40,6 @@
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/Split.h"
 #include "velox/exec/VectorHasher.h"
-#include "velox/exec/fixedpoint/FixedPointSplit.h"
 #include "velox/exec/fixedpoint/FixedPointStatNames.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -249,7 +248,7 @@ FixedPointLoop::FixedPointLoop(
       node_(&node) {
   VELOX_CHECK_NOT_NULL(owner_);
   if (nested_.statePool != nullptr) {
-    workers_ = nested_.workers;
+    readsPeers_ = nested_.readsPeers;
     nesting_ = nested_.nesting;
     nesting_.push_back(
         {.planNodeId = node_->id(), .iteration = nested_.iteration});
@@ -275,11 +274,11 @@ FixedPointLoop::FixedPointLoop(
         (convergence.plan.has_value() &&
          convergence.plan->stages().size() > 1)) {
       VELOX_CHECK_NOT_NULL(
-          options_.producerTaskId,
-          "A shuffling fixed point requires FixedPointOptions::producerTaskId");
+          options_.prepareStep,
+          "A shuffling fixed point requires FixedPointOptions::prepareStep");
       VELOX_CHECK_NOT_NULL(
-          options_.producerSplits,
-          "A shuffling fixed point requires FixedPointOptions::producerSplits");
+          options_.inputSplits,
+          "A shuffling fixed point requires FixedPointOptions::inputSplits");
     }
   }
   VELOX_CHECK_NOT_NULL(
@@ -300,25 +299,32 @@ FixedPointLoop::FixedPointLoop(
   // the convergence, or a fixed point nested in either (see
   // FixedPointNode::numWorkers).  A loop whose stages all run on every
   // worker or on worker 0 has a numWorkers() of 1, yet runs on as many workers
-  // as the coordinator names peers.  A fixed point that reads no peers may run
+  // as the application creates.  A fixed point that reads no peers may run
   // as any number of tasks, each an independent loop over the rows its initial
   // plans read for its destination.
-  numWorkers_ = node_->numWorkers();
-  if (numWorkers_ > 1) {
+  const auto numWorkers = node_->numWorkers();
+  if (numWorkers > 1) {
     VELOX_CHECK_LT(
         workerIndex_,
-        numWorkers_,
+        numWorkers,
         "Worker destination out of range; create exactly {} FixedPointLoops "
         "with destinations 0..{}",
-        numWorkers_,
-        numWorkers_ - 1);
+        numWorkers,
+        numWorkers - 1);
+  }
+  if (nested_.statePool == nullptr) {
+    readsPeers_ = node_->readsPeers();
+    // Worker 0 alone runs a stage that must run on every worker.
+    VELOX_USER_CHECK(
+        workerIndex_ == 0 || !node_->requiresSingleWorker(),
+        "Fixed point runs on one worker, but this is worker {}: {}",
+        workerIndex_,
+        node_->id());
   }
 
-  // Every id this loop takes splits for.  The fixed point itself takes a peer
-  // worker's remote split; everything else is a split-requiring source in an
-  // initial plan.  The body and convergence stages wire their own
-  // exchanges, so their ids are not here.
-  splitTargets_.emplace(node_->id(), node_);
+  // Every id this loop takes splits for: the split-requiring sources in its
+  // initial plans.  The body and convergence stages wire their own exchanges,
+  // so their ids are not here.
 
   for (const auto& declaration : node_->stateDeclarations()) {
     if (declaration->initialPlan() != nullptr) {
@@ -355,37 +361,8 @@ void FixedPointLoop::addSplit(
   // lists; the base takes its own lock for the same reason.
   std::lock_guard<std::mutex> l(splitsMutex_);
 
-  // A FixedPointSplit on the FixedPointNode itself names the workers.  Every
-  // other split is read by a source in an initial plan and goes to the sub-task
+  // A split is read by a source in an initial plan and goes to the sub-task
   // running it, held until that sub-task exists.
-  if (split.hasConnectorSplit()) {
-    if (const auto* fixedPointSplit =
-            split.connectorSplit->as<exec::FixedPointSplit>()) {
-      VELOX_USER_CHECK_EQ(
-          planNodeId,
-          node_->id(),
-          "FixedPointSplit addressed to a node other than its FixedPointNode");
-      VELOX_USER_CHECK(
-          nested_.statePool == nullptr,
-          "FixedPointSplit for a nested fixed point, which runs on the workers "
-          "of the loop enclosing it: {}",
-          node_->id());
-      VELOX_USER_CHECK(
-          !splitWorkers_.has_value(),
-          "Duplicate FixedPointSplit for fixed point: {}",
-          node_->id());
-      splitWorkers_ = fixedPointSplit->workers;
-      return;
-    }
-  }
-
-  VELOX_USER_CHECK_NE(
-      planNodeId,
-      node_->id(),
-      "A connector split must be addressed to the plan node that reads it -- "
-      "an initial plan's TableScan, say -- not to the fixed point itself, "
-      "which cannot tell which source it was meant for");
-
   // finish() stores the terminal phase before it takes splitsMutex_ to release
   // the splits held, so a split it does not find is released here.
   if (const Phase phase = phase_; phase == Phase::kFinalized ||
@@ -407,19 +384,14 @@ void FixedPointLoop::addSplit(
 }
 
 void FixedPointLoop::noMoreSplits(const core::PlanNodeId& planNodeId) {
-  if (planNodeId != node_->id()) {
-    std::lock_guard<std::mutex> l(splitsMutex_);
-    splitsComplete_.insert(planNodeId);
-    if (auto it = splitConsumers_.find(planNodeId);
-        it != splitConsumers_.end()) {
-      if (auto task = it->second.lock()) {
-        task->noMoreSplits(planNodeId);
-      }
-      splitConsumers_.erase(it);
+  std::lock_guard<std::mutex> l(splitsMutex_);
+  splitsComplete_.insert(planNodeId);
+  if (auto it = splitConsumers_.find(planNodeId); it != splitConsumers_.end()) {
+    if (auto task = it->second.lock()) {
+      task->noMoreSplits(planNodeId);
     }
-    return;
+    splitConsumers_.erase(it);
   }
-  workersComplete_.setValue();
 }
 
 void FixedPointLoop::runSerially() {
@@ -550,14 +522,13 @@ folly::coro::Task<void> FixedPointLoop::run() {
         ended.requestCancellation();
       });
   co_await initialize();
-  co_await awaitWorkers();
 
   bool hasConverged = false;
   for (int32_t iteration = 0; iteration < node_->maxIterations(); ++iteration) {
     folly::stop_watch<std::chrono::nanoseconds> iterationTimer;
     co_await runIteration(iteration);
     const bool iterationConverged = co_await converged();
-    if (options_.iterationFinished && !workers_.empty()) {
+    if (options_.iterationFinished && readsPeers_) {
       options_.iterationFinished(address(workerIndex_), iteration);
     }
     stats_.wlock()->iterationWallNanos.addValue(
@@ -580,42 +551,6 @@ folly::coro::Task<void> FixedPointLoop::run() {
       (convergence.plan.has_value() || convergence.stopWhenDeltaEmpty);
 
   co_await finalize();
-}
-
-folly::coro::Task<void> FixedPointLoop::awaitWorkers() {
-  // A nested loop got its workers from the enclosing loop, and a top-level
-  // loop that reads no peers needs none.
-  if (workersReady_ || nested_.statePool != nullptr || !node_->readsPeers()) {
-    co_return;
-  }
-  co_await awaitWhileRunning(
-      cancellation_.getToken(),
-      workersComplete_.getSemiFuture(),
-      "the FixedPointSplit naming its workers",
-      owner_->taskId());
-  std::lock_guard<std::mutex> l(splitsMutex_);
-  VELOX_USER_CHECK(
-      splitWorkers_.has_value(),
-      "Missing FixedPointSplit for fixed point that reads its peers: {}",
-      node_->id());
-  workers_ = std::move(*splitWorkers_);
-  // Stages that run on every worker or on worker 0 give the loop no width,
-  // so the number of workers is checked only against one it has, or against 1
-  // when worker 0 alone stands for every worker.
-  if (numWorkers_ > 1 || node_->requiresSingleWorker()) {
-    VELOX_USER_CHECK_EQ(
-        workers_.size(),
-        numWorkers_,
-        "Wrong number of workers in FixedPointSplit: {}",
-        node_->id());
-  }
-  VELOX_USER_CHECK_LT(
-      workerIndex_,
-      workers_.size(),
-      "Worker destination out of range of the workers the FixedPointSplit "
-      "names: {}",
-      node_->id());
-  workersReady_ = true;
 }
 
 folly::coro::Task<void> FixedPointLoop::initialize() {
@@ -845,15 +780,13 @@ void FixedPointLoop::routeSplits(
   }
 }
 
-NestedFixedPoint FixedPointLoop::subTaskNesting(
-    int32_t iteration,
-    std::vector<std::string> workers) {
+NestedFixedPoint FixedPointLoop::subTaskNesting(int32_t iteration) {
   return NestedFixedPoint{
       .state = state_,
       .statePool = state_->pool(),
       .ownerDeletionLatch = ownerDeletionLatch_,
       .uniqueRowIdPool = owner_->uniqueRowIdPool(),
-      .workers = std::move(workers),
+      .readsPeers = readsPeers_,
       .nesting = nesting_,
       .iteration = iteration,
   };
@@ -883,19 +816,20 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::drainPlan(
 namespace {
 
 // Creates a sub-task of 'owner': it runs on the owner's destination, query
-// context, task unique id and output transport options, and 'nested' names
-// the loop it belongs to.
+// context and task unique id, writes its output, if any, with
+// 'outputTransportOptions', and 'nested' names the loop it belongs to.
 exec::TaskPtr createSubTask(
     const exec::Task& owner,
     const std::string& taskId,
     const core::PlanNodePtr& plan,
+    std::string outputTransportOptions,
     exec::Task::ExecutionMode mode,
     exec::ConsumerSupplier consumerSupplier,
     const FixedPointOptions& options,
     const NestedFixedPoint& nested) {
   core::PlanFragment fragment{plan};
   fragment.taskUniqueId = owner.planFragment().taskUniqueId;
-  fragment.outputTransportOptions = owner.planFragment().outputTransportOptions;
+  fragment.outputTransportOptions = std::move(outputTransportOptions);
   return exec::Task::create(
       taskId,
       std::move(fragment),
@@ -918,11 +852,6 @@ folly::coro::Task<void> FixedPointLoop::consumePlan(
     int32_t iteration,
     uint32_t maxDrivers,
     exec::ConsumerSupplier consumerSupplier) {
-  // A loop nested in the plan runs on this loop's workers.
-  if (core::PlanNode::findFirstNode<core::FixedPointNode>(plan.get()) !=
-      nullptr) {
-    co_await awaitWorkers();
-  }
   // A serial task is drained on this thread, through one consumer.  In
   // parallel, the supplier gives each output driver its own consumer, called on
   // that driver's thread.
@@ -934,10 +863,11 @@ folly::coro::Task<void> FixedPointLoop::consumePlan(
       *owner_,
       subTaskId(),
       plan,
+      /*outputTransportOptions=*/"",
       executionMode_,
       serial ? exec::ConsumerSupplier{} : consumerSupplier,
       options_,
-      subTaskNesting(iteration, workers_));
+      subTaskNesting(iteration));
   if (serial) {
     SCOPE_FAIL {
       abortAndWait({task});
@@ -1029,17 +959,18 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
   const auto& stages = plan.stages();
   const auto root = static_cast<size_t>(&plan.root() - stages.data());
 
-  // A stage runs on the first numTasks() of the workers.  A loop that reads no
-  // peers has a single stage, which runs on every task as its own loop.
-  const auto numWorkers = static_cast<int32_t>(workers_.size());
-  auto numTasks = [&](const core::Stage& stage) {
-    return stage.numTasks(numWorkers);
+  // A kSource stage runs on every worker, and any other stage on its first
+  // numTasks() workers.  A loop that reads no peers has a single stage, which
+  // runs on every task as its own loop.
+  auto runs = [&](const core::Stage& stage) {
+    return !readsPeers_ || stage.type == core::StageType::kSource ||
+        workerIndex_ < stage.numTasks(/*numSourceTasks=*/1);
   };
   // The stages this worker runs, by index in 'stages', the root last.
   std::vector<size_t> local;
   bool runsRoot{false};
   for (size_t p = 0; p < stages.size(); ++p) {
-    if (!workers_.empty() && workerIndex_ >= numTasks(stages[p])) {
+    if (!runs(stages[p])) {
       continue;
     }
     if (p == root) {
@@ -1058,10 +989,38 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
   std::vector<RowVectorPtr> output;
   std::mutex outputMutex;
 
+  // The producers this worker runs: every stage but the root, which writes the
+  // output state entry.  The application names each one's task id and where it
+  // writes.
+  std::vector<int32_t> producerIds;
+  for (const auto p : local) {
+    if (p != root) {
+      producerIds.push_back(stages[p].id);
+    }
+  }
+  folly::F14FastMap<int32_t, FixedPointOptions::Producer> producers;
+  if (!producerIds.empty()) {
+    producers = co_await awaitWhileRunning(
+        cancellation_.getToken(),
+        options_.prepareStep(
+            address(workerIndex_),
+            iteration,
+            plan,
+            producerIds,
+            cancellation_.getToken()),
+        "the producers of its step",
+        owner_->taskId());
+    for (const auto id : producerIds) {
+      VELOX_CHECK(
+          producers.contains(id),
+          "FixedPointOptions::prepareStep returned no producer for stage: {}",
+          id);
+    }
+  }
+
   // This worker creates one sub-task per stage it runs, each inheriting its
   // destination so StateSource resolves this worker's state and each Exchange
-  // pulls this worker's partition.  Each producer is created under the task id
-  // from producerTaskId(), which the peers' producerSplits() calls reach.
+  // pulls this worker's partition.
   std::vector<exec::TaskPtr> tasks;
   tasks.reserve(local.size());
   // Stops waiting for splits once the iteration's tasks have finished: a
@@ -1091,19 +1050,18 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
       auto subOptions = options_;
       // A loop nested in this plan runs its iterations within the plan's share.
       subOptions.iterationMaxDrivers = planDrivers[k];
-      // A loop nested in this plan runs on the workers that run the plan.
-      auto nesting = subTaskNesting(
-          iteration,
-          workers_.empty()
-              ? workers_
-              : std::vector<std::string>(
-                    workers_.begin(), workers_.begin() + numTasks(stages[p])));
+      auto nesting = subTaskNesting(iteration);
       // The stages are joined only by shuffle, so the root has no peer
       // reading its output and its sub-task is internal.
-      const auto createId = p == root
-          ? subTaskId()
-          : options_.producerTaskId(
-                {address(workerIndex_), iteration, stagePlan->id()});
+      std::string createId;
+      std::string outputTransportOptions;
+      if (p == root) {
+        createId = subTaskId();
+      } else {
+        const auto& producer = producers.at(stages[p].id);
+        createId = producer.taskId;
+        outputTransportOptions = producer.outputTransportOptions;
+      }
       // The root produces the rows written back to the output state entry;
       // collect them through a consumer.  Every other stage shuffles to its
       // reader via PartitionedOutput and needs no consumer.
@@ -1126,6 +1084,7 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
           *owner_,
           createId,
           stagePlan,
+          std::move(outputTransportOptions),
           exec::Task::ExecutionMode::kParallel,
           std::move(consumerSupplier),
           subOptions,
@@ -1135,44 +1094,62 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
     // Starts the sub-task running local stage 'k', on the drivers the budget
     // gives it.  Captures by value: a consumer starts from a split's callback.
     auto starter = [&](size_t k) {
-      return [task = tasks[k],
-              drivers = planDrivers[k],
-              producer = local[k] != root,
-              stagePlan = stages[local[k]].plan,
-              numConsumerTasks = local[k] != root
-                  ? numTasks(*plan.consumer(stages[local[k]].id))
-                  : 0]() {
+      return [task = tasks[k], drivers = planDrivers[k]]() {
         task->start(drivers);
-        if (producer) {
-          ExchangeWiring::updateOutputBuffers(
-              *task, *stagePlan, numConsumerTasks);
-        }
       };
     };
 
-    // A consumer reads its partition of the stage it reads on every worker
-    // that runs it, through the splits producerSplits() resolves to, and
-    // starts when the first arrives, so it takes drivers only once it has
-    // something to read.  A stage that reads no Exchange starts now.
-    // A failure to get a stage's splits fails its task.
+    // Reports each producer once it finishes, so an application can publish
+    // its committed output to the peers' consumers before this worker's
+    // iteration ends.  A report that fails fails the loop's task, which ends
+    // the loop.  The report can outlive the loop, so it holds the loop's task
+    // weakly; it holds the producer's sub-task to read its final state.
+    if (options_.producerFinished) {
+      for (size_t k = 0; k < tasks.size(); ++k) {
+        if (local[k] == root) {
+          continue;
+        }
+        tasks[k]
+            ->taskCompletionFuture()
+            .via(folly::getKeepAliveToken(options_.orchestrationExecutor))
+            .thenValue([producerFinished = options_.producerFinished,
+                        task = tasks[k],
+                        producer =
+                            FixedPointOptions::ProducerAddress{
+                                address(workerIndex_),
+                                iteration,
+                                stages[local[k]].plan->id()}](auto&&) {
+              if (task->state() == exec::TaskState::kFinished) {
+                producerFinished(producer);
+              }
+            })
+            .thenError(
+                [owner = std::weak_ptr<exec::Task>(owner_->shared_from_this())](
+                    const folly::exception_wrapper& error) {
+                  if (auto task = owner.lock()) {
+                    task->setError(error.to_exception_ptr());
+                  }
+                });
+      }
+    }
+
+    // A consumer reads its partition of each stage it reads through the
+    // splits inputSplits() resolves to, and starts when the first arrives, so
+    // it takes drivers only once it has something to read.  A stage that
+    // reads no Exchange starts now.  A failure to get a stage's splits fails
+    // its task.
     for (size_t k = 0; k < tasks.size(); ++k) {
       ExchangeWiring::addInputSplits(
           tasks[k],
           stages[local[k]],
           [&](int32_t producerStageId) {
-            return numTasks(plan.stage(producerStageId));
-          },
-          [&](int32_t producerStageId, int32_t producer) {
-            const auto& producerOutput =
-                *plan.stage(producerStageId)
-                     .plan->as<core::PartitionedOutputNode>();
             return options_
-                .producerSplits(
-                    {address(producer), iteration, producerOutput.id()},
-                    producerOutput,
-                    workerIndex_,
+                .inputSplits(
+                    address(workerIndex_),
+                    iteration,
+                    plan.stage(producerStageId),
                     splitsToken)
-                .deferValue([](FixedPointOptions::ProducerSplits&& splits) {
+                .deferValue([](FixedPointOptions::InputSplits&& splits) {
                   return std::vector<exec::Split>(
                       std::make_move_iterator(splits.begin()),
                       std::make_move_iterator(splits.end()));
@@ -1446,7 +1423,7 @@ void FixedPointLoop::addSubTaskStats(
 
 FixedPointOptions::LoopAddress FixedPointLoop::address(
     int32_t destination) const {
-  return FixedPointOptions::LoopAddress{workers_.at(destination), nesting_};
+  return FixedPointOptions::LoopAddress{destination, nesting_};
 }
 
 std::string FixedPointLoop::subTaskId() {

@@ -506,32 +506,38 @@ class FixedPointNode : public PlanNode {
     return outputOnWorkerZero_;
   }
 
-  /// A fixed point is a split source when the coordinator must assign it
-  /// splits: the body shuffles (it has more than one stage, so the
-  /// coordinator names peer workers), or an initial plan reads from a split
-  /// source (a TableScan's file splits, or an Exchange's upstream task).  A
-  /// fully local fixed point needs no splits.
+  /// True when an initial plan reads splits: a TableScan's file splits or an
+  /// Exchange's remote splits.  The application addresses each split to the
+  /// node that reads it.
   bool requiresSplits() const override;
 
   /// True when the body or the convergence shuffles, or a loop nested in
-  /// an initial plan reads its peers, so every worker reads its peers' output:
-  /// the application names the workers with a FixedPointSplit (see
-  /// velox/exec/fixedpoint/FixedPointSplit.h).
+  /// an initial plan reads its peers, so every worker reads its peers' output
+  /// through the hooks of velox/exec/fixedpoint/FixedPointOptions.h.
   bool readsPeers() const;
 
   /// Number of workers this fixed point runs as: the most tasks any kFixed
   /// stage of the body or the convergence runs, or any fixed point nested
   /// in their plans.  1 when there is none.  Stages that run on every
   /// worker or on worker 0 leave this at 1, yet the loop may read every peer
-  /// (see readsPeers()) and runs on as many workers as the coordinator names,
-  /// unless requiresSingleWorker().
+  /// (see readsPeers()) and runs on as many workers as the application
+  /// creates, unless requiresSingleWorker().
   int32_t numWorkers() const;
+
+  /// Returns the number of workers the fixed point at 'nesting' runs on when
+  /// this one runs on 'numWorkers'.  'nesting' holds the ids of the nested
+  /// FixedPointNodes from this one down, outermost first, and is empty for this
+  /// one.  A fixed point nested in an initial plan runs on every worker of the
+  /// one enclosing it; one nested in a stage, on the workers that run the stage
+  /// (see Stage::numTasks()).
+  int32_t numWorkersAt(
+      const std::vector<PlanNodeId>& nesting,
+      int32_t numWorkers) const;
 
   /// True when worker 0 alone runs a stage that must run on every worker:
   /// the root, which writes each worker's state, or a stage that reads
   /// state (see body()).  Validation accepts that only when numWorkers()
-  /// is 1, and the loop then refuses a FixedPointSplit that names more than
-  /// one worker.
+  /// is 1, and the loop then refuses a worker other than worker 0.
   bool requiresSingleWorker() const;
 
   folly::dynamic serialize() const override;

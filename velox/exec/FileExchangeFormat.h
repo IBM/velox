@@ -19,13 +19,15 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <folly/lang/Bits.h>
 
 namespace facebook::velox::exec::file_exchange {
 
-/// Identifies one committed partition file in backend-private exchange
-/// metadata.
+/// One partition file a sink committed. Its serialized form is the commit
+/// record the sink reports, which no consumer reads: FileExchange::finish
+/// turns a partition's records into ExchangeSplits.
 struct ExchangeOutputFile {
   std::string path;
   uint64_t size;
@@ -36,6 +38,19 @@ struct ExchangeOutputFile {
   static bool serialized(std::string_view value);
 
   static ExchangeOutputFile deserialize(std::string_view value);
+};
+
+/// The files one consumer split reads, in order. Its serialized form is the
+/// task id of a RemoteConnectorSplit that FileExchangeSource claims.
+struct ExchangeSplit {
+  /// Non-empty.
+  std::vector<ExchangeOutputFile> files;
+
+  std::string serialize() const;
+
+  static bool serialized(std::string_view value);
+
+  static ExchangeSplit deserialize(std::string_view value);
 };
 
 // Each page is a big-endian payload size followed by that many payload bytes.

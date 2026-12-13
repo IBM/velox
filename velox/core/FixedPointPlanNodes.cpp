@@ -35,9 +35,8 @@ const PlanNode* primaryLeaf(const PlanNode* node) {
   return node;
 }
 
-// Returns true if 'node' or any of its sources requires splits (e.g. a
-// TableScan or an Exchange) -- i.e. the coordinator must assign it source
-// splits.
+// Returns true if 'node' or any of its sources reads splits, such as a
+// TableScan or an Exchange.
 bool containsSplitSource(const PlanNodePtr& node) {
   if (node == nullptr) {
     return false;
@@ -252,8 +251,7 @@ void FixedPointNode::addDetails(std::stringstream& stream) const {
 namespace {
 
 // The width a nested FixedPointNode shuffles across, or 1 when 'node' nests
-// none.  Split requirements are a separate question, answered by
-// containsSplitSource.
+// none.
 int32_t nestedWorkers(const PlanNodePtr& node) {
   if (node == nullptr) {
     return 1;
@@ -284,24 +282,15 @@ bool nestedReadsPeers(const PlanNodePtr& node) {
   return false;
 }
 
-// Whether 'plan' makes the fixed point need coordinator-assigned peer splits:
-// it shuffles, which takes more than one stage, or any of its plans contains a
-// node that consumes splits.  Without this a shuffling fixed point would report
-// requiresSplits()==false and deadlock waiting for peers that were never named.
-bool stagesRequireSplits(const MultiStagePlan& plan) {
-  if (plan.stages().size() > 1) {
-    return true;
-  }
-  // containsSplitSource reports any node needing coordinator-assigned splits:
-  // a TableScan anywhere, including a join build side, and a nested
-  // FixedPointNode -- whose requiresSplits() it reaches, and which gets its
-  // peers only from the enclosing loop.
-  for (const auto& stage : plan.stages()) {
-    if (containsSplitSource(stage.plan)) {
-      return true;
-    }
-  }
-  return false;
+// Whether 'plan' makes the fixed point read its peers: it shuffles, which takes
+// more than one stage, or a stage hosts a fixed point that reads its peers,
+// which runs on this loop's workers.
+bool stagesReadPeers(const MultiStagePlan& plan) {
+  return plan.stages().size() > 1 ||
+      std::any_of(
+             plan.stages().begin(), plan.stages().end(), [](const auto& stage) {
+               return nestedReadsPeers(stage.plan);
+             });
 }
 
 // Whether 'stage' runs on every worker of a fixed point that runs as
@@ -358,13 +347,53 @@ int32_t FixedPointNode::numWorkers() const {
   if (convergenceConfig_.plan.has_value()) {
     workers = std::max(workers, widestStage(*convergenceConfig_.plan));
   }
-  // An initial plan can host a nested loop too, and requiresSplits() already
-  // counts it; leaving it out here would ask the coordinator for peers whose
-  // width nothing validated.
+  // A loop nested in an initial plan runs on this loop's workers, so its width
+  // counts too.
   for (const auto& declaration : stateDeclarations_) {
     workers = std::max(workers, nestedWorkers(declaration->initialPlan()));
   }
   return workers;
+}
+
+int32_t FixedPointNode::numWorkersAt(
+    const std::vector<PlanNodeId>& nesting,
+    int32_t numWorkers) const {
+  // Finds 'id' in a stage of 'plan', and narrows 'numWorkers' to the stage's.
+  auto findInStages = [&](const MultiStagePlan& plan,
+                          const PlanNodeId& id) -> const PlanNode* {
+    for (const auto& stage : plan.stages()) {
+      if (const auto* found = PlanNode::findNodeById(stage.plan.get(), id)) {
+        numWorkers = stage.numTasks(numWorkers);
+        return found;
+      }
+    }
+    return nullptr;
+  };
+  const FixedPointNode* loop = this;
+  for (const auto& id : nesting) {
+    const PlanNode* nested{nullptr};
+    for (const auto& declaration : loop->stateDeclarations()) {
+      if (declaration->initialPlan() != nullptr) {
+        nested = PlanNode::findNodeById(declaration->initialPlan().get(), id);
+        if (nested != nullptr) {
+          break;
+        }
+      }
+    }
+    if (nested == nullptr) {
+      nested = findInStages(loop->body(), id);
+    }
+    if (nested == nullptr && loop->convergenceConfig().plan.has_value()) {
+      nested = findInStages(*loop->convergenceConfig().plan, id);
+    }
+    VELOX_USER_CHECK(
+        nested != nullptr && nested->is<FixedPointNode>(),
+        "No fixed point {} nested in {}",
+        id,
+        loop->id());
+    loop = nested->as<FixedPointNode>();
+  }
+  return numWorkers;
 }
 
 void FixedPointNode::accept(
@@ -465,9 +494,9 @@ bool FixedPointNode::readsPeers() const {
   // convergence that reduces across workers needs peers just as a shuffling
   // body does.  A loop nested in an initial plan runs on this loop's workers
   // too.
-  if (stagesRequireSplits(body_) ||
+  if (stagesReadPeers(body_) ||
       (convergenceConfig_.plan.has_value() &&
-       stagesRequireSplits(*convergenceConfig_.plan))) {
+       stagesReadPeers(*convergenceConfig_.plan))) {
     return true;
   }
   for (const auto& declaration : stateDeclarations_) {
@@ -479,9 +508,6 @@ bool FixedPointNode::readsPeers() const {
 }
 
 bool FixedPointNode::requiresSplits() const {
-  if (readsPeers()) {
-    return true;
-  }
   for (const auto& declaration : stateDeclarations_) {
     if (containsSplitSource(declaration->initialPlan())) {
       return true;
@@ -497,8 +523,9 @@ namespace {
 //   stage that names it.
 // - An index lookup reads splits for its lookup side only if the connector
 //   asks for them.
-// - A nested FixedPointNode gets its peers from this loop, but nothing feeds
-//   its initial plans.  It validates its own per-iteration plans.
+// - A nested FixedPointNode reads splits through its initial plans, so the
+//   search covers those; the nested node validates its own per-iteration
+//   plans.
 const PlanNode* findSplitSource(const PlanNode* node) {
   if (node->is<ExchangeNode>()) {
     return nullptr;

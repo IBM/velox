@@ -22,6 +22,7 @@
 #include <folly/hash/Checksum.h>
 #include <folly/json/json.h>
 #include <folly/testing/TestUtil.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/Exceptions.h"
@@ -30,6 +31,7 @@
 #include "velox/common/file/tests/FaultyFileSystem.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/Exchange.h"
+#include "velox/exec/FileExchange.h"
 #include "velox/exec/FileExchangeFormat.h"
 #include "velox/exec/FileExchangeSink.h"
 #include "velox/exec/FileExchangeSource.h"
@@ -51,7 +53,15 @@ class FileExchangeTest : public testing::Test {
     temporaryDirectory_ =
         std::make_unique<folly::test::TemporaryDirectory>("file_exchange_test");
     rootDirectory_ = temporaryDirectory_->path().string();
+    exchange_ = std::make_unique<FileExchange>(
+        rootDirectory_, /*numPartitions=*/2, /*sorted=*/false);
     pool_ = memory::memoryManager()->addRootPool("file_exchange_test");
+  }
+
+  // Finishes the exchange, whose only commit is 'commit', and returns the
+  // split that reads its partition 0.
+  std::string finishOne(const CommittedExchangeOutput& commit) {
+    return exchange_->finish({commit}).at(0).at(0);
   }
 
   static std::string pageData(const SerializedPageBase& page) {
@@ -82,16 +92,18 @@ class FileExchangeTest : public testing::Test {
   static std::string fileLocation(
       std::string_view path,
       std::string_view contents) {
-    const file_exchange::ExchangeOutputFile outputFile{
-        .path = std::string{path},
-        .size = contents.size(),
-        .checksum = checksum(contents),
-    };
-    return outputFile.serialize();
+    return file_exchange::ExchangeSplit{{{
+                                            .path = std::string{path},
+                                            .size = contents.size(),
+                                            .checksum = checksum(contents),
+                                        }}}
+        .serialize();
   }
 
   std::unique_ptr<folly::test::TemporaryDirectory> temporaryDirectory_;
   std::string rootDirectory_;
+  // The exchange at 'rootDirectory_'.
+  std::unique_ptr<FileExchange> exchange_;
   std::shared_ptr<memory::MemoryPool> pool_;
 };
 
@@ -118,7 +130,7 @@ TEST_F(FileExchangeTest, multiplePagesShareOnePartitionFile) {
   }
   queue->noMoreSources();
 
-  FileExchangeSource source(output.locations.at(0), 0, queue, pool_.get());
+  FileExchangeSource source(finishOne(output), 0, queue, pool_.get());
   const auto response =
       source.request(std::numeric_limits<uint32_t>::max(), {}).get();
   EXPECT_TRUE(response.atEnd);
@@ -161,8 +173,10 @@ TEST_F(FileExchangeTest, taskIdWithPathSeparators) {
   EXPECT_TRUE(std::filesystem::exists(expectedPath));
 }
 
-// A sink writes under the root its transport options name, in a directory
-// named after its PartitionedOutput's plan node id.
+// A sink writes under the live exchange its transport options name, in a
+// directory named after its PartitionedOutput's plan node id. It fails to be
+// created for an exchange that is not live, and to commit once its exchange
+// is closed. Only the owner creates an exchange, once.
 TEST_F(FileExchangeTest, create) {
   const auto plan = exec::test::PlanBuilder()
                         .tableScan(ROW("a", BIGINT()))
@@ -173,7 +187,7 @@ TEST_F(FileExchangeTest, create) {
       *output,
       output->numPartitions(),
       "task",
-      folly::toJson(folly::dynamic::object("rootDir", rootDirectory_)),
+      exchange_->outputOptions(),
       pool_.get());
   sink->append(0, "page");
 
@@ -187,6 +201,107 @@ TEST_F(FileExchangeTest, create) {
       FileExchangeSink::create(
           *output, output->numPartitions(), "task", "", pool_.get()),
       "File exchange sink transport options must name a root directory");
+
+  VELOX_ASSERT_THROW(
+      FileExchange(rootDirectory_, /*numPartitions=*/2, /*sorted=*/false),
+      "File exchange must have one owner");
+
+  const auto notLive = fmt::format("{}/not-live", rootDirectory_);
+  VELOX_ASSERT_THROW(
+      FileExchangeSink::create(
+          *output,
+          output->numPartitions(),
+          "task",
+          folly::toJson(folly::dynamic::object("rootDir", notLive)),
+          pool_.get()),
+      "File exchange sink must write into a live exchange");
+
+  auto closing = FileExchangeSink::create(
+      *output,
+      output->numPartitions(),
+      "closing",
+      exchange_->outputOptions(),
+      pool_.get());
+  closing->append(0, "page");
+  exchange_->close();
+  VELOX_ASSERT_THROW(
+      closing->finish(), "File exchange sink must commit into a live exchange");
+  VELOX_ASSERT_THROW(
+      FileExchangeSink::create(
+          *output,
+          output->numPartitions(),
+          "task",
+          folly::toJson(folly::dynamic::object("rootDir", rootDirectory_)),
+          pool_.get()),
+      "File exchange sink must write into a live exchange");
+}
+
+// finish() makes a sink's commit records readable: it turns each partition's
+// records into splits of up to two files, which a source reads in order, or of
+// one file each for a sorted exchange. finish() ends writes and runs once, and
+// rejects a commit to a partition the exchange doesn't have.
+TEST_F(FileExchangeTest, finish) {
+  std::vector<CommittedExchangeOutput> commits;
+  for (const auto* task : {"t0", "t1", "t2"}) {
+    FileExchangeSink sink(rootDirectory_, "exchange", task, 1);
+    sink.append(0, fmt::format("page of {}", task));
+    commits.push_back(sink.finish());
+  }
+
+  auto queue = std::make_shared<ExchangeQueue>(1, 0);
+  FileExchangeSourceFactory factory;
+  EXPECT_EQ(
+      factory(commits[0].locations.at(0), 0, queue, pool_.get()), nullptr);
+
+  VELOX_ASSERT_THROW(
+      exchange_->finish({{{{2, commits[0].locations.at(0)}}}}), "(2 vs. 2)");
+
+  FileExchangeSink late(rootDirectory_, "exchange", "late", 1);
+  late.append(0, "page of late");
+  const auto partitions = exchange_->finish(commits);
+  ASSERT_EQ(partitions.size(), 2);
+  EXPECT_THAT(partitions[1], testing::IsEmpty());
+  const auto& splits = partitions[0];
+  ASSERT_EQ(splits.size(), 2);
+  VELOX_ASSERT_THROW(
+      late.finish(), "File exchange sink must commit into a live exchange");
+  VELOX_ASSERT_THROW(
+      exchange_->finish(commits), "File exchange must be live to finish");
+
+  // A sorted exchange keeps each producer's file a split of its own.
+  FileExchange sorted(
+      fmt::format("{}/sorted", rootDirectory_),
+      /*numPartitions=*/1,
+      /*sorted=*/true);
+  EXPECT_EQ(sorted.finish(commits).at(0).size(), 3);
+
+  {
+    std::lock_guard<std::mutex> lock(queue->mutex());
+    queue->addSourceLocked();
+  }
+  queue->noMoreSources();
+  auto source = factory(splits[0], 0, queue, pool_.get());
+  ASSERT_NE(source, nullptr);
+  EXPECT_TRUE(
+      source->request(std::numeric_limits<uint32_t>::max(), {}).get().atEnd);
+
+  bool atEnd = false;
+  ContinueFuture future;
+  auto stalePromise = ContinuePromise::makeEmpty();
+  std::vector<std::unique_ptr<SerializedPageBase>> pages;
+  {
+    std::lock_guard<std::mutex> lock(queue->mutex());
+    pages = queue->dequeueLocked(
+        0,
+        std::numeric_limits<uint32_t>::max(),
+        &atEnd,
+        &future,
+        &stalePromise);
+  }
+  ASSERT_TRUE(atEnd);
+  ASSERT_EQ(pages.size(), 2);
+  EXPECT_EQ(pageData(*pages[0]), "page of t0");
+  EXPECT_EQ(pageData(*pages[1]), "page of t1");
 }
 
 TEST_F(FileExchangeTest, exchangeOutputFileRoundTrip) {
@@ -242,7 +357,7 @@ TEST_F(FileExchangeTest, usesRegisteredFileSystemForStoragePath) {
   }
   queue->noMoreSources();
 
-  FileExchangeSource source(output.locations.at(0), 0, queue, pool_.get());
+  FileExchangeSource source(finishOne(output), 0, queue, pool_.get());
   const auto response =
       source.request(std::numeric_limits<uint32_t>::max(), {}).get();
   EXPECT_TRUE(response.atEnd);
@@ -283,7 +398,7 @@ TEST_F(FileExchangeTest, chainedPageIsOnePage) {
   }
   queue->noMoreSources();
 
-  FileExchangeSource source(output.locations.at(0), 0, queue, pool_.get());
+  FileExchangeSource source(finishOne(output), 0, queue, pool_.get());
   const auto response =
       source.request(std::numeric_limits<uint32_t>::max(), {}).get();
   EXPECT_TRUE(response.atEnd);
@@ -313,7 +428,7 @@ TEST_F(FileExchangeTest, closePreventsReads) {
   const auto output = sink.finish();
 
   auto queue = std::make_shared<ExchangeQueue>(1, 0);
-  FileExchangeSource source(output.locations.at(0), 0, queue, pool_.get());
+  FileExchangeSource source(finishOne(output), 0, queue, pool_.get());
 
   source.close();
 
@@ -340,7 +455,11 @@ TEST_F(FileExchangeTest, missingFileIsRejected) {
       .size = 0,
       .checksum = 0,
   };
-  FileExchangeSource source(outputFile.serialize(), 0, queue, pool_.get());
+  FileExchangeSource source(
+      file_exchange::ExchangeSplit{{outputFile}}.serialize(),
+      0,
+      queue,
+      pool_.get());
 
   EXPECT_THROW(
       source.request(std::numeric_limits<uint32_t>::max(), {}),
@@ -363,7 +482,8 @@ TEST_F(FileExchangeTest, queryReadingMissingFileFails) {
   VELOX_ASSERT_THROW(
       exec::test::AssertQueryBuilder(plan)
           .split(Split(
-              std::make_shared<RemoteConnectorSplit>(outputFile.serialize())))
+              std::make_shared<RemoteConnectorSplit>(
+                  file_exchange::ExchangeSplit{{outputFile}}.serialize())))
           .copyResults(resultPool.get()),
       "No such file or directory");
 }
@@ -387,7 +507,7 @@ TEST_F(FileExchangeTest, corruptedFileIsRejected) {
   }
   queue->noMoreSources();
 
-  FileExchangeSource source(output.locations.at(0), 0, queue, pool_.get());
+  FileExchangeSource source(finishOne(output), 0, queue, pool_.get());
   EXPECT_THROW(
       source.request(std::numeric_limits<uint32_t>::max(), {}),
       VeloxRuntimeError);
@@ -406,7 +526,7 @@ TEST_F(FileExchangeTest, incorrectFileSizeIsRejected) {
       .size = contents.size() + 1,
       .checksum = checksum(contents),
   };
-  const auto location = outputFile.serialize();
+  const auto location = file_exchange::ExchangeSplit{{outputFile}}.serialize();
 
   auto queue = std::make_shared<ExchangeQueue>(1, 0);
   {

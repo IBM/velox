@@ -27,14 +27,13 @@
 
 namespace facebook::velox::exec {
 
-/// ExchangeSource that reads from file-based exchange storage.
-///
-/// Used by the existing Velox Exchange operator to read durable exchange
-/// data in fault-tolerant mode. The serialized location identifies one
-/// successful task attempt's paged partition file.
+/// ExchangeSource of the file test transport, which reads the files of one
+/// file_exchange::ExchangeSplit in order, verifying each against its committed
+/// size and checksum.
 class FileExchangeSource : public ExchangeSource {
  public:
-  /// Creates a source for one task/partition paged file.
+  /// Creates a source for the serialized file_exchange::ExchangeSplit
+  /// 'taskId'.
   FileExchangeSource(
       const std::string& taskId,
       int32_t destination,
@@ -68,34 +67,37 @@ class FileExchangeSource : public ExchangeSource {
   }
 
   folly::dynamic toJson() override {
-    return folly::dynamic::object("filePath", filePath_);
+    return folly::dynamic::object("taskId", taskId_);
   }
 
  private:
-  // Opens the paged input file on first request.
+  // Returns the file being read.
+  const file_exchange::ExchangeOutputFile& file() const {
+    return files_.at(fileIndex_);
+  }
+
+  // Opens the current file if it is not open.
   void openFile();
 
-  // Reads the next page, or returns null at end of file.
+  // Reads the next page, or returns null after the last file.
   std::unique_ptr<SerializedPageBase> readPage();
 
   // Enqueues a page and wakes waiting consumers.
   void enqueuePage(std::unique_ptr<SerializedPageBase> page);
 
-  // Verifies the complete file before publishing successful end of stream.
+  // Publishes the end of stream once every file has been read.
   void enqueueEnd();
 
-  // Verifies the completed file against its committed checksum.
+  // Verifies the completed current file against its committed checksum.
   void verifyChecksum() const;
 
-  // Exact path of the task/partition paged file.
-  std::string filePath_;
-  // Committed physical file size in bytes.
-  uint64_t expectedFileSize_{0};
-  // Committed CRC32C of all physical file bytes.
-  uint32_t expectedChecksum_{0};
-  // Number of physical file bytes consumed so far.
+  // The files of the split, read in order.
+  std::vector<file_exchange::ExchangeOutputFile> files_;
+  // The index in 'files_' of the file being read.
+  size_t fileIndex_{0};
+  // Number of physical bytes of the current file consumed so far.
   uint64_t fileBytesRead_{0};
-  // Incremental CRC32C of physical file bytes consumed so far.
+  // Incremental CRC32C of the current file's bytes consumed so far.
   uint32_t fileChecksum_{~0U};
   // Filesystem that owns the input file implementation.
   std::shared_ptr<filesystems::FileSystem> fileSystem_;

@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_local_exchange_source LocalExchangeSource.cpp)
-velox_add_test_headers(velox_local_exchange_source LocalExchangeSource.h)
+add_library(velox_local_exchange_source LocalExchangeSource.cpp LocalFixedPoint.cpp)
+velox_add_test_headers(velox_local_exchange_source LocalExchangeSource.h LocalFixedPoint.h)
 target_link_libraries(velox_local_exchange_source velox_exec velox_test_util fmt::fmt)
 
 add_library(
@@ -25,7 +25,6 @@ add_library(
   FilterToExpression.cpp
   HiveConnectorTestBase.cpp
   IndexLookupJoinTestBase.cpp
-  LocalFixedPoint.cpp
   OperatorTestBase.cpp
   PlanBuilder.cpp
   QueryAssertions.cpp
@@ -52,7 +51,6 @@ velox_add_test_headers(
   HashJoinTestBase.h
   HiveConnectorTestBase.h
   IndexLookupJoinTestBase.h
-  LocalFixedPoint.h
   MergeTestBase.h
   OperatorTestBase.h
   PlanBuilder.h

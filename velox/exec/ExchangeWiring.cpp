@@ -46,10 +46,13 @@ void ExchangeWiring::addInputSplits(
   auto added = addInputSplits(
       task.shared_from_this(),
       consumer,
-      numProducerTasks,
-      [&](int32_t producerStageId, int32_t producer) {
-        return folly::makeSemiFuture(
-            std::vector<Split>{split(producerStageId, producer)});
+      [&](int32_t producerStageId) {
+        std::vector<Split> splits;
+        const auto numProducers = numProducerTasks(producerStageId);
+        for (int32_t producer = 0; producer < numProducers; ++producer) {
+          splits.push_back(split(producerStageId, producer));
+        }
+        return folly::makeSemiFuture(std::move(splits));
       },
       /*start=*/[] {},
       // The splits are ready, so they are added before this returns.
@@ -62,16 +65,15 @@ void ExchangeWiring::addInputSplits(
 folly::SemiFuture<folly::Unit> ExchangeWiring::addInputSplits(
     std::shared_ptr<Task> task,
     const core::Stage& consumer,
-    const std::function<int32_t(int32_t producerStageId)>& numProducerTasks,
-    const std::function<folly::SemiFuture<
-        std::vector<Split>>(int32_t producerStageId, int32_t producer)>& splits,
+    const std::function<
+        folly::SemiFuture<std::vector<Split>>(int32_t producerStageId)>& splits,
     std::function<void()> start,
     folly::Executor::KeepAlive<> executor) {
   if (consumer.inputs.empty()) {
     return folly::makeSemiFutureWith(std::move(start));
   }
 
-  // The splits reaching 'task' from one producer task go to 'exchangeId'.
+  // The splits reaching 'task' from one producer stage go to 'exchangeId'.
   struct Pending {
     core::PlanNodeId exchangeId;
     folly::SemiFuture<std::vector<Split>> splits;
@@ -79,13 +81,10 @@ folly::SemiFuture<folly::Unit> ExchangeWiring::addInputSplits(
   std::vector<Pending> pending;
   folly::F14FastSet<core::PlanNodeId> uniqueExchangeIds;
   for (const auto& input : consumer.inputs) {
-    const auto numProducers = numProducerTasks(input.producerStageId);
-    for (int32_t producer = 0; producer < numProducers; ++producer) {
-      // A 'splits' that throws fails 'task' as a failed future does.
-      pending.push_back({input.exchangeId, folly::makeSemiFutureWith([&] {
-                           return splits(input.producerStageId, producer);
-                         })});
-    }
+    // A 'splits' that throws fails 'task' as a failed future does.
+    pending.push_back({input.exchangeId, folly::makeSemiFutureWith([&] {
+                         return splits(input.producerStageId);
+                       })});
     uniqueExchangeIds.insert(input.exchangeId);
   }
 

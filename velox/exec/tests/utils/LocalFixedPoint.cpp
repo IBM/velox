@@ -19,46 +19,103 @@
 #include <fmt/format.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 
+#include "velox/core/FixedPointPlanNodes.h"
+#include "velox/core/MultiStagePlan.h"
+#include "velox/exec/DefaultOutputBufferManager.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/tests/utils/LocalExchangeSource.h"
 
 namespace facebook::velox::exec::test {
-namespace {
 
-// Returns the "local://" task id of 'producer'.
-std::string producerId(const FixedPointOptions::ProducerAddress& producer) {
+// static
+std::string LocalFixedPoint::producerTaskId(
+    std::string_view workerTaskId,
+    const FixedPointOptions::ProducerAddress& producer) {
   return fmt::format(
-      "local://{}{}.it{}.{}",
-      producer.loop.worker,
-      LocalFixedPoint::nestingSuffix(producer.loop.nesting),
+      "{}{}.it{}.{}",
+      workerTaskId,
+      nestingSuffix(producer.loop.nesting),
       producer.iteration,
       producer.planNodeId);
 }
 
-} // namespace
+// static
+LocalFixedPoint::LoopWorkers LocalFixedPoint::loopWorkers(
+    int32_t numWorkers,
+    core::PlanNodePtr plan) {
+  VELOX_CHECK_NOT_NULL(plan);
+  // A hook asks only for a loop, so the plan has a fixed point then.
+  return [numWorkers,
+          plan = std::move(plan)](const FixedPointOptions::LoopAddress& loop) {
+    const auto* fixedPoint =
+        core::PlanNode::findFirstNode<core::FixedPointNode>(plan.get());
+    VELOX_CHECK_NOT_NULL(fixedPoint, "Plan runs no fixed point");
+    return loop.numWorkers(*fixedPoint, numWorkers);
+  };
+}
+
+// static
+LocalFixedPoint::LoopWorkers LocalFixedPoint::singleWorker() {
+  return [](const FixedPointOptions::LoopAddress& /*loop*/) { return 1; };
+}
+
+// static
+FixedPointOptions LocalFixedPoint::options(
+    LoopWorkers loopWorkers,
+    std::function<std::string(int32_t worker)> workerTaskId) {
+  FixedPointOptions options;
+  options.orchestrationExecutor = orchestrationExecutor();
+  options.prepareStep = [loopWorkers, workerTaskId](
+                            const FixedPointOptions::LoopAddress& self,
+                            int32_t iteration,
+                            const core::MultiStagePlan& plan,
+                            const std::vector<int32_t>& producerStageIds,
+                            const folly::CancellationToken& /*cancel*/) {
+    const auto numLoopWorkers = loopWorkers(self);
+    folly::F14FastMap<int32_t, FixedPointOptions::Producer> producers;
+    for (const auto id : producerStageIds) {
+      const auto& output =
+          *plan.stage(id).plan->as<core::PartitionedOutputNode>();
+      producers[id] = {
+          .taskId = producerTaskId(
+              workerTaskId(self.worker), {self, iteration, output.id()}),
+          .outputTransportOptions =
+              DefaultOutputBufferManager::transportOptions(
+                  output, plan.consumer(id)->numTasks(numLoopWorkers)),
+      };
+    }
+    return folly::makeSemiFuture(std::move(producers));
+  };
+  options.inputSplits = [loopWorkers, workerTaskId](
+                            const FixedPointOptions::LoopAddress& self,
+                            int32_t iteration,
+                            const core::Stage& producer,
+                            const folly::CancellationToken& /*cancel*/) {
+    FixedPointOptions::InputSplits splits;
+    const auto numProducers = producer.numTasks(loopWorkers(self));
+    for (int32_t worker = 0; worker < numProducers; ++worker) {
+      const auto parent = workerTaskId(worker);
+      splits.push_back(
+          std::make_shared<RemoteConnectorSplit>(
+              LocalExchangeSource::subTaskLocation(
+                  producerTaskId(
+                      parent,
+                      {{worker, self.nesting}, iteration, producer.plan->id()}),
+                  parent)));
+    }
+    return folly::makeSemiFuture(std::move(splits));
+  };
+  options.subTaskId = [](const std::string& workerTaskId, int64_t counter) {
+    return fmt::format("{}.sub{}", workerTaskId, counter);
+  };
+  return options;
+}
 
 // static
 const FixedPointOptions& LocalFixedPoint::options() {
-  static const FixedPointOptions kOptions = [] {
-    FixedPointOptions options;
-    options.orchestrationExecutor = orchestrationExecutor();
-    options.producerTaskId = producerId;
-    options.producerSplits =
-        [](const FixedPointOptions::ProducerAddress& producer,
-           const core::PartitionedOutputNode& /*output*/,
-           int32_t /*consumer*/,
-           const folly::CancellationToken& /*cancel*/) {
-          return folly::makeSemiFuture(
-              FixedPointOptions::ProducerSplits{
-                  std::make_shared<RemoteConnectorSplit>(
-                      LocalExchangeSource::subTaskLocation(
-                          producerId(producer), producer.loop.worker))});
-        };
-    options.subTaskId = [](const std::string& workerTaskId, int64_t counter) {
-      return fmt::format("{}.sub{}", workerTaskId, counter);
-    };
-    return options;
-  }();
+  static const FixedPointOptions kOptions = options(
+      singleWorker(),
+      [](int32_t worker) { return fmt::format("local://w{}", worker); });
   return kOptions;
 }
 

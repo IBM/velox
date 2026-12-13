@@ -26,11 +26,14 @@
 
 namespace facebook::velox::exec {
 
-/// Writes one task attempt's partitioned output to durable files.
+/// Writes one task attempt's partitioned output to files of the file test
+/// transport, and reports a commit record per non-empty partition (see
+/// FileExchange).
 class FileExchangeSink final : public ExchangeSink {
  public:
   /// Creates a sink that writes under the 'rootDir' that 'transportOptions'
-  /// name, in a directory named after the output's plan node id. Matches
+  /// name, in a directory named after the output's plan node id. 'rootDir'
+  /// must be a live exchange (see FileExchange::create). Matches
   /// ExchangeSink::Factory.
   static std::shared_ptr<ExchangeSink> create(
       const core::PartitionedOutputNode& output,
@@ -54,6 +57,7 @@ class FileExchangeSink final : public ExchangeSink {
   void append(int32_t partition, std::unique_ptr<folly::IOBuf> page) override;
 
   /// Closes all partition files and returns non-empty committed locations.
+  /// Fails when the exchange is no longer live.
   CommittedExchangeOutput finish() override;
 
   /// Closes all open partition files without committing output.

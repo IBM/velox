@@ -62,12 +62,13 @@ class ExchangeWiring {
   /// Same as above, but the splits arrive asynchronously, for producers whose
   /// output can be read only later, e.g. once committed to durable storage.
   ///
-  /// For each producer task, 'splits' returns a future of the splits through
-  /// which 'task' reads it.  The future resolves once they can be read, and
-  /// may resolve with none.
+  /// For each exchange 'consumer' reads, 'splits' returns a future of the
+  /// splits through which 'task' reads its partition of the producer stage's
+  /// output: of every task of that stage, and not necessarily one per task.
+  /// The future resolves once they can be read, and may resolve with none.
   ///
   /// Calls 'start' as soon as 'task' can run: when the first split arrives;
-  /// if no producer has splits for 'task', once every future has resolved;
+  /// if no exchange has splits for 'task', once every future has resolved;
   /// at once if 'consumer' reads no exchange.  Adds the splits and calls
   /// 'start' on 'executor', not on the thread that resolves a future.
   ///
@@ -76,10 +77,8 @@ class ExchangeWiring {
   static folly::SemiFuture<folly::Unit> addInputSplits(
       std::shared_ptr<Task> task,
       const core::Stage& consumer,
-      const std::function<int32_t(int32_t producerStageId)>& numProducerTasks,
       const std::function<folly::SemiFuture<std::vector<Split>>(
-          int32_t producerStageId,
-          int32_t producer)>& splits,
+          int32_t producerStageId)>& splits,
       std::function<void()> start,
       folly::Executor::KeepAlive<> executor);
 };

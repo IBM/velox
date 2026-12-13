@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <folly/String.h>
 #include <folly/Synchronized.h>
 #include <folly/container/F14Map.h>
 #include <folly/coro/Sleep.h>
@@ -44,6 +45,7 @@
 #include "velox/exec/Cursor.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/ExchangeTransportRegistry.h"
+#include "velox/exec/FileExchange.h"
 #include "velox/exec/FileExchangeFormat.h"
 #include "velox/exec/FileExchangeSink.h"
 #include "velox/exec/FileExchangeSource.h"
@@ -58,7 +60,6 @@
 #include "velox/exec/Split.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/fixedpoint/FixedPointLoop.h"
-#include "velox/exec/fixedpoint/FixedPointSplit.h"
 #include "velox/exec/fixedpoint/FixedPointStatNames.h"
 #include "velox/exec/fixedpoint/FixedPointVerdicts.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -181,6 +182,106 @@ enum class Shuffle {
   kMaterialized,
 };
 
+// The file exchanges of a test's materialized shuffles. Stands in for the
+// coordinator, which owns each exchange as a shuffle service requires: it
+// creates the exchange and hands its output transport options to every
+// producer, then collects every producer's commit, finishes the exchange and
+// hands each consumer its partition's splits. Callers name an exchange by its
+// directory.
+class MaterializedExchanges {
+ public:
+  // Returns the output transport options of the exchange at 'directory', which
+  // the first call creates.
+  std::string outputOptions(
+      const std::string& directory,
+      int32_t numPartitions) {
+    auto locked = exchanges_.wlock();
+    auto& owned = (*locked)[directory];
+    if (!owned.exchange) {
+      owned.exchange = std::make_unique<FileExchange>(
+          directory, numPartitions, /*sorted=*/false);
+    }
+    return owned.exchange->outputOptions();
+  }
+
+  // Returns the splits of 'partition' of the exchange at 'directory', which
+  // the first call finishes with 'commits'.
+  std::vector<std::string> finish(
+      const std::string& directory,
+      const std::vector<CommittedExchangeOutput>& commits,
+      int32_t partition) {
+    auto locked = exchanges_.wlock();
+    auto& owned = locked->at(directory);
+    if (!owned.splits) {
+      owned.splits = owned.exchange->finish(commits);
+    }
+    return owned.splits->at(partition);
+  }
+
+  // Where a stage of a step writes: the directory of its exchange, and the
+  // number of partitions of its output.
+  struct Exchange {
+    std::string directory;
+    int32_t numPartitions;
+  };
+
+  // Resolves to 'producers', each with the output transport options of the
+  // exchange of its stage in 'exchanges'.
+  folly::coro::Task<folly::F14FastMap<int32_t, FixedPointOptions::Producer>>
+  producers(
+      folly::SemiFuture<folly::F14FastMap<int32_t, FixedPointOptions::Producer>>
+          producers,
+      folly::F14FastMap<int32_t, Exchange> exchanges) {
+    auto named = co_await std::move(producers);
+    for (auto& [id, producer] : named) {
+      const auto& exchange = exchanges.at(id);
+      producer.outputTransportOptions =
+          outputOptions(exchange.directory, exchange.numPartitions);
+    }
+    co_return named;
+  }
+
+  // Returns the splits through which a consumer reads 'partition' of the
+  // exchange at 'directory', which the tasks 'taskIds' write. Waits for every
+  // task to commit. Fails once 'cancel' is requested.
+  folly::coro::Task<FixedPointOptions::InputSplits> splits(
+      std::shared_ptr<MaterializedOutputBufferManager> outputs,
+      std::string directory,
+      std::vector<std::string> taskIds,
+      int32_t partition,
+      folly::CancellationToken cancel) {
+    std::vector<CommittedExchangeOutput> commits;
+    for (const auto& taskId : taskIds) {
+      while (true) {
+        if (auto locations = outputs->outputLocations(taskId)) {
+          commits.push_back({std::move(*locations)});
+          break;
+        }
+        VELOX_CHECK(
+            !cancel.isCancellationRequested(),
+            "Stopped waiting for the output of task: {}",
+            taskId);
+        co_await folly::coro::sleep(std::chrono::milliseconds(1));
+      }
+    }
+    FixedPointOptions::InputSplits splits;
+    for (const auto& split : finish(directory, commits, partition)) {
+      splits.push_back(std::make_shared<exec::RemoteConnectorSplit>(split));
+    }
+    co_return splits;
+  }
+
+ private:
+  // An exchange and, once it is finished, the splits of each partition.
+  struct Owned {
+    std::unique_ptr<FileExchange> exchange;
+    std::optional<std::vector<std::vector<std::string>>> splits;
+  };
+
+  // The exchanges, by directory.
+  folly::Synchronized<folly::F14FastMap<std::string, Owned>> exchanges_;
+};
+
 class FixedPointTest : public exec::test::HiveConnectorTestBase,
                        public testing::WithParamInterface<Shuffle> {
  protected:
@@ -203,7 +304,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
         exec::test::createLocalExchangeSource);
     exec::ExchangeSource::registerFactory(
         FileExchangeSourceFactory::toFactory());
-    if (GetParam() == Shuffle::kMaterialized) {
+    if (isMaterializedShuffle()) {
       // Each test registers its own output buffers: task ids repeat across
       // tests, and a consumer must find only this test's output.
       // Materialized output is read through the generic exchange client.
@@ -218,23 +319,39 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
           InMemoryExchangeClient::makeDefaultTransportEntry(),
           /*overwrite=*/true);
     }
-    options_ = makeLocalOptions();
+    options_ = makeLocalOptions(
+        LocalFixedPoint::singleWorker(),
+        [](int32_t worker) { return fmt::format("local://w{}", worker); });
   }
 
-  // Returns the output transport options of this test's tasks: the root
-  // directory of materialized output.
-  std::string outputTransportOptions() const {
-    if (GetParam() != Shuffle::kMaterialized) {
+  bool isStreamingShuffle() const {
+    return GetParam() == Shuffle::kStreaming;
+  }
+
+  bool isMaterializedShuffle() const {
+    return GetParam() == Shuffle::kMaterialized;
+  }
+
+  // Returns the output transport options of a task that runs 'plan': an
+  // exchange of its own when its output is materialized.
+  std::string outputTransportOptions(const core::PlanNode& plan) {
+    const auto* output = plan.as<core::PartitionedOutputNode>();
+    if (output == nullptr ||
+        output->transportKind() != core::TransportKind::kMaterialized) {
       return "";
     }
-    return folly::toJson(
-        folly::dynamic::object("rootDir", exchangeDir_->getPath()));
+    auto directory = fmt::format(
+        "{}/output-{}", exchangeDir_->getPath(), outputDirectories_.size());
+    auto options = materializedExchanges_->outputOptions(
+        directory, output->numPartitions());
+    outputDirectories_.emplace(options, std::move(directory));
+    return options;
   }
 
   // Returns a PlanBuilder whose shuffles use this test's transport.
   PlanBuilder planBuilder() const {
     PlanBuilder builder;
-    if (GetParam() == Shuffle::kMaterialized) {
+    if (isMaterializedShuffle()) {
       builder.setShuffleOptions({
           .transportKind = std::string(core::TransportKind::kMaterialized),
           // Materialized output is CompactRow row groups.
@@ -244,83 +361,132 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     return builder;
   }
 
-  // Returns the splits that read 'partition' of the materialized output of
-  // task 'taskId': one per file the task committed for it, none for a
-  // partition with no rows.  Waits for the task to commit; fails once 'cancel'
-  // is requested.
-  static folly::coro::Task<FixedPointOptions::ProducerSplits>
-  materializedSplits(
-      std::shared_ptr<MaterializedOutputBufferManager> outputs,
-      std::string taskId,
-      int32_t partition,
-      folly::CancellationToken cancel) {
-    while (true) {
-      if (auto locations = outputs->outputLocations(taskId)) {
-        FixedPointOptions::ProducerSplits splits;
-        if (auto it = locations->find(partition); it != locations->end()) {
-          splits.push_back(
-              std::make_shared<exec::RemoteConnectorSplit>(it->second));
-        }
-        co_return splits;
-      }
-      VELOX_CHECK(
-          !cancel.isCancellationRequested(),
-          "Stopped waiting for the output of task: {}",
-          taskId);
-      co_await folly::coro::sleep(std::chrono::milliseconds(1));
-    }
+  // Returns the directory of the exchange of 'planNodeId' in 'iteration' of a
+  // loop at 'nesting', as a coordinator creates one per step: under
+  // 'directory', named after worker 0's task id, then the loop's nesting and
+  // the iteration.
+  static std::string stepExchangeDirectory(
+      const std::string& directory,
+      const std::string& workerZeroTaskId,
+      const std::vector<FixedPointOptions::NestingStep>& nesting,
+      int32_t iteration,
+      const std::string& planNodeId) {
+    return fmt::format(
+        "{}/{}{}/it{}/{}",
+        directory,
+        folly::uriEscape<std::string>(workerZeroTaskId),
+        LocalFixedPoint::nestingSuffix(nesting),
+        iteration,
+        planNodeId);
   }
 
   // Returns the splits through which a consumer reads 'partition' of 'task's
-  // output: the live task, or the files it committed.  Waits for a
-  // materialized output's task to finish, and rethrows its error.
+  // output: the live task, or the files it committed. Waits for a
+  // materialized output's task to finish, rethrows its error, and finishes its
+  // exchange the first time.
   std::vector<exec::Split> outputSplits(
       const exec::TaskPtr& task,
       int32_t partition) {
-    if (GetParam() == Shuffle::kStreaming) {
+    if (isStreamingShuffle()) {
       return {remoteSplit(task)};
     }
     task->taskCompletionFuture().wait();
     if (auto error = task->error()) {
       std::rethrow_exception(error);
     }
-    const auto locations =
-        materializedOutputs_->outputLocations(task->taskId());
+    auto locations = materializedOutputs_->outputLocations(task->taskId());
     VELOX_CHECK(
         locations.has_value(), "Task did not commit: {}", task->taskId());
     std::vector<exec::Split> splits;
-    if (auto it = locations->find(partition); it != locations->end()) {
-      splits.emplace_back(
-          std::make_shared<exec::RemoteConnectorSplit>(it->second));
+    for (const auto& split : materializedExchanges_->finish(
+             outputDirectories_.at(task->planFragment().outputTransportOptions),
+             {{std::move(*locations)}},
+             partition)) {
+      splits.emplace_back(std::make_shared<exec::RemoteConnectorSplit>(split));
     }
     return splits;
   }
 
   // FixedPointOptions naming sub-tasks in the in-process "local://" scheme,
-  // whose producerSplits reads producers through this test's transport.
-  FixedPointOptions makeLocalOptions() {
-    auto options = LocalFixedPoint::options();
-    if (GetParam() == Shuffle::kStreaming) {
+  // whose worker d has the task id 'workerTaskId(d)' and whose loops run on as
+  // many workers as 'loopWorkers' gives, and whose producers write and
+  // consumers read through this test's transport.
+  FixedPointOptions makeLocalOptions(
+      const LocalFixedPoint::LoopWorkers& loopWorkers,
+      std::function<std::string(int32_t worker)> workerTaskId) {
+    auto options = LocalFixedPoint::options(loopWorkers, workerTaskId);
+    if (isStreamingShuffle()) {
       return options;
     }
-    options.producerSplits =
-        [producerTaskId = options.producerTaskId,
-         outputs = materializedOutputs_,
-         executor = pollExecutor_](
-            const FixedPointOptions::ProducerAddress& producer,
-            const core::PartitionedOutputNode& output,
-            int32_t consumer,
-            folly::CancellationToken cancel) {
-          return folly::coro::co_withExecutor(
-                     executor.get(),
-                     materializedSplits(
-                         outputs,
-                         producerTaskId(producer),
-                         MaterializedOutputBufferManager::consumerPartition(
-                             output, consumer),
-                         std::move(cancel)))
-              .start();
+    // Each output of each iteration writes into an exchange of its own. The
+    // bodies of these tests merge no shuffle, so no exchange is sorted.
+    options.prepareStep = [prepareStep = options.prepareStep,
+                           workerTaskId,
+                           exchanges = materializedExchanges_,
+                           executor = pollExecutor_,
+                           directory = exchangeDir_->getPath()](
+                              const FixedPointOptions::LoopAddress& self,
+                              int32_t iteration,
+                              const core::MultiStagePlan& plan,
+                              const std::vector<int32_t>& producerStageIds,
+                              folly::CancellationToken cancel) {
+      folly::F14FastMap<int32_t, MaterializedExchanges::Exchange> stepExchanges;
+      for (const auto id : producerStageIds) {
+        const auto& output =
+            *plan.stage(id).plan->as<core::PartitionedOutputNode>();
+        stepExchanges[id] = {
+            .directory = stepExchangeDirectory(
+                directory,
+                workerTaskId(0),
+                self.nesting,
+                iteration,
+                output.id()),
+            .numPartitions = output.numPartitions(),
         };
+      }
+      return folly::coro::co_withExecutor(
+                 executor.get(),
+                 exchanges->producers(
+                     prepareStep(
+                         self, iteration, plan, producerStageIds, cancel),
+                     std::move(stepExchanges)))
+          .start();
+    };
+    options.inputSplits = [loopWorkers,
+                           workerTaskId,
+                           exchanges = materializedExchanges_,
+                           outputs = materializedOutputs_,
+                           executor = pollExecutor_,
+                           directory = exchangeDir_->getPath()](
+                              const FixedPointOptions::LoopAddress& self,
+                              int32_t iteration,
+                              const core::Stage& producer,
+                              folly::CancellationToken cancel) {
+      const auto& output = *producer.plan->as<core::PartitionedOutputNode>();
+      std::vector<std::string> taskIds;
+      const auto numProducers = producer.numTasks(loopWorkers(self));
+      for (int32_t worker = 0; worker < numProducers; ++worker) {
+        taskIds.push_back(
+            LocalFixedPoint::producerTaskId(
+                workerTaskId(worker),
+                {{worker, self.nesting}, iteration, output.id()}));
+      }
+      return folly::coro::co_withExecutor(
+                 executor.get(),
+                 exchanges->splits(
+                     outputs,
+                     stepExchangeDirectory(
+                         directory,
+                         workerTaskId(0),
+                         self.nesting,
+                         iteration,
+                         output.id()),
+                     std::move(taskIds),
+                     MaterializedOutputBufferManager::consumerPartition(
+                         output, self.worker),
+                     std::move(cancel)))
+          .start();
+    };
     return options;
   }
 
@@ -563,7 +729,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     auto queryCtx = core::QueryCtx::create(
         executor != nullptr ? executor : cpuExecutor_.get());
     core::PlanFragment fragment{node};
-    fragment.outputTransportOptions = outputTransportOptions();
+    fragment.outputTransportOptions = outputTransportOptions(*node);
     return exec::Task::create(
         fmt::format("local://fixedpoint-{}-{}", label, queryCtx->queryId()),
         std::move(fragment),
@@ -629,7 +795,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       const PlanBuilder& plan,
       const std::shared_ptr<core::QueryCtx>& queryCtx) {
     core::PlanFragment fragment{plan.planNode()};
-    fragment.outputTransportOptions = outputTransportOptions();
+    fragment.outputTransportOptions = outputTransportOptions(*plan.planNode());
     auto task = exec::Task::create(
         fmt::format(
             "local://fixedpoint-upstream-{}-{}",
@@ -661,21 +827,20 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
   // Drives a fixed point as N peer top-level worker tasks, the way a
   // coordinator launches shuffle fragments.  As in a distributed run, every
   // worker gets its own copy of 'plan', through serde, and reads its own input
-  // from its splits.  N is taken from the plan's first shuffle.  The
-  // coordinator (this method) names the workers with a FixedPointSplit on
-  // each task; every worker reads every worker, including itself.  If
-  // 'upstreamPlan' is set, the coordinator also launches an upstream producer
-  // task and adds a remote split for it to each worker's initial-plan
-  // Exchange, so the worker's initial plan receives its shard via shuffle.  If
-  // 'initSplitsFor' is set, the coordinator assigns worker d the source splits
-  // it returns (e.g. a TableScan's file split) — its initial plan reads its
-  // shard from them.  Workers run concurrently (each on its own thread) and
-  // rendezvous through the shuffle.  Returns each worker's shard rows and
-  // iteration count.
+  // from its splits.  N is taken from the plan's first shuffle.  Every worker
+  // reads every worker, including itself.  If 'upstreamPlan' is set, the
+  // coordinator also launches an upstream producer task and adds a remote split
+  // for it to each worker's initial-plan Exchange, so the worker's initial plan
+  // receives its shard via shuffle.  If 'initSplitsFor' is set, the coordinator
+  // assigns worker d the source splits it returns (e.g. a TableScan's file
+  // split) — its initial plan reads its shard from them.  Workers run
+  // concurrently (each on its own thread) and rendezvous through the shuffle.
+  // Returns each worker's shard rows and iteration count.
   //
   // 'workers' overrides the worker count the plan implies, for a loop that no
-  // body shuffle gives a width.  'baseOptions', if set, replaces
-  // localOptions().
+  // body shuffle gives a width.  'customize', if set, changes the run's
+  // options, which name each worker by its task id, before the run adds
+  // verdict hooks where none are set.
   std::vector<WorkerRun> runWorkers(
       const core::PlanNodePtr& plan,
       exec::Task::ExecutionMode mode,
@@ -683,7 +848,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       const std::function<std::vector<std::pair<core::PlanNodeId, exec::Split>>(
           int32_t)>& initSplitsFor = nullptr,
       std::optional<int32_t> workers = std::nullopt,
-      const FixedPointOptions* baseOptions = nullptr) {
+      const std::function<void(FixedPointOptions&)>& customize = nullptr) {
     const int32_t numWorkers = workers.value_or(numWorkersOf(plan));
     // A query id of its own keeps each run's task ids, and so its files,
     // apart from an earlier run's in the same test.
@@ -702,8 +867,15 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       upstream = startUpstreamTask(*upstreamPlan, queryCtx);
     }
 
-    const auto options = withVerdictHooks(
-        baseOptions != nullptr ? *baseOptions : localOptions());
+    auto runOptions = makeLocalOptions(
+        LocalFixedPoint::loopWorkers(numWorkers, plan),
+        [queryId = queryCtx->queryId()](int32_t worker) {
+          return workerTaskId(queryId, worker);
+        });
+    if (customize != nullptr) {
+      customize(runOptions);
+    }
+    const auto options = withVerdictHooks(runOptions);
 
     std::vector<Worker> workerList;
     workerList.reserve(numWorkers);
@@ -815,8 +987,6 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
         core::ShuffleOptions{.serdeKind = "Presto"},
         std::move(node))};
     fragment.taskUniqueId = destination;
-    // The loop's producer sub-tasks write with their worker's options.
-    fragment.outputTransportOptions = outputTransportOptions();
     auto task = exec::Task::create(
         workerTaskId(queryCtx->queryId(), destination),
         std::move(fragment),
@@ -850,22 +1020,10 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     return fmt::format("local://fixedpoint-{}-worker-{}", queryId, destination);
   }
 
-  // Returns whether 'worker', a loop's name for a worker, names parallel
-  // worker 'destination'. The FixedPointSplit names each worker by its
-  // workerTaskId().
-  static bool isWorker(std::string_view worker, int32_t destination) {
-    return worker.ends_with(fmt::format("-worker-{}", destination));
-  }
-
-  // Gives each worker its initial-plan splits and the FixedPointSplit naming
-  // the workers, by their task ids, and starts the parallel workers.
+  // Gives each worker its initial-plan splits and starts the parallel workers.
   // 'initSplitsFor(d)' splits are worker d's initial-plan source splits (e.g.
   // a TableScan file split), forwarded verbatim; an initial-plan Exchange gets
   // a remote split naming 'upstream'.
-  //
-  // In parallel mode the workers are named once every loop has initialized,
-  // as they may be by an application that names them after starting the
-  // tasks: the first iteration must wait for them.
   void startWorkers(
       const core::PlanNodePtr& plan,
       const std::vector<Worker>& workerList,
@@ -873,17 +1031,6 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       const exec::TaskPtr& upstream,
       const std::function<std::vector<std::pair<core::PlanNodeId, exec::Split>>(
           int32_t)>& initSplitsFor) {
-    const bool parallel = mode == exec::Task::ExecutionMode::kParallel;
-    const auto* fixedPoint = plan->as<FixedPointNode>();
-    if (!fixedPoint->requiresSplits()) {
-      if (parallel) {
-        for (const auto& worker : workerList) {
-          worker.task->start(/*maxDrivers=*/1);
-        }
-      }
-      return;
-    }
-
     for (int32_t d = 0; d < static_cast<int32_t>(workerList.size()); ++d) {
       const auto& task = workerList[d].task;
       if (upstream != nullptr) {
@@ -904,34 +1051,10 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       }
     }
 
-    if (parallel) {
+    if (mode == exec::Task::ExecutionMode::kParallel) {
       for (const auto& worker : workerList) {
         worker.task->start(/*maxDrivers=*/1);
       }
-      // A loop nested in an initial plan needs the workers to initialize.
-      const auto& declarations = fixedPoint->stateDeclarations();
-      const bool nestsInInitialPlan = std::any_of(
-          declarations.begin(), declarations.end(), [](const auto& state) {
-            return state->initialPlan() != nullptr &&
-                core::PlanNode::findFirstNode<FixedPointNode>(
-                    state->initialPlan().get()) != nullptr;
-          });
-      if (!nestsInInitialPlan) {
-        for (const auto& worker : workerList) {
-          waitForInitialization(*worker.task);
-        }
-      }
-    }
-
-    std::vector<std::string> workerIds;
-    workerIds.reserve(workerList.size());
-    for (const auto& worker : workerList) {
-      workerIds.push_back(worker.task->taskId());
-    }
-
-    for (const auto& worker : workerList) {
-      worker.task->addSplit(plan->id(), workersSplit(workerIds));
-      worker.task->noMoreSplits(plan->id());
     }
   }
 
@@ -1082,7 +1205,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
   std::vector<WorkerRun> runOnWorkers(
       const core::PlanNodePtr& plan,
       const std::vector<RowVectorPtr>& data,
-      const FixedPointOptions* options = nullptr) {
+      const std::function<void(FixedPointOptions&)>& customize = nullptr) {
     const auto numWorkers = static_cast<int32_t>(data.size());
     // A plan that shuffles is built for a number of workers; peers that never
     // start would hang the rest.
@@ -1103,7 +1226,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
           return {{scan->id(), hiveSplit(files[worker])}};
         },
         numWorkers,
-        options);
+        customize);
   }
 
   // The one TableScan in 'fixedPoint's initial plans.
@@ -1153,12 +1276,6 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     return remoteSplit(task->taskId());
   }
 
-  // Returns the FixedPointSplit naming 'workers'.
-  static exec::Split workersSplit(std::vector<std::string> workers) {
-    return exec::Split(
-        std::make_shared<exec::FixedPointSplit>(std::move(workers)));
-  }
-
   // Runs 'plan' in parallel with up to 'maxDrivers' drivers per pipeline and
   // FixedPointOptions::iterationMaxDrivers set to 'iterationMaxDrivers'.  A
   // shuffling fixed point at the root runs as one worker.  Returns the rows as
@@ -1170,12 +1287,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     auto options = localOptions();
     options.iterationMaxDrivers = iterationMaxDrivers;
     AssertQueryBuilder builder(plan);
-    builder.maxDrivers(maxDrivers)
-        .fixedPointOptions(&options)
-        .outputTransportOptions(outputTransportOptions());
-    if (plan->requiresSplits()) {
-      builder.split(plan->id(), workersSplit({"w0"}));
-    }
+    builder.maxDrivers(maxDrivers).fixedPointOptions(&options);
     const auto result = builder.copyResults(pool());
     std::vector<std::pair<int64_t, int64_t>> rows;
     appendRows(*result, rows);
@@ -1203,6 +1315,14 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
 
   // Makes each upstream task id unique within a query.
   int32_t numUpstreamTasks_{0};
+
+  // The directories of the exchanges of the materialized outputs of tasks, by
+  // output transport options.
+  folly::F14FastMap<std::string, std::string> outputDirectories_;
+
+  // The exchanges of the materialized shuffles.
+  const std::shared_ptr<MaterializedExchanges> materializedExchanges_{
+      std::make_shared<MaterializedExchanges>()};
 
   // Gives each runWorkers() call a query id of its own.
   int32_t numWorkerRuns_{0};
@@ -1852,8 +1972,8 @@ TEST_P(FixedPointTest, shuffleDuringIteration) {
 }
 
 // A real by-key shuffle across two peer top-level tasks.  The fixed point runs
-// as two workers (destinations 0 and 1); the test harness names them with a
-// FixedPointSplit and they shuffle directly with each other.
+// as two workers (destinations 0 and 1), which shuffle directly with each
+// other.
 //
 // The coordinator pre-partitions the input across the workers (modeling a
 // partitioned source): worker 0 gets {(0,1),(1,10)}, worker 1 gets
@@ -1915,50 +2035,47 @@ TEST_P(FixedPointTest, shuffleByKey) {
       {0, 3},
       {1, 30},
   };
-  auto options = localOptions();
-  // The task ids of each iteration's producers, recorded as consumers ask for
-  // their splits.
+  // The task ids of each iteration's producers, recorded as they are named.
   folly::Synchronized<std::map<int32_t, std::set<std::string>>> producers;
-  if (materializedOutputs_ != nullptr) {
-    options.producerSplits =
-        [&producers,
-         producerTaskId = options.producerTaskId,
-         producerSplits = options.producerSplits](
-            const FixedPointOptions::ProducerAddress& producer,
-            const core::PartitionedOutputNode& output,
-            int32_t consumer,
-            folly::CancellationToken cancel) {
-          (*producers.wlock())[producer.iteration].insert(
-              producerTaskId(producer));
-          return producerSplits(producer, output, consumer, std::move(cancel));
-        };
-  }
-  folly::Synchronized<std::vector<std::pair<std::string, int32_t>>> finished;
-  options.iterationFinished = [&](const FixedPointOptions::LoopAddress& self,
-                                  int32_t iteration) {
-    auto lockedFinished = finished.wlock();
-    lockedFinished->emplace_back(self.worker, iteration);
-    const auto numFinished = std::ranges::count_if(
-        *lockedFinished,
-        [&](const auto& entry) { return entry.second == iteration; });
-    // Once every worker has finished the iteration, no peer reads its output.
-    if (materializedOutputs_ != nullptr &&
-        numFinished == static_cast<int64_t>(shards.size())) {
-      for (const auto& taskId : producers.rlock()->at(iteration)) {
-        materializedOutputs_->removeOutputs(taskId);
+  folly::Synchronized<std::vector<std::pair<int32_t, int32_t>>> finished;
+  auto customize = [&](FixedPointOptions& options) {
+    options.prepareStep = [&producers, prepareStep = options.prepareStep](
+                              const FixedPointOptions::LoopAddress& self,
+                              int32_t iteration,
+                              const core::MultiStagePlan& plan,
+                              const std::vector<int32_t>& producerStageIds,
+                              folly::CancellationToken cancel) {
+      return prepareStep(
+                 self, iteration, plan, producerStageIds, std::move(cancel))
+          .deferValue([&producers, iteration](auto&& named) {
+            for (const auto& [unused, producer] : named) {
+              (*producers.wlock())[iteration].insert(producer.taskId);
+            }
+            return std::move(named);
+          });
+    };
+    options.iterationFinished = [&](const FixedPointOptions::LoopAddress& self,
+                                    int32_t iteration) {
+      auto lockedFinished = finished.wlock();
+      lockedFinished->emplace_back(self.worker, iteration);
+      const auto numFinished = std::ranges::count_if(
+          *lockedFinished,
+          [&](const auto& entry) { return entry.second == iteration; });
+      // Once every worker has finished the iteration, no peer reads its output.
+      if (materializedOutputs_ != nullptr &&
+          numFinished == static_cast<int64_t>(shards.size())) {
+        for (const auto& taskId : producers.rlock()->at(iteration)) {
+          materializedOutputs_->removeOutputs(taskId);
+        }
       }
-    }
+    };
   };
   EXPECT_THAT(
-      unionRows(runOnWorkers(plan, shards, &options)),
+      unionRows(runOnWorkers(plan, shards, customize)),
       testing::UnorderedElementsAreArray(expected));
   // Each of the 2 workers reported each of the 3 iterations once.
-  std::vector<std::pair<int32_t, int32_t>> reported;
-  for (const auto& [worker, iteration] : *finished.rlock()) {
-    reported.emplace_back(isWorker(worker, 0) ? 0 : 1, iteration);
-  }
   EXPECT_THAT(
-      reported,
+      *finished.rlock(),
       testing::UnorderedElementsAre(
           testing::Pair(0, 0),
           testing::Pair(0, 1),
@@ -1967,10 +2084,12 @@ TEST_P(FixedPointTest, shuffleByKey) {
           testing::Pair(1, 1),
           testing::Pair(1, 2)));
   // Every iteration's output was released.
-  for (const auto& [iteration, taskIds] : *producers.rlock()) {
-    for (const auto& taskId : taskIds) {
-      EXPECT_FALSE(materializedOutputs_->outputLocations(taskId).has_value())
-          << "Iteration " << iteration << ", task " << taskId;
+  if (materializedOutputs_ != nullptr) {
+    for (const auto& [iteration, taskIds] : *producers.rlock()) {
+      for (const auto& taskId : taskIds) {
+        EXPECT_FALSE(materializedOutputs_->outputLocations(taskId).has_value())
+            << "Iteration " << iteration << ", task " << taskId;
+      }
     }
   }
 }
@@ -1978,10 +2097,7 @@ TEST_P(FixedPointTest, shuffleByKey) {
 // A loop that runs on one worker leaves no output for a peer to read, so it
 // reports no finished iterations.
 TEST_P(FixedPointTest, iterationFinishedWithoutPeers) {
-  auto options = localOptions();
   int32_t numReported{0};
-  options.iterationFinished = [&](const FixedPointOptions::LoopAddress&,
-                                  int32_t) { ++numReported; };
   EXPECT_THAT(
       unionRows(runWorkers(
           countingNode(),
@@ -1989,13 +2105,18 @@ TEST_P(FixedPointTest, iterationFinishedWithoutPeers) {
           /*upstreamPlan=*/nullptr,
           /*initSplitsFor=*/nullptr,
           /*workers=*/std::nullopt,
-          &options)),
+          [&](FixedPointOptions& options) {
+            options.iterationFinished =
+                [&](const FixedPointOptions::LoopAddress&, int32_t) {
+                  ++numReported;
+                };
+          })),
       testing::ElementsAre(std::pair<int64_t, int64_t>{0, 3}));
   EXPECT_EQ(numReported, 0);
 }
 
-// A producerSplits call that fails fails the consumer's loop with its error.
-TEST_P(FixedPointTest, producerSplitsFailure) {
+// An inputSplits call that fails fails the consumer's loop with its error.
+TEST_P(FixedPointTest, inputSplitsFailure) {
   auto schema = ROW({"key", "val"}, BIGINT());
   auto builder = planBuilder();
   auto plan = builder.newPlan()
@@ -2014,37 +2135,230 @@ TEST_P(FixedPointTest, producerSplitsFailure) {
                   .planNode();
 
   auto options = localOptions();
-  options.producerSplits = [](const FixedPointOptions::ProducerAddress&,
-                              const core::PartitionedOutputNode&,
-                              int32_t,
-                              const folly::CancellationToken&) {
-    return folly::makeSemiFutureWith([]() -> FixedPointOptions::ProducerSplits {
-      VELOX_FAIL("Injected producerSplits failure");
+  options.inputSplits = [](const FixedPointOptions::LoopAddress&,
+                           int32_t,
+                           const core::Stage&,
+                           const folly::CancellationToken&) {
+    return folly::makeSemiFutureWith([]() -> FixedPointOptions::InputSplits {
+      VELOX_FAIL("Injected inputSplits failure");
     });
   };
   VELOX_ASSERT_THROW(
       runOnWorkers(
-          plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)}, &options),
-      "Injected producerSplits failure");
+          plan,
+          {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)},
+          [&](FixedPointOptions& run) {
+            run.inputSplits = options.inputSplits;
+          }),
+      "Injected inputSplits failure");
 
   // A hook that throws, instead of returning a failed future, fails the loop
   // with its error.
-  options.producerSplits = [](const FixedPointOptions::ProducerAddress&,
-                              const core::PartitionedOutputNode&,
-                              int32_t,
-                              const folly::CancellationToken&)
-      -> folly::SemiFuture<FixedPointOptions::ProducerSplits> {
-    VELOX_FAIL("Injected producerSplits throw");
+  options.inputSplits = [](const FixedPointOptions::LoopAddress&,
+                           int32_t,
+                           const core::Stage&,
+                           const folly::CancellationToken&)
+      -> folly::SemiFuture<FixedPointOptions::InputSplits> {
+    VELOX_FAIL("Injected inputSplits throw");
   };
   VELOX_ASSERT_THROW(
       runOnWorkers(
-          plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)}, &options),
-      "Injected producerSplits throw");
+          plan,
+          {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)},
+          [&](FixedPointOptions& run) {
+            run.inputSplits = options.inputSplits;
+          }),
+      "Injected inputSplits throw");
 }
 
-// A split that reads a missing file fails the consumer's loop with the file's
-// error.
-TEST_P(FixedPointTest, producerSplitReadingMissingFile) {
+// A loop reports each producer it runs once the producer finishes, with the
+// producer's address, and never the root. Here consumers learn of producers
+// only through these reports, as from a coordinator: a report that came only
+// once the iteration ended would leave them waiting. A producer that fails is
+// not reported.
+TEST_P(FixedPointTest, producerFinished) {
+  // A streaming producer finishes only after its consumers drain it, so they
+  // cannot wait for its report.
+  if (isStreamingShuffle()) {
+    return;
+  }
+  auto schema = ROW({"key", "val"}, BIGINT());
+  core::PlanNodeId producerId;
+  auto makePlan = [&](const std::string& projection) {
+    auto builder = planBuilder();
+    return builder.newPlan()
+        .fixedPoint(
+            {std::make_shared<VectorStateDeclaration>(
+                "values",
+                schema,
+                builder.newPlan().tableScan(schema).planNode())},
+            {builder.newPlan()
+                 .stateSource("values", schema)
+                 .project({"key", projection})
+                 .partitionedOutput({"key"}, 2)
+                 .capturePlanNodeId(producerId)
+                 .planNode(),
+             builder.newPlan().exchange(schema).planNode()},
+            ConvergenceConfig::withMaxIterations(3),
+            /*outputStateEntry=*/"values")
+        .planNode();
+  };
+
+  // Each producer's task id from prepareStep, and how many times each was
+  // reported finished, by worker, iteration and plan node id; and the
+  // directory of each output's exchange, by iteration and plan node id.
+  using Key = std::tuple<int32_t, int32_t, std::string>;
+  struct Producers {
+    std::map<Key, std::string> taskIds;
+    std::map<Key, int32_t> numReports;
+    std::map<std::pair<int32_t, std::string>, std::string> directories;
+  };
+
+  // Resolves to a consumer's splits once every producer of 'output' has been
+  // reported finished, reading the outputs they committed.
+  auto reportedSplits =
+      [](std::shared_ptr<folly::Synchronized<Producers>> producers,
+         std::shared_ptr<MaterializedExchanges> exchanges,
+         std::shared_ptr<MaterializedOutputBufferManager> outputs,
+         int32_t consumer,
+         int32_t iteration,
+         std::string outputId,
+         int32_t partition,
+         int32_t numProducers,
+         folly::CancellationToken cancel)
+      -> folly::coro::Task<FixedPointOptions::InputSplits> {
+    while (true) {
+      std::vector<std::string> taskIds;
+      {
+        auto locked = producers->rlock();
+        for (int32_t worker = 0; worker < numProducers; ++worker) {
+          const Key key{worker, iteration, outputId};
+          if (locked->numReports.contains(key)) {
+            taskIds.push_back(locked->taskIds.at(key));
+          }
+        }
+      }
+      if (static_cast<int32_t>(taskIds.size()) == numProducers) {
+        co_return co_await exchanges->splits(
+            std::move(outputs),
+            producers->rlock()->directories.at({iteration, outputId}),
+            std::move(taskIds),
+            partition,
+            std::move(cancel));
+      }
+      VELOX_CHECK(
+          !cancel.isCancellationRequested(),
+          "Worker {} stopped waiting for producer reports",
+          consumer);
+      co_await folly::coro::sleep(std::chrono::milliseconds(1));
+    }
+  };
+
+  auto run = [&](const std::string& projection,
+                 std::shared_ptr<folly::Synchronized<Producers>> producers) {
+    return runOnWorkers(
+        makePlan(projection),
+        {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)},
+        [&](FixedPointOptions& options) {
+          options.prepareStep =
+              [producers, prepareStep = options.prepareStep](
+                  const FixedPointOptions::LoopAddress& self,
+                  int32_t iteration,
+                  const core::MultiStagePlan& plan,
+                  const std::vector<int32_t>& producerStageIds,
+                  folly::CancellationToken cancel) {
+                folly::F14FastMap<int32_t, std::string> outputIds;
+                for (const auto id : producerStageIds) {
+                  outputIds[id] = plan.stage(id).plan->id();
+                }
+                return prepareStep(
+                           self,
+                           iteration,
+                           plan,
+                           producerStageIds,
+                           std::move(cancel))
+                    .deferValue([producers, self, iteration, outputIds](
+                                    auto&& named) {
+                      auto locked = producers->wlock();
+                      for (const auto& [id, producer] : named) {
+                        const auto& outputId = outputIds.at(id);
+                        locked->taskIds[{self.worker, iteration, outputId}] =
+                            producer.taskId;
+                        locked->directories[{iteration, outputId}] =
+                            folly::parseJson(
+                                producer.outputTransportOptions)["rootDir"]
+                                .asString();
+                      }
+                      return std::move(named);
+                    });
+              };
+          options
+              .producerFinished = [producers](
+                                      const FixedPointOptions::ProducerAddress&
+                                          producer) {
+            ++producers->wlock()->numReports[{
+                producer.loop.worker, producer.iteration, producer.planNodeId}];
+          };
+          options.inputSplits = [producers,
+                                 reportedSplits,
+                                 exchanges = materializedExchanges_,
+                                 outputs = materializedOutputs_,
+                                 executor = pollExecutor_](
+                                    const FixedPointOptions::LoopAddress& self,
+                                    int32_t iteration,
+                                    const core::Stage& producer,
+                                    folly::CancellationToken cancel) {
+            const auto& output =
+                *producer.plan->as<core::PartitionedOutputNode>();
+            return folly::coro::co_withExecutor(
+                       executor.get(),
+                       reportedSplits(
+                           producers,
+                           exchanges,
+                           outputs,
+                           self.worker,
+                           iteration,
+                           output.id(),
+                           MaterializedOutputBufferManager::consumerPartition(
+                               output, self.worker),
+                           producer.numTasks(/*numSourceTasks=*/2),
+                           std::move(cancel)))
+                .start();
+          };
+        });
+  };
+
+  {
+    SCOPED_TRACE("Every producer of every iteration");
+    auto producers = std::make_shared<folly::Synchronized<Producers>>();
+    EXPECT_THAT(
+        unionRows(run("val", producers)),
+        testing::UnorderedElementsAre(
+            std::pair<int64_t, int64_t>{0, 0},
+            std::pair<int64_t, int64_t>{1, 10}));
+    std::map<Key, int32_t> expected;
+    for (int32_t worker = 0; worker < 2; ++worker) {
+      for (int32_t iteration = 0; iteration < 3; ++iteration) {
+        expected[{worker, iteration, producerId}] = 1;
+      }
+    }
+    EXPECT_EQ(producers->rlock()->numReports, expected);
+  }
+
+  {
+    SCOPED_TRACE("A failed producer");
+    // Worker 1's producer divides by zero on its row, key 1.
+    auto producers = std::make_shared<folly::Synchronized<Producers>>();
+    VELOX_ASSERT_THROW(
+        run("val / (key - 1) AS val", producers), "division by zero");
+    for (const auto& [key, numReports] : producers->rlock()->numReports) {
+      EXPECT_NE(std::get<0>(key), 1);
+    }
+  }
+}
+
+// A producerFinished call that throws fails the loop with its error.
+TEST_P(FixedPointTest, producerFinishedFailure) {
   auto schema = ROW({"key", "val"}, BIGINT());
   auto builder = planBuilder();
   auto plan = builder.newPlan()
@@ -2062,26 +2376,62 @@ TEST_P(FixedPointTest, producerSplitReadingMissingFile) {
                       /*outputStateEntry=*/"values")
                   .planNode();
 
-  const auto location =
-      file_exchange::ExchangeOutputFile{
+  VELOX_ASSERT_THROW(
+      runOnWorkers(
+          plan,
+          {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)},
+          [](FixedPointOptions& options) {
+            options.producerFinished =
+                [](const FixedPointOptions::ProducerAddress&) {
+                  VELOX_FAIL("Injected producerFinished failure");
+                };
+          }),
+      "Injected producerFinished failure");
+}
+
+// A split that reads a missing file fails the consumer's loop with the file's
+// error.
+TEST_P(FixedPointTest, inputSplitReadingMissingFile) {
+  auto schema = ROW({"key", "val"}, BIGINT());
+  auto builder = planBuilder();
+  auto plan = builder.newPlan()
+                  .fixedPoint(
+                      {std::make_shared<VectorStateDeclaration>(
+                          "values",
+                          schema,
+                          builder.newPlan().tableScan(schema).planNode())},
+                      {builder.newPlan()
+                           .stateSource("values", schema)
+                           .partitionedOutput({"key"}, 2)
+                           .planNode(),
+                       builder.newPlan().exchange(schema).planNode()},
+                      ConvergenceConfig::withMaxIterations(3),
+                      /*outputStateEntry=*/"values")
+                  .planNode();
+
+  const auto location = file_exchange::ExchangeSplit{
+      {{
           .path = fmt::format("{}/missing.bin", exchangeDir_->getPath()),
           .size = 1,
           .checksum = 0,
-      }
-          .serialize();
+      }}}.serialize();
   auto options = localOptions();
-  options.producerSplits = [location](
-                               const FixedPointOptions::ProducerAddress&,
-                               const core::PartitionedOutputNode&,
-                               int32_t,
-                               const folly::CancellationToken&) {
+  options.inputSplits = [location](
+                            const FixedPointOptions::LoopAddress&,
+                            int32_t,
+                            const core::Stage&,
+                            const folly::CancellationToken&) {
     return folly::makeSemiFuture(
-        FixedPointOptions::ProducerSplits{
+        FixedPointOptions::InputSplits{
             std::make_shared<RemoteConnectorSplit>(location)});
   };
   VELOX_ASSERT_THROW(
       runOnWorkers(
-          plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)}, &options),
+          plan,
+          {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)},
+          [&](FixedPointOptions& run) {
+            run.inputSplits = options.inputSplits;
+          }),
       "No such file or directory");
 }
 
@@ -2516,6 +2866,11 @@ TEST_P(FixedPointTest, convergenceShuffle) {
 // finishes. Worker 1 creates its producer only once worker 0 has published the
 // verdict.
 TEST_P(FixedPointTest, verdictEndsBeforePeerProducer) {
+  // A materialized consumer reads only once every producer has committed, so
+  // its verdict cannot come before a peer's producer exists.
+  if (isMaterializedShuffle()) {
+    return;
+  }
   auto schema = ROW({"key", "val"}, BIGINT());
 
   core::PlanNodeId gatherId;
@@ -2564,16 +2919,26 @@ TEST_P(FixedPointTest, verdictEndsBeforePeerProducer) {
     published->post();
   };
 
-  auto baseProducerTaskId = options.producerTaskId;
-  options.producerTaskId =
-      [published, producerTaskId = baseProducerTaskId, gatherId](
-          const FixedPointOptions::ProducerAddress& producer) {
-        if (producer.planNodeId == gatherId &&
-            isWorker(producer.loop.worker, 1)) {
-          EXPECT_TRUE(published->try_wait_for(std::chrono::seconds(10)));
-        }
-        return producerTaskId(producer);
-      };
+  auto customize = [&](FixedPointOptions& run) {
+    run.orchestrationExecutor = options.orchestrationExecutor;
+    run.publishVerdict = options.publishVerdict;
+    run.awaitVerdict = options.awaitVerdict;
+    run.prepareStep = [published, basePrepareStep = run.prepareStep, gatherId](
+                          const FixedPointOptions::LoopAddress& self,
+                          int32_t iteration,
+                          const core::MultiStagePlan& plan,
+                          const std::vector<int32_t>& producerStageIds,
+                          folly::CancellationToken cancel) {
+      if (self.worker == 1 &&
+          std::ranges::any_of(producerStageIds, [&](int32_t id) {
+            return plan.stage(id).plan->id() == gatherId;
+          })) {
+        EXPECT_TRUE(published->try_wait_for(std::chrono::seconds(10)));
+      }
+      return basePrepareStep(
+          self, iteration, plan, producerStageIds, std::move(cancel));
+    };
+  };
 
   std::vector<std::tuple<int64_t, int64_t, int64_t>> expected{
       {0, 1, 1},
@@ -2581,7 +2946,7 @@ TEST_P(FixedPointTest, verdictEndsBeforePeerProducer) {
   };
   EXPECT_THAT(
       withIterations(runOnWorkers(
-          plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)}, &options)),
+          plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)}, customize)),
       testing::UnorderedElementsAreArray(expected));
 }
 
@@ -2625,7 +2990,7 @@ TEST_P(FixedPointTest, verdictRequestOrder) {
                                const FixedPointOptions::LoopAddress& workerZero,
                                int32_t iteration,
                                bool converged) {
-    verdicts->publish(workerZero, iteration, converged);
+    verdicts->publish("w0", workerZero.nesting, iteration, converged);
   };
 
   // The first verdict's iteration, how many workers have asked for it, and
@@ -2660,10 +3025,10 @@ TEST_P(FixedPointTest, verdictRequestOrder) {
       return std::move(next)
           .within(std::chrono::seconds(30))
           .defer([verdicts, workerZero, iteration](folly::Try<folly::Unit>&&) {
-            return verdicts->get(workerZero, iteration);
+            return verdicts->get("w0", workerZero.nesting, iteration);
           });
     }
-    auto verdict = verdicts->get(workerZero, iteration);
+    auto verdict = verdicts->get("w0", workerZero.nesting, iteration);
     if (release) {
       reordered->store(true);
       auto locked = requests->wlock();
@@ -2683,7 +3048,11 @@ TEST_P(FixedPointTest, verdictRequestOrder) {
       withIterations(runOnWorkers(
           plan,
           {makeKeyValueRow(0, 0), makeKeyValueRow(1, 0), makeKeyValueRow(2, 0)},
-          &options)),
+          [&](FixedPointOptions& run) {
+            run.orchestrationExecutor = options.orchestrationExecutor;
+            run.publishVerdict = options.publishVerdict;
+            run.awaitVerdict = options.awaitVerdict;
+          })),
       testing::UnorderedElementsAreArray(expected));
   EXPECT_TRUE(reordered->load());
 }
@@ -2736,7 +3105,7 @@ TEST_P(FixedPointTest, verdictRunAhead) {
                                const FixedPointOptions::LoopAddress& workerZero,
                                int32_t iteration,
                                bool converged) {
-    verdicts->publish(workerZero, iteration, converged);
+    verdicts->publish("w0", workerZero.nesting, iteration, converged);
     if (iteration == 2) {
       ranAhead->store(held->load());
       published->setValue();
@@ -2751,10 +3120,10 @@ TEST_P(FixedPointTest, verdictRunAhead) {
       return published->getSemiFuture()
           .within(std::chrono::seconds(30))
           .defer([verdicts, workerZero](folly::Try<folly::Unit>&&) {
-            return verdicts->get(workerZero, 1);
+            return verdicts->get("w0", workerZero.nesting, 1);
           });
     }
-    return verdicts->get(workerZero, iteration);
+    return verdicts->get("w0", workerZero.nesting, iteration);
   };
 
   std::vector<std::tuple<int64_t, int64_t, int64_t>> expected{
@@ -2766,7 +3135,11 @@ TEST_P(FixedPointTest, verdictRunAhead) {
       withIterations(runOnWorkers(
           firstUnconvergedRowPlan(planBuilder()),
           {makeKeyValueRow(0, 0), makeKeyValueRow(1, 0), makeKeyValueRow(2, 0)},
-          &options)),
+          [&](FixedPointOptions& run) {
+            run.orchestrationExecutor = options.orchestrationExecutor;
+            run.publishVerdict = options.publishVerdict;
+            run.awaitVerdict = options.awaitVerdict;
+          })),
       testing::UnorderedElementsAreArray(expected));
   EXPECT_TRUE(ranAhead->load());
 }
@@ -3059,6 +3432,17 @@ TEST_P(FixedPointTest, verdictFailures) {
   auto builder = planBuilder();
   auto run = [&](ConvergenceConfig convergence,
                  const FixedPointOptions* options = nullptr) {
+    std::function<void(FixedPointOptions&)> customize;
+    if (options != nullptr) {
+      customize = [options](FixedPointOptions& runOptions) {
+        if (options->publishVerdict) {
+          runOptions.publishVerdict = options->publishVerdict;
+        }
+        if (options->awaitVerdict) {
+          runOptions.awaitVerdict = options->awaitVerdict;
+        }
+      };
+    }
     auto plan =
         builder.newPlan()
             .fixedPoint(
@@ -3070,7 +3454,7 @@ TEST_P(FixedPointTest, verdictFailures) {
                 std::move(convergence))
             .planNode();
     return runOnWorkers(
-        plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 0)}, options);
+        plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 0)}, customize);
   };
 
   VELOX_ASSERT_THROW(
@@ -3092,7 +3476,7 @@ TEST_P(FixedPointTest, verdictFailures) {
           /*maxIterations=*/100)),
       "The convergence sequence must produce exactly one row");
 
-  auto options = localOptions();
+  FixedPointOptions options;
   options.publishVerdict =
       [](const FixedPointOptions::LoopAddress& /*workerZero*/,
          int32_t /*iteration*/,
@@ -3101,7 +3485,7 @@ TEST_P(FixedPointTest, verdictFailures) {
       run(sumVerdict(builder, schema, "sum(val)", "total >= 100"), &options),
       "Injected publish failure");
 
-  options = localOptions();
+  options = FixedPointOptions{};
   options.awaitVerdict =
       [](const FixedPointOptions::LoopAddress& /*workerZero*/,
          int32_t /*iteration*/,
@@ -3408,16 +3792,22 @@ TEST_P(FixedPointTest, kMeansTwoWorkers) {
                                const FixedPointOptions::LoopAddress& workerZero,
                                int32_t iteration,
                                bool converged) {
-    verdicts->publish(workerZero, iteration, converged);
+    verdicts->publish("w0", workerZero.nesting, iteration, converged);
   };
   options.awaitVerdict = [verdicts](
                              const FixedPointOptions::LoopAddress& workerZero,
                              int32_t iteration,
                              const folly::CancellationToken& /*cancel*/) {
-    return verdicts->get(workerZero, iteration);
+    return verdicts->get("w0", workerZero.nesting, iteration);
   };
   EXPECT_THAT(
-      withIterations(runOnWorkers(plan, pointShards, &options)),
+      withIterations(runOnWorkers(
+          plan,
+          pointShards,
+          [&](FixedPointOptions& run) {
+            run.publishVerdict = options.publishVerdict;
+            run.awaitVerdict = options.awaitVerdict;
+          })),
       testing::UnorderedElementsAreArray(expected));
 }
 
@@ -4010,11 +4400,6 @@ TEST_P(FixedPointTest, verdictOwnDriver) {
   AssertQueryBuilder(node)
       .maxDrivers(4)
       .fixedPointOptions(&options)
-      .outputTransportOptions(outputTransportOptions())
-      .beforeTaskStart([&](exec::Task& task) {
-        task.addSplit(node->id(), workersSplit({task.taskId()}));
-        task.noMoreSplits(node->id());
-      })
       .countResults(task);
 
   const auto planStats = toPlanStats(task->taskStats());
@@ -4421,8 +4806,6 @@ TEST_P(FixedPointTest, stageDrivers) {
       AssertQueryBuilder(plan)
           .maxDrivers(5)
           .fixedPointOptions(&options)
-          .outputTransportOptions(outputTransportOptions())
-          .split(fixedPoint->id(), workersSplit({"w0"}))
           .countResults(task),
       4);
 
@@ -4478,7 +4861,7 @@ TEST_P(FixedPointTest, missingOrchestrationExecutor) {
 
 // A parallel fixed point with a verdict plan needs both verdict hooks, with any
 // number of workers: a loop that only gathers to worker 0 runs on as many
-// workers as the FixedPointSplit names.
+// workers as the application creates.
 TEST_P(FixedPointTest, missingVerdictHooks) {
   auto schema = ROW({"key", "val"}, BIGINT());
   auto builder = planBuilder();
@@ -4619,7 +5002,6 @@ DEBUG_ONLY_TEST_P(FixedPointTest, loopStartsAfterDrivers) {
       }));
   AssertQueryBuilder(countingNode())
       .fixedPointOptions(&options)
-      .outputTransportOptions(outputTransportOptions())
       .copyResults(pool());
   EXPECT_EQ(countAtDrivers, 0);
 }
@@ -4741,7 +5123,7 @@ DEBUG_ONLY_TEST_P(FixedPointTest, failedInitialPlanStopsDriversFirst) {
 DEBUG_ONLY_TEST_P(FixedPointTest, failedBodyPlanStopsChainFirst) {
   // A materialized consumer starts once its producer commits, so a producer
   // that fails has no consumer on thread.
-  if (GetParam() == Shuffle::kMaterialized) {
+  if (isMaterializedShuffle()) {
     return;
   }
   auto schema = ROW({"id", "val"}, BIGINT());
@@ -4785,8 +5167,6 @@ DEBUG_ONLY_TEST_P(FixedPointTest, failedBodyPlanStopsChainFirst) {
       /*onError=*/nullptr,
       /*onObserved=*/nullptr,
       &localOptions());
-  task->addSplit(node->id(), workersSplit({task->taskId()}));
-  task->noMoreSplits(node->id());
 
   auto held = std::make_shared<HeldDriver>();
   auto numProducerBatches = std::make_shared<std::atomic_int>(0);
@@ -5069,8 +5449,6 @@ TEST_P(FixedPointTest, abortReleasesTask) {
         "abort-after-verdict",
         &options);
     owner = task.get();
-    task->addSplit(verdictNode->id(), workersSplit({task->taskId()}));
-    task->noMoreSplits(verdictNode->id());
     task->start(/*maxDrivers=*/1);
     // The count is taken on the loop's thread.
     EXPECT_TRUE(
@@ -5079,22 +5457,11 @@ TEST_P(FixedPointTest, abortReleasesTask) {
   }
 
   {
-    SCOPED_TRACE("The FixedPointSplit never arrives");
-    auto task =
-        makeTask(node, exec::Task::ExecutionMode::kParallel, "no-peers");
-    task->start(/*maxDrivers=*/1);
-    waitForInitialization(*task);
-    abortAndExpectReleased(std::move(task));
-  }
-
-  {
     SCOPED_TRACE("The second peer never starts");
     // The iteration's sub-tasks wait for the missing peer.
     auto task =
         makeTask(node, exec::Task::ExecutionMode::kParallel, "missing-peer");
     task->start(/*maxDrivers=*/1);
-    task->addSplit(node->id(), workersSplit({task->taskId(), "missing"}));
-    task->noMoreSplits(node->id());
     waitForInitialization(*task);
     abortAndExpectReleased(std::move(task));
   }
@@ -5233,111 +5600,33 @@ DEBUG_ONLY_TEST_P(FixedPointTest, splitForEndedConsumerReleasesProducer) {
   expectProducerFinished(*lateUpstream);
 }
 
-// The application names a loop's workers with exactly one FixedPointSplit,
-// which names each worker once, and each worker's destination must index them.
-// The body here stays local and the convergence gathers to worker 0, so the
-// plan alone gives the loop one worker, while the split names the rest.
-TEST_P(FixedPointTest, fixedPointSplit) {
-  {
-    SCOPED_TRACE("Names");
-    VELOX_ASSERT_THROW(
-        exec::FixedPointSplit({}), "FixedPointSplit names no workers");
-    VELOX_ASSERT_THROW(
-        exec::FixedPointSplit({"w0", ""}),
-        "Empty worker name in FixedPointSplit");
-    VELOX_ASSERT_THROW(
-        exec::FixedPointSplit({"w0", "w1", "w0"}),
-        "Duplicate worker in FixedPointSplit: w0");
-    const exec::FixedPointSplit split({"w0", "w1"});
-    ASSERT_EQ(
-        exec::FixedPointSplit::create(split.serialize())->workers,
-        split.workers);
-  }
-
+// A loop whose worker 0 alone writes every worker's state runs as one worker:
+// here the body gathers before its last plan.  Any other worker is refused.
+TEST_P(FixedPointTest, singleWorkerRefusesPeers) {
   auto schema = ROW({"key", "val"}, BIGINT());
   auto builder = planBuilder();
-  auto node = builder.newPlan()
-                  .fixedPoint(
-                      core::VectorState("values", schema)
-                          .initial(builder.newPlan()
-                                       .values({makeKeyValueRow(0, 1)})
-                                       .planNode()),
-                      builder.newPlan().stateSource("values", schema),
-                      sumVerdict(builder, schema, "count(*)", "total >= 100"))
-                  .planNode();
-
-  auto options = localOptions();
-  options.publishVerdict = noOpPublishVerdict();
-  options.awaitVerdict = alwaysTrueAwaitVerdict();
-  {
-    SCOPED_TRACE("Exactly one split");
-    VELOX_ASSERT_THROW(
-        AssertQueryBuilder(node)
-            .fixedPointOptions(&options)
-            .outputTransportOptions(outputTransportOptions())
-            .beforeTaskStart([&](exec::Task& task) {
-              task.addSplit(node->id(), workersSplit({task.taskId()}));
-              task.addSplit(node->id(), workersSplit({task.taskId()}));
-            })
-            .copyResults(pool()),
-        "Duplicate FixedPointSplit for fixed point");
-    VELOX_ASSERT_THROW(
-        AssertQueryBuilder(node)
-            .fixedPointOptions(&options)
-            .outputTransportOptions(outputTransportOptions())
-            .beforeTaskStart(
-                [&](exec::Task& task) { task.noMoreSplits(node->id()); })
-            .copyResults(pool()),
-        "Missing FixedPointSplit for fixed point that reads its peers");
-  }
-  {
-    SCOPED_TRACE("Destination out of range");
-    VELOX_ASSERT_THROW(
-        AssertQueryBuilder(node)
-            .fixedPointOptions(&options)
-            .outputTransportOptions(outputTransportOptions())
-            .destination(1)
-            .beforeTaskStart([&](exec::Task& task) {
-              task.addSplit(node->id(), workersSplit({task.taskId()}));
-              task.noMoreSplits(node->id());
-            })
-            .copyResults(pool()),
-        "Worker destination out of range of the workers the FixedPointSplit "
-        "names");
-  }
-  {
-    SCOPED_TRACE("Worker 0 alone writing every worker's state");
-    // The body gathers before its last plan, so only worker 0 writes state,
-    // and the loop runs as exactly one worker.
-    auto gathering =
-        builder.newPlan()
-            .fixedPoint(
-                std::vector<StateDeclarationPtr>{
-                    core::VectorState("values", schema)
-                        .initial(builder.newPlan()
-                                     .values({makeKeyValueRow(0, 1)})
-                                     .planNode())},
-                std::vector<core::PlanNodePtr>{
-                    builder.newPlan()
-                        .stateSource("values", schema)
-                        .gather()
-                        .planNode(),
-                    builder.newPlan().exchange(schema).planNode()},
-                ConvergenceConfig::withMaxIterations(1),
-                /*outputStateEntry=*/"values")
-            .planNode();
-    VELOX_ASSERT_THROW(
-        AssertQueryBuilder(gathering)
-            .fixedPointOptions(&options)
-            .outputTransportOptions(outputTransportOptions())
-            .beforeTaskStart([&](exec::Task& task) {
-              task.addSplit(
-                  gathering->id(), workersSplit({task.taskId(), "peer"}));
-              task.noMoreSplits(gathering->id());
-            })
-            .copyResults(pool()),
-        "Wrong number of workers in FixedPointSplit");
-  }
+  auto gathering = builder.newPlan()
+                       .fixedPoint(
+                           std::vector<StateDeclarationPtr>{
+                               core::VectorState("values", schema)
+                                   .initial(builder.newPlan()
+                                                .values({makeKeyValueRow(0, 1)})
+                                                .planNode())},
+                           std::vector<core::PlanNodePtr>{
+                               builder.newPlan()
+                                   .stateSource("values", schema)
+                                   .gather()
+                                   .planNode(),
+                               builder.newPlan().exchange(schema).planNode()},
+                           ConvergenceConfig::withMaxIterations(1),
+                           /*outputStateEntry=*/"values")
+                       .planNode();
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(gathering)
+          .fixedPointOptions(&localOptions())
+          .destination(1)
+          .copyResults(pool()),
+      "Fixed point runs on one worker, but this is worker 1");
 }
 
 // A split addressed to a node that reads none is a coordinator bug, rejected as
@@ -5597,12 +5886,12 @@ TEST_P(FixedPointTest, trailingTableScan) {
 }
 
 // A fixed point whose body and convergence plans are one plan each shuffles
-// nothing, so it runs in parallel without FixedPointOptions::producerTaskId and
-// producerSplits.
+// nothing, so it runs in parallel without FixedPointOptions::prepareStep and
+// inputSplits.
 TEST_P(FixedPointTest, parallelWithoutProducerHooks) {
   FixedPointOptions options = localOptions();
-  options.producerTaskId = nullptr;
-  options.producerSplits = nullptr;
+  options.prepareStep = nullptr;
+  options.inputSplits = nullptr;
 
   // 0 -> 1 -> 2 -> 3: converges at val 3.
   auto expected = makeRowVector({
@@ -5611,7 +5900,6 @@ TEST_P(FixedPointTest, parallelWithoutProducerHooks) {
   });
   AssertQueryBuilder(countingNode())
       .fixedPointOptions(&options)
-      .outputTransportOptions(outputTransportOptions())
       .assertResults(expected);
 }
 

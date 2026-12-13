@@ -17,6 +17,7 @@
 
 #include <folly/CancellationToken.h>
 #include <folly/Executor.h>
+#include <folly/container/F14Map.h>
 #include <folly/futures/Future.h>
 
 #include <compare>
@@ -30,15 +31,22 @@ struct ConnectorSplit;
 } // namespace facebook::velox::connector
 
 namespace facebook::velox::core {
-class PartitionedOutputNode;
+class FixedPointNode;
+class MultiStagePlan;
+struct Stage;
 } // namespace facebook::velox::core
 
 namespace facebook::velox::exec {
 
 /// Hooks an application passes to Task::create for a plan containing a
-/// FixedPointNode.  The fixed point generates no task ids and reaches no
-/// worker by itself: the application names the workers of a loop with a
-/// FixedPointSplit and supplies the rest through these hooks.
+/// FixedPointNode.  The application creates a loop's workers, one task each,
+/// and supplies through these hooks the task ids, locations and splits the
+/// loop uses.  The loop names a worker only by its index, its task's
+/// destination; turning an index into something the application can reach is
+/// the application's job.  The application creates a task for each worker
+/// the plan's stages run on, destinations 0 through n - 1, where n is at
+/// least FixedPointNode::numWorkers(): the loop cannot tell that a worker is
+/// missing, and its consumers would wait for that worker's producers.
 struct FixedPointOptions {
   /// One level of nesting: the id of the nested FixedPointNode, and the
   /// iteration of the enclosing loop that runs it.  The iteration is 0 for a
@@ -50,15 +58,21 @@ struct FixedPointOptions {
     auto operator<=>(const NestingStep& other) const = default;
   };
 
-  /// Identifies one loop of one worker.  'worker' is the application's name
-  /// for the worker, from the top-level loop's FixedPointSplit.  'nesting'
-  /// locates the loop within the worker: empty for a top-level fixed point, one
-  /// step per enclosing loop, outermost first.  Every worker runs a copy of the
-  /// same plan, so the loops of one worker and of its peers that run in
-  /// lockstep have equal nesting.
+  /// Identifies one loop of one worker.  'worker' is the worker's index, its
+  /// task's destination.  'nesting' locates the loop within the worker: empty
+  /// for a top-level fixed point, one step per enclosing loop, outermost
+  /// first.  Every worker runs a copy of the same plan, so the loops of one
+  /// worker and of its peers that run in lockstep have equal nesting.
   struct LoopAddress {
-    std::string worker;
+    int32_t worker;
     std::vector<NestingStep> nesting;
+
+    /// Returns the number of workers this loop runs on when 'fixedPoint', the
+    /// top-level fixed point, runs on 'numTopLevelWorkers' (see
+    /// core::FixedPointNode::numWorkersAt()).
+    int32_t numWorkers(
+        const core::FixedPointNode& fixedPoint,
+        int32_t numTopLevelWorkers) const;
   };
 
   /// Identifies one producer of a loop: the stage whose root is the
@@ -70,46 +84,85 @@ struct FixedPointOptions {
     std::string planNodeId;
   };
 
-  /// The splits through which a consumer reads a producer.
-  using ProducerSplits =
-      std::vector<std::shared_ptr<connector::ConnectorSplit>>;
+  /// What the loop creates a producer sub-task with.
+  struct Producer {
+    /// The sub-task's id.  MUST encode the iteration: an id reused across
+    /// iterations lets a consumer read a stale producer.
+    std::string taskId;
 
-  /// Returns the task id under which this worker creates 'producer', whose
-  /// 'loop' is this worker's.  Required for a fixed point whose stages are
-  /// joined by shuffle.  The id MUST encode the iteration: an id reused across
-  /// iterations lets a consumer read a stale producer.
-  std::function<std::string(const ProducerAddress& producer)> producerTaskId;
+    /// The sub-task's output transport options (see
+    /// core::PlanFragment::outputTransportOptions), which describe the
+    /// producer's output to its transport: where a durable producer writes,
+    /// or, for a streaming broadcast or arbitrary output, how many tasks read
+    /// it (see DefaultOutputBufferManager::initializeTask).  Empty for a
+    /// transport that needs none.
+    std::string outputTransportOptions;
+  };
 
-  /// Resolves to the splits through which worker 'consumer' reads 'producer',
-  /// which a peer created; 'output' is the producer's root.  Which partition
-  /// of the output the consumer reads depends on the transport: a streaming
-  /// broadcast keeps a buffer per consumer, a durable one writes one copy.
-  /// The splits are added to the consumer's Exchange, so the application
-  /// returns whatever splits the ExchangeSource of the plan's transport
-  /// expects, and resolves the future once they can be read.  The loop starts
-  /// a consumer when its first split arrives, or once every future it waits on
-  /// has resolved with no splits.  For example:
-  ///  - A streaming transport resolves at once, with one split that reads the
-  ///    live producer task; the consumer's Exchange asks that task for its
-  ///    partition.
-  ///  - A durable transport resolves once the producer has committed, with
-  ///    one split per committed location of the consumer's partition --
-  ///    'consumer', or 0 for a broadcast -- or none when the partition has
-  ///    no rows.
-  /// Required with 'producerTaskId'.  The two hooks must agree: the splits
-  /// for 'producer' read the task the peer created under
-  /// producerTaskId(producer).  A failed future fails the caller's loop.
-  /// Once the producer or any worker of the query fails, the application must,
-  /// within bounded time, fail a pending future or end the caller's task, as
-  /// for awaitVerdict.  The loop stops waiting, and requests 'cancel', once
-  /// the caller's tasks for the iteration have finished or its own task ends.
-  /// Runs on the orchestration executor, so it may not block.
-  std::function<folly::SemiFuture<ProducerSplits>(
-      const ProducerAddress& producer,
-      const core::PartitionedOutputNode& output,
-      int32_t consumer,
+  /// Resolves to the producers this worker runs in 'iteration' of the loop at
+  /// 'self', keyed by stage id: one entry for each of 'producerStageIds', the
+  /// stages of 'plan' whose root is a PartitionedOutput.  plan.consumer(id) is
+  /// the stage that reads a producer.  Called before the loop creates the
+  /// sub-tasks of a step whose plan shuffles -- the body, the convergence, or
+  /// both -- when this worker runs a producer in it; the loop creates them,
+  /// all together, once the future resolves.  The loop does not copy its own
+  /// task's options into a sub-task: the application names where each
+  /// producer writes, so a step's output never shares storage with another
+  /// step's or with the loop task's own output.  Required for a fixed point
+  /// whose stages are joined by shuffle.  A failed future fails the caller's
+  /// loop.  Runs on the orchestration executor, so it may not block.
+  std::function<folly::SemiFuture<folly::F14FastMap<int32_t, Producer>>(
+      const LoopAddress& self,
+      int32_t iteration,
+      const core::MultiStagePlan& plan,
+      const std::vector<int32_t>& producerStageIds,
       folly::CancellationToken cancel)>
-      producerSplits;
+      prepareStep;
+
+  /// The splits through which a consumer reads its partition of an output.
+  using InputSplits = std::vector<std::shared_ptr<connector::ConnectorSplit>>;
+
+  /// Resolves to the splits through which the worker at 'self' reads its
+  /// partition of the output of stage 'producer' -- its index, or 0 for a
+  /// broadcast -- in 'iteration' of the loop: the output of every worker that
+  /// runs the stage.  The stage's root is its PartitionedOutput, and
+  /// producer.numTasks(self.numWorkers(...)), for the number of workers this
+  /// loop runs on, gives the workers that run it, from worker 0.  Called once
+  /// for each input of each consumer this worker runs.  The splits need not
+  /// map one to one to producers.  The splits are added to the consumer's
+  /// Exchange, so the application returns whatever splits the ExchangeSource
+  /// of the plan's transport expects, and resolves the future once they can be
+  /// read.  The loop starts a consumer when the first of its futures resolves
+  /// with splits, or once all of them have resolved with none.  For example:
+  ///  - A streaming transport resolves at once, with one split per producer
+  ///    that reads the live producer task.
+  ///  - A durable transport resolves once every producer has committed, with
+  ///    the splits the transport makes of their committed output, or none
+  ///    when the partition has no rows.
+  /// Required with 'prepareStep'.  The splits must read the tasks the
+  /// producers' workers created under the ids 'prepareStep' gave them.  A
+  /// failed future fails the caller's loop.  Once a producer or any worker of
+  /// the query fails, the application must, within bounded time, fail a
+  /// pending future or end the caller's task, as for awaitVerdict.  The loop
+  /// stops waiting, and requests 'cancel', once the caller's tasks for the
+  /// iteration have finished or its own task ends.  Runs on the orchestration
+  /// executor, so it may not block.
+  std::function<folly::SemiFuture<InputSplits>(
+      const LoopAddress& self,
+      int32_t iteration,
+      const core::Stage& producer,
+      folly::CancellationToken cancel)>
+      inputSplits;
+
+  /// Called when 'producer', which this worker runs, has finished: a durable
+  /// producer has then committed its output.  An application whose consumers
+  /// learn of producers through a third party, such as a coordinator, reports
+  /// the producer's committed output here; waiting for 'iterationFinished'
+  /// would deadlock, since a worker finishes an iteration only after its
+  /// consumers have read every peer's producers.  Not called for a producer
+  /// that fails.  A call that throws fails the caller's loop.  Optional.  Runs
+  /// on the orchestration executor, so it may not block.
+  std::function<void(const ProducerAddress& producer)> producerFinished;
 
   /// Called when this worker has finished 'iteration' of the loop at 'self':
   /// every stage it runs in that iteration has finished.  A producer whose
@@ -144,8 +197,10 @@ struct FixedPointOptions {
   /// through it, and a worker's failure surfaces there as it does for the
   /// shuffles.  Both are required for a verdict plan in parallel mode.
   ///
-  /// Both hooks receive worker 0's address, so an application keys verdicts on
-  /// it directly.  An application can rely on:
+  /// Both hooks receive worker 0's address, {0, nesting}, which every query
+  /// in the process shares, so an application keys verdicts on the nesting
+  /// together with its own name for worker 0, such as worker 0's task id.  An
+  /// application can rely on:
   ///  - Worker 0 publishes each iteration's verdict once, in order.
   ///  - Worker 0 starts iteration t+1 only when the verdict for t is "not
   ///    converged".  It can publish later verdicts before every worker has

@@ -447,21 +447,40 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   };
 
   // A two-plan chain shuffling across two workers is the valid baseline each
-  // case below mutates, and it is what numWorkers()/requiresSplits() report.
+  // case below mutates, and it is what numWorkers()/readsPeers() report.  Its
+  // plans read no split source, so it takes no splits.
   {
     auto node = fixedPoint(
         {shuffleOut("p", stateSource(), 2, schema), exchange("e", schema)},
         noConvergence());
     EXPECT_EQ(node->numWorkers(), 2);
-    EXPECT_TRUE(node->requiresSplits());
+    EXPECT_TRUE(node->readsPeers());
+    EXPECT_FALSE(node->requiresSplits());
     EXPECT_FALSE(node->requiresSingleWorker());
   }
 
-  // A non-shuffling body is one worker and needs no peer splits.
+  // A non-shuffling body is one worker and reads no peers.
   {
     auto node = fixedPoint({stateSource()}, noConvergence());
     EXPECT_EQ(node->numWorkers(), 1);
+    EXPECT_FALSE(node->readsPeers());
     EXPECT_FALSE(node->requiresSplits());
+    EXPECT_FALSE(node->requiresSingleWorker());
+  }
+
+  // An initial plan that reads an Exchange takes splits, though the body reads
+  // no peers.
+  {
+    auto node = std::make_shared<FixedPointNode>(
+        "fp",
+        std::vector<StateDeclarationPtr>{
+            std::make_shared<VectorStateDeclaration>(
+                "n", schema_, exchange("init"), /*append=*/true)},
+        std::vector<PlanNodePtr>{stateSource()},
+        noConvergence(),
+        "n");
+    EXPECT_TRUE(node->requiresSplits());
+    EXPECT_FALSE(node->readsPeers());
     EXPECT_FALSE(node->requiresSingleWorker());
   }
 
@@ -923,15 +942,14 @@ TEST_F(FixedPointPlanNodesTest, deltaEmptyValidation) {
       "non-shuffling fixed point");
 }
 
-// A nested fixed point runs on the peers the enclosing loop was assigned, so
+// A nested fixed point runs on the enclosing loop's workers, so
 // the enclosing loop has to know it shuffles: it must report the same width and
-// ask the coordinator for splits, or the nested exchanges wait on peers nobody
-// named.
+// read its peers, or the nested exchanges wait on peers that never run.
 TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
   auto schema = schema_;
 
   // The enclosing loop does not shuffle itself, but adopts the nested width and
-  // the nested split requirement.
+  // reads its peers.
   {
     auto outer = std::make_shared<FixedPointNode>(
         "fp",
@@ -941,7 +959,35 @@ TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
         noConvergence(),
         "n");
     EXPECT_EQ(outer->numWorkers(), 2);
-    EXPECT_TRUE(outer->requiresSplits());
+    EXPECT_TRUE(outer->readsPeers());
+    EXPECT_FALSE(outer->requiresSplits());
+    // The body's stage runs on every worker, and so does the loop nested in it.
+    EXPECT_EQ(outer->numWorkersAt({}, 2), 2);
+    EXPECT_EQ(outer->numWorkersAt({"in"}, 2), 2);
+    VELOX_ASSERT_USER_THROW(
+        outer->numWorkersAt({"g"}, 2), "No fixed point g nested in fp");
+  }
+
+  // A loop nested in a stage that runs on worker 0 runs on worker 0 alone,
+  // though the loop enclosing it runs on three.
+  {
+    auto nested = std::make_shared<FixedPointNode>(
+        "in",
+        std::vector<StateDeclarationPtr>{declaration("m")},
+        std::vector<PlanNodePtr>{stateSource("is", "m")},
+        noConvergence(),
+        "m");
+    auto outer = fixedPoint(
+        {PartitionedOutputNode::single(
+             "p0",
+             schema,
+             ShuffleOptions{.serdeKind = "Presto"},
+             stateSource()),
+         shuffleOut("p1", beside("g", exchange("e0"), nested), 3),
+         exchange("e1")},
+        noConvergence());
+    EXPECT_EQ(outer->numWorkers(), 3);
+    EXPECT_EQ(outer->numWorkersAt({"in"}, 3), 1);
   }
 
   // A nested loop runs on the workers that run the plan hosting it, so it
@@ -1023,7 +1069,8 @@ TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
         convergenceHosting(shufflingVerdictLoop("cin", 2)), 10);
     auto outer = withVerdictState({stateSource()}, std::move(convergence));
     EXPECT_EQ(outer->numWorkers(), 2);
-    EXPECT_TRUE(outer->requiresSplits());
+    EXPECT_TRUE(outer->readsPeers());
+    EXPECT_FALSE(outer->requiresSplits());
   }
 
   // A nested loop wider than the body leaves the body's root on fewer workers

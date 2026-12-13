@@ -26,35 +26,20 @@
 namespace facebook::velox::exec::file_exchange {
 namespace {
 
-constexpr std::string_view kExchangeOutputFilePrefix{"file-exchange:"};
+constexpr std::string_view kExchangeOutputFilePrefix{"file-exchange-commit:"};
+constexpr std::string_view kExchangeSplitPrefix{"file-exchange:"};
 
-} // namespace
-
-std::string ExchangeOutputFile::serialize() const {
-  VELOX_CHECK(!path.empty(), "Exchange output file path cannot be empty");
-  VELOX_CHECK_LE(size, std::numeric_limits<int64_t>::max());
-  return std::string{kExchangeOutputFilePrefix} +
-      folly::toJson(
-             folly::dynamic::object("path", path)(
-                 "size", static_cast<int64_t>(size))(
-                 "checksum", static_cast<int64_t>(checksum)));
+folly::dynamic toDynamic(const ExchangeOutputFile& file) {
+  VELOX_CHECK(!file.path.empty(), "Exchange output file path cannot be empty");
+  VELOX_CHECK_LE(file.size, std::numeric_limits<int64_t>::max());
+  return folly::dynamic::object("path", file.path)(
+      "size", static_cast<int64_t>(file.size))(
+      "checksum", static_cast<int64_t>(file.checksum));
 }
 
-bool ExchangeOutputFile::serialized(std::string_view value) {
-  return value.starts_with(kExchangeOutputFilePrefix);
-}
-
-ExchangeOutputFile ExchangeOutputFile::deserialize(std::string_view value) {
-  VELOX_CHECK(serialized(value), "Invalid exchange output file: {}", value);
-
-  folly::dynamic metadata;
-  try {
-    metadata = folly::parseJson(
-        std::string{value.substr(kExchangeOutputFilePrefix.size())});
-  } catch (const std::exception& error) {
-    VELOX_FAIL("Invalid exchange output file: {}: {}", value, error.what());
-  }
-
+ExchangeOutputFile fromDynamic(
+    const folly::dynamic& metadata,
+    std::string_view value) {
   VELOX_CHECK(
       metadata.isObject() && metadata.count("path") == 1 &&
           metadata.count("size") == 1 && metadata.count("checksum") == 1,
@@ -67,12 +52,64 @@ ExchangeOutputFile ExchangeOutputFile::deserialize(std::string_view value) {
           metadata["checksum"].asInt() <= std::numeric_limits<uint32_t>::max(),
       "Invalid exchange output file metadata: {}",
       value);
-
   return {
       .path = metadata["path"].asString(),
       .size = static_cast<uint64_t>(metadata["size"].asInt()),
       .checksum = static_cast<uint32_t>(metadata["checksum"].asInt()),
   };
+}
+
+folly::dynamic
+parse(std::string_view value, std::string_view prefix, std::string_view what) {
+  try {
+    return folly::parseJson(std::string{value.substr(prefix.size())});
+  } catch (const std::exception& error) {
+    VELOX_FAIL("Invalid {}: {}: {}", what, value, error.what());
+  }
+}
+
+} // namespace
+
+std::string ExchangeOutputFile::serialize() const {
+  return std::string{kExchangeOutputFilePrefix} +
+      folly::toJson(toDynamic(*this));
+}
+
+bool ExchangeOutputFile::serialized(std::string_view value) {
+  return value.starts_with(kExchangeOutputFilePrefix);
+}
+
+ExchangeOutputFile ExchangeOutputFile::deserialize(std::string_view value) {
+  VELOX_CHECK(serialized(value), "Invalid exchange output file: {}", value);
+  return fromDynamic(
+      parse(value, kExchangeOutputFilePrefix, "exchange output file"), value);
+}
+
+std::string ExchangeSplit::serialize() const {
+  VELOX_CHECK(!files.empty(), "Exchange split must read a file");
+  folly::dynamic serializedFiles = folly::dynamic::array;
+  for (const auto& file : files) {
+    serializedFiles.push_back(toDynamic(file));
+  }
+  return std::string{kExchangeSplitPrefix} + folly::toJson(serializedFiles);
+}
+
+bool ExchangeSplit::serialized(std::string_view value) {
+  return value.starts_with(kExchangeSplitPrefix);
+}
+
+ExchangeSplit ExchangeSplit::deserialize(std::string_view value) {
+  VELOX_CHECK(serialized(value), "Invalid exchange split: {}", value);
+  const auto metadata = parse(value, kExchangeSplitPrefix, "exchange split");
+  VELOX_CHECK(
+      metadata.isArray() && !metadata.empty(),
+      "Exchange split must read a file: {}",
+      value);
+  ExchangeSplit split;
+  for (const auto& file : metadata) {
+    split.files.push_back(fromDynamic(file, value));
+  }
+  return split;
 }
 
 } // namespace facebook::velox::exec::file_exchange

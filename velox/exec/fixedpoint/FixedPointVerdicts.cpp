@@ -20,18 +20,19 @@
 namespace facebook::velox::exec {
 
 void FixedPointVerdicts::publish(
-    const FixedPointOptions::LoopAddress& workerZero,
+    const std::string& workerZero,
+    const std::vector<FixedPointOptions::NestingStep>& nesting,
     int32_t iteration,
     bool converged) {
   auto locked = verdicts_.wlock();
-  auto [it, inserted] = (*locked)[workerZero.worker].try_emplace(
-      workerZero.nesting, Verdict{iteration, {}});
+  auto [it, inserted] =
+      (*locked)[workerZero].try_emplace(nesting, Verdict{iteration, {}});
   auto& verdict = it->second;
   VELOX_CHECK_LE(
       verdict.iteration,
       iteration,
       "Fixed point verdict published out of order: {}",
-      workerZero.worker);
+      workerZero);
   if (verdict.iteration < iteration) {
     verdict = Verdict{iteration, {}};
   }
@@ -39,11 +40,12 @@ void FixedPointVerdicts::publish(
 }
 
 folly::SemiFuture<bool> FixedPointVerdicts::get(
-    const FixedPointOptions::LoopAddress& workerZero,
+    const std::string& workerZero,
+    const std::vector<FixedPointOptions::NestingStep>& nesting,
     int32_t iteration) {
   auto locked = verdicts_.wlock();
-  auto [it, inserted] = (*locked)[workerZero.worker].try_emplace(
-      workerZero.nesting, Verdict{iteration, {}});
+  auto [it, inserted] =
+      (*locked)[workerZero].try_emplace(nesting, Verdict{iteration, {}});
   auto& verdict = it->second;
   if (iteration < verdict.iteration) {
     // Worker 0 starts an iteration only after one that did not converge.
@@ -54,7 +56,7 @@ folly::SemiFuture<bool> FixedPointVerdicts::get(
     VELOX_CHECK(
         verdict.promise.isFulfilled(),
         "Fixed point verdict must be published before the next is requested: {}",
-        workerZero.worker);
+        workerZero);
     verdict = Verdict{iteration, {}};
   }
   return verdict.promise.getSemiFuture();
