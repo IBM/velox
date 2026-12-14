@@ -190,7 +190,7 @@ TEST_F(ConversionsTest, toBoolean) {
             false,
             true,
             true,
-            false,
+            true,
         },
         /*truncate*/ true);
   }

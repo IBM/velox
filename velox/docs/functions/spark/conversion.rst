@@ -249,6 +249,22 @@ REAL maximum, which round to it. NaN and +/-Infinity are preserved.
 Cast to Boolean
 ---------------
 
+From integral and floating-point types
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+*(ANSI compliant)*
+
+Zero becomes false. Any other value becomes true, including NaN and infinity.
+
+::
+
+  SELECT cast(0 as boolean); -- false
+  SELECT cast(-0.0D as boolean); -- false
+  SELECT cast(12 as boolean); -- true
+  SELECT cast(0.1D as boolean); -- true
+  SELECT cast(cast('nan' as double) as boolean); -- true
+  SELECT cast(cast('inf' as double) as boolean); -- true
+
 From VARCHAR
 ^^^^^^^^^^^^
 
