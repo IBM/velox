@@ -17,6 +17,7 @@
 #pragma once
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Padded.h"
 
 #include <folly/CPortability.h>
 
@@ -889,18 +890,20 @@ void copyBitsBackward(
 /// contiguous bits of source are scattered in place. The positions of 'target'
 /// where 'targetMask' is 0 are 0. A sample use case is reading a column of
 /// boolean with nulls. The booleans from the column get inserted into the
-/// places given by ones in the present bitmap. All source, target and mask bit
-/// arrays are accessed at 64 bit width and must have a minimum of 64 bits plus
-/// one addressable byte after the last bit. Using std::vector as a
-/// bit array without explicit padding, for example, can crash with
-/// access to unmapped address if the vector happens to border on
-/// unmapped memory.
+/// places given by ones in the present bitmap.
+///
+/// Alignment: 'targetMask' must be 8-byte aligned. 'source' and 'target' need
+/// not be on x86: they are read and written as uint64_t words at byte offsets,
+/// which other targets may require aligned.
+/// Padding: simd::kPadding bytes after each argument. 'source' and
+/// 'targetMask' are read, and 'target' is read and rewritten, 8 bytes at a
+/// time, up to 7 bytes past their last byte.
 void scatterBits(
     int32_t numSource,
     int32_t numTarget,
-    const char* source,
-    const uint64_t* targetMask,
-    char* target);
+    Padded<const char> source,
+    Padded<const uint64_t> targetMask,
+    Padded<char> target);
 
 /// Extract bits from integer 'a' at the corresponding bit locations specified
 /// by 'mask' to contiguous low bits in return value; the remaining upper bits

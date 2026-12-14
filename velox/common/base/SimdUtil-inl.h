@@ -230,11 +230,12 @@ int32_t indicesOfSetBits(
     const uint64_t* bits,
     int32_t begin,
     int32_t end,
-    int32_t* result,
+    Padded<int32_t> paddedResult,
     const A&) {
   if (end <= begin) {
     return 0;
   }
+  int32_t* result = paddedResult.get();
   int32_t row = begin & ~63;
   auto originalResult = result;
   int32_t endWord = bits::roundUp(end, 64) / 64;
@@ -1061,11 +1062,12 @@ xsimd::batch<int16_t, A> gather(
     const int32_t* indices,
     int numIndices,
     const A& arch) {
+  // Loads only the 'numIndices' indices, so that 'indices' needs no padding.
   auto first = maskGather<int32_t, int32_t, kScale>(
       xsimd::batch<int32_t, A>::broadcast(0),
       leadingMask<int32_t>(numIndices, arch),
       reinterpret_cast<const int32_t*>(base),
-      indices,
+      loadGatherIndices<int32_t, int32_t>(indices, numIndices, arch),
       arch);
   xsimd::batch<int32_t, A> second;
   constexpr int kIndicesBatchSize = xsimd::batch<int32_t, A>::size;
@@ -1074,7 +1076,8 @@ xsimd::batch<int16_t, A> gather(
         xsimd::batch<int32_t, A>::broadcast(0),
         leadingMask<int32_t>(numIndices - kIndicesBatchSize, arch),
         reinterpret_cast<const int32_t*>(base),
-        indices + kIndicesBatchSize,
+        loadGatherIndices<int32_t, int32_t>(
+            indices + kIndicesBatchSize, numIndices - kIndicesBatchSize, arch),
         arch);
   } else {
     second = xsimd::batch<int32_t, A>::broadcast(0);

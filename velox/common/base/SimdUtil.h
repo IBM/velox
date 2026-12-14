@@ -22,6 +22,7 @@
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Padded.h"
 
 #include <folly/Likely.h>
 #include <xsimd/xsimd.hpp>
@@ -50,13 +51,31 @@ bool initializeSimdUtil();
 // 'begin' to 'end' are considered and the return value is the number
 // of found set bits. For bits 0xff and begin 2 and end 5 we have a return value
 // of 3 and indices is set to {2, 3, 4}.
+//
+// Alignment: 'bits' must be 8-byte aligned and 'indices' 4-byte aligned.
+// Padding: simd::kPadding bytes after 'indices'. A dense byte of 'bits' stores
+// a full batch of indices, up to 7 past the last one written.
+template <typename A = xsimd::default_arch>
+int32_t indicesOfSetBits(
+    const uint64_t* bits,
+    int32_t begin,
+    int32_t end,
+    Padded<int32_t> indices,
+    const A& = {});
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+/// Legacy API. Prefer the overload that takes Padded indices.
 template <typename A = xsimd::default_arch>
 int32_t indicesOfSetBits(
     const uint64_t* bits,
     int32_t begin,
     int32_t end,
     int32_t* indices,
-    const A& = {});
+    const A& arch = {}) {
+  return indicesOfSetBits(
+      bits, begin, end, Padded<int32_t>::assumePadded(indices), arch);
+}
+#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
 
 namespace detail {
 extern int32_t byteSetBits[256][8];
@@ -317,6 +336,11 @@ xsimd::batch<T, A> maskGather(
 }
 
 // Same as 'maskGather' above but read indices from memory.
+//
+// Alignment: 'base' must be aligned to alignof(T) and 'indices' to
+// alignof(IndexType).
+// Padding: simd::kPadding bytes after 'indices' on AVX2, which loads a full
+// batch of indices whatever 'mask' is.
 template <
     typename T,
     typename IndexType,
@@ -326,13 +350,19 @@ xsimd::batch<T, A> maskGather(
     xsimd::batch<T, A> src,
     xsimd::batch_bool<T, A> mask,
     const T* base,
-    const IndexType* indices,
+    Padded<const IndexType> indices,
     const A& arch = {}) {
   using Impl = detail::Gather<T, IndexType, A>;
-  return Impl::template maskApply<kScale>(src, mask, base, indices, arch);
+  return Impl::template maskApply<kScale>(src, mask, base, indices.get(), arch);
 }
 
 // Loads up to 16 non-contiguous 16 bit values from 32-bit indices at 'indices'.
+//
+// Alignment: 'base' must be 2-byte aligned and 'indices' 4-byte aligned. On
+// targets without AVX2, each element is read as an int32_t at 'base' plus 2
+// times its index, which can be misaligned.
+// Padding: simd::kPadding bytes after 'base', whose elements are read 4 bytes
+// at a time. Not required after 'indices'.
 template <int kScale = sizeof(int16_t), typename A = xsimd::default_arch>
 xsimd::batch<int16_t, A> gather(
     const int16_t* base,
@@ -379,10 +409,15 @@ template <typename T, typename A, size_t kSizeT = sizeof(T)>
 struct MaskLoad;
 }
 
+/// Alignment: 'addr' must be aligned to alignof(T).
+/// Padding: simd::kPadding bytes on targets without AVX2, whose fallback loads
+/// a full batch and then masks it.
 template <typename T, typename A = xsimd::default_arch>
-xsimd::batch<T, A>
-maskLoad(const T* addr, xsimd::batch_bool<T, A> mask, const A& arch = {}) {
-  return detail::MaskLoad<T, A>::apply(addr, mask, arch);
+xsimd::batch<T, A> maskLoad(
+    Padded<const T> addr,
+    xsimd::batch_bool<T, A> mask,
+    const A& arch = {}) {
+  return detail::MaskLoad<T, A>::apply(addr.get(), mask, arch);
 }
 
 namespace detail {

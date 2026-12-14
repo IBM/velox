@@ -553,7 +553,13 @@ void BooleanRleDecoder::next(
 
   // Unpack data for nulls.
   if (numValues > nonNulls) {
-    bits::scatterBits(nonNulls, numValues, data, nulls, data);
+    // 'data' and 'nulls' are the reader's AlignedBuffers.
+    bits::scatterBits(
+        nonNulls,
+        numValues,
+        Padded<const char>::assumePadded(data),
+        Padded<const uint64_t>::assumePadded(nulls),
+        Padded<char>::assumePadded(data));
   }
 
   // Clear the most significant bits in the last byte which will be processed in

@@ -28,7 +28,8 @@ int32_t nonNullRowsFromDense(
     int32_t numRows,
     raw_vector<int32_t>& nonNullRows) {
   nonNullRows.resize(numRows);
-  auto size = simd::indicesOfSetBits(nulls, 0, numRows, nonNullRows.data());
+  auto size =
+      simd::indicesOfSetBits(nulls, 0, numRows, nonNullRows.paddedData());
   nonNullRows.resize(size);
   return size;
 }
