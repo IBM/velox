@@ -614,7 +614,7 @@ class RowFieldWriter : public FieldWriter {
             typeBuilder_->asRow().nullsDescriptor(),
             type->id())},
         statisticsCollector_{context.getStatsCollector(type->id())},
-        ignoreNulls_{type->id() == 0 && context.ignoreTopLevelNulls()} {
+        ignoreTopLevelNulls_{type->id() == 0 && context.ignoreTopLevelNulls()} {
     auto rowType =
         std::dynamic_pointer_cast<const velox::RowType>(type->type());
 
@@ -678,9 +678,12 @@ class RowFieldWriter : public FieldWriter {
           "Schema mismatch: expected {} fields, but got {} fields",
           fields_.size(),
           ctx.row->childrenSize());
-      nullsStream_.ensureAdditionalNullsCapacity(
-          vector->mayHaveNulls(), ctx.size);
-      if (ctx.row->mayHaveNulls() && !ignoreNulls_) {
+
+      // Ignored top-level nulls leave no null bits to fill.
+      const bool mayHaveNulls =
+          ctx.row->mayHaveNulls() && !ignoreTopLevelNulls_;
+      nullsStream_.ensureAdditionalNullsCapacity(mayHaveNulls, ctx.size);
+      if (mayHaveNulls) {
         ctx.childRangesPtr = &ctx.childRanges;
         auto nonNullCount = iterateNonNullIndices<true>(
             ranges,
@@ -704,8 +707,8 @@ class RowFieldWriter : public FieldWriter {
           ctx.row->childrenSize());
       ctx.childRangesPtr = &ctx.childRanges;
       nullsStream_.ensureAdditionalNullsCapacity(
-          decoded.mayHaveNulls(), ctx.size);
-      auto nonNullCount = ignoreNulls_
+          decoded.mayHaveNulls() && !ignoreTopLevelNulls_, ctx.size);
+      auto nonNullCount = ignoreTopLevelNulls_
           ? iterateNonNullIndices<false>(
                 ranges,
                 nullsStream_.mutableNonNulls(),
@@ -734,7 +737,9 @@ class RowFieldWriter : public FieldWriter {
   std::vector<std::unique_ptr<FieldWriter>> fields_;
   NullsStreamData& nullsStream_;
   StatisticsCollector* statisticsCollector_;
-  bool ignoreNulls_;
+
+  // Treats root ROWs as present while preserving child-field nulls.
+  bool ignoreTopLevelNulls_;
 };
 
 class MultiValueFieldWriter : public FieldWriter {
