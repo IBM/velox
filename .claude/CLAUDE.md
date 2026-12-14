@@ -216,6 +216,8 @@ are summarized below.
 
 - Place new tests next to related existing tests, not at the end of the file. Group tests by topic (e.g., place `tryCast` next to `types`, `notBetween` next to `ifClause` which uses `between`).
 
+- Keep test names short: the topic or behavior in a word or two, such as `tryCast` or `partialRows`, not a sentence.
+
 Use gtest container matchers (`testing::ElementsAre`, etc.) for verifying collections:
 
 ```cpp
