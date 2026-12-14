@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/tests/utils/ThrowingFinishTraceCtx.h"
 
 #include "folly/synchronization/EventCount.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -148,7 +149,7 @@ TEST_F(HashJoinTest, countStarOverNonAstFilteredJoinWithZeroColumnOutput) {
        makeFlatVector<double>({2.0, 5.0, 1.0, 1.0})});
 
   // The cross-side CASE expression is not AST-supported, so this exercises
-  // filteredOutput() instead of the filteredOutputIndices() path.
+  // filteredOutput().
   auto plan = countStarOverZeroColumnHashJoinPlan(
       probe,
       build,
@@ -601,6 +602,56 @@ DEBUG_ONLY_TEST_F(HashJoinTest, releasesBatchedBuildInputsIncrementally) {
       .run();
 
   EXPECT_EQ(retainedInputBatches, std::vector<size_t>({2, 1, 0}));
+}
+
+DEBUG_ONLY_TEST_F(HashJoinTest, closeWaitsWhenBaseCloseThrows) {
+  std::atomic<int32_t> waitCalls{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::cudf_velox::CudfHashJoinProbe::doClose::afterWaitForCompletion",
+      std::function<void(void*)>([&](void*) { ++waitCalls; }));
+
+  std::vector<RowVectorPtr> probeVectors;
+  for (int32_t b = 0; b < 10; ++b) {
+    auto column =
+        makeFlatVector<int32_t>(200, [b](auto row) { return b * 200 + row; });
+    probeVectors.push_back(makeRowVector({"t_k", "t_v"}, {column, column}));
+  }
+  auto buildColumn = makeFlatVector<int32_t>(200, [](auto row) { return row; });
+  auto build = makeRowVector({"u_k", "u_v"}, {buildColumn, buildColumn});
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .values(probeVectors)
+          .hashJoin(
+              {"t_k"},
+              {"u_k"},
+              PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+              "t_v + u_v >= 0",
+              {"t_k", "u_k"},
+              core::JoinType::kRight)
+          .limit(0, 1, false)
+          .planNode();
+
+  std::atomic<int32_t> finishCalls{0};
+  auto queryCtx =
+      core::QueryCtx::Builder()
+          .executor(executor_.get())
+          .traceCtxProvider([&](core::QueryCtx&, const core::PlanFragment&) {
+            return std::make_unique<
+                cudf_velox::test_utils::ThrowingFinishTraceCtx>(
+                "CudfHashJoinProbe", finishCalls);
+          })
+          .build();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan)
+          .config(core::QueryConfig::kQueryTraceEnabled, true)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "200")
+          .queryCtx(queryCtx)
+          .countResults(),
+      "injected trace finish failure");
+  ASSERT_GT(finishCalls.load(), 0);
+  ASSERT_GT(waitCalls.load(), 0);
 }
 
 TEST_P(MultiThreadedHashJoinTest, normalizedKey) {
@@ -2286,7 +2337,7 @@ TEST_P(MultiThreadedHashJoinTest, leftJoinBatchedBuildWithFilter) {
 }
 
 // Left join with a non-AST filter (lower() is not supported by cuDF AST)
-// and multiple build batches. Tests the filterFunc lambda match tracking path.
+// and multiple build batches. Tests match tracking through filteredOutput().
 TEST_P(MultiThreadedHashJoinTest, leftJoinBatchedBuildWithNonAstFilter) {
   auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
   auto savedMin = cudfConfig.batchSizeMinThreshold;

@@ -25,10 +25,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-#include <cuda/stream>
-
 #include <memory>
-#include <utility>
 #include <vector>
 
 namespace facebook::velox::cudf_velox {
@@ -38,23 +35,20 @@ class CudaEvent;
 /// The build result a cuDF join build publishes once to its probe drivers.
 template <typename Payload>
 struct CudfJoinBuildResult {
+  /// Each probe host-waits for its own reads before it drops its reference, so
+  /// the payload can be freed in any stream's order.
   Payload payload;
-  /// The stream the build ran on. The payload's device memory is freed in this
-  /// stream's order. The nested loop join probe makes this stream wait on each
-  /// of its reads (CudfNestedLoopJoinProbe::recordReadCompletion()); the hash
-  /// join probe instead waits on the host for its reads before releasing the
-  /// payload (CudfHashJoinProbe::waitForReadCompletion()).
-  cuda::stream_ref buildStream;
-  /// Recorded on buildStream right after the payload is built, before the
-  /// pool can hand the stream to other work. Probe streams wait on it.
+  /// Recorded on the build's stream right after the payload is built, before
+  /// the pool can hand the stream to other work. Probe streams wait on it.
   std::shared_ptr<CudaEvent> buildReadyEvent;
 };
 
 /// All build-side tables, batched when the build data exceeds cudf::size_type
 /// limits, paired with the hash join objects constructed from them.
-using CudfHashJoinBuildData = std::pair<
-    std::vector<std::shared_ptr<cudf::table>>,
-    std::vector<std::shared_ptr<cudf::hash_join>>>;
+struct CudfHashJoinBuildData {
+  std::vector<std::shared_ptr<cudf::table>> tables;
+  std::vector<std::shared_ptr<cudf::hash_join>> hashJoins;
+};
 
 /// The single concatenated build-side table.
 struct CudfNestedLoopJoinBuildData {

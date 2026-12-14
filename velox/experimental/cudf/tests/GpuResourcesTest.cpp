@@ -15,6 +15,8 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfJoinMatchTracker.h"
+#include "velox/experimental/cudf/exec/CudfJoinReadTracker.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 
@@ -25,7 +27,13 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <latch>
 #include <string>
 #include <vector>
 
@@ -34,6 +42,58 @@ using namespace facebook::velox::exec::test;
 
 namespace facebook::velox::cudf_velox {
 namespace {
+
+class StreamGate {
+ public:
+  explicit StreamGate(cuda::stream_ref stream) : stream_(stream) {}
+
+  cudaError_t block() {
+    return cudaLaunchHostFunc(
+        stream_.get(),
+        [](void* data) { static_cast<std::atomic<bool>*>(data)->wait(false); },
+        &released_);
+  }
+
+  template <typename Wait>
+  void expectBlocked(Wait wait) {
+    std::latch started{1};
+    auto waiter = std::async(std::launch::async, [&] {
+      started.count_down();
+      wait();
+    });
+    started.wait();
+    EXPECT_EQ(
+        waiter.wait_for(std::chrono::milliseconds(100)),
+        std::future_status::timeout);
+    release();
+    waiter.get();
+  }
+
+  ~StreamGate() {
+    release();
+    stream_.sync(); // The callback must finish before released_ is destroyed.
+  }
+
+ private:
+  void release() {
+    released_.store(true);
+    released_.notify_one();
+  }
+
+  cuda::stream_ref stream_;
+  std::atomic<bool> released_{false};
+};
+
+TEST(CudfJoinReadTrackerTest, waitsForInFlightRead) {
+  auto stream = cudfGlobalStreamPool().get_stream();
+  CudfJoinReadTracker tracker;
+  StreamGate gate(stream);
+  {
+    auto readGuard = tracker.beginRead(stream);
+    ASSERT_EQ(gate.block(), cudaSuccess);
+  }
+  gate.expectBlocked([&] { tracker.waitForCompletion(); });
+}
 
 constexpr int64_t kAllocSize = 8 << 20; // 8MB.
 
@@ -81,6 +141,34 @@ class GpuResourcesTest : public OperatorTestBase {
   std::string savedMemoryResource_;
   std::string savedOutputMemoryResource_;
 };
+
+TEST_F(GpuResourcesTest, crossStreamMergeOrdersPeerReadAndFree) {
+  registerCudf();
+  auto& pool = cudfGlobalStreamPool();
+  auto mergeStream = pool.get_stream();
+  auto peerStream = pool.get_stream();
+  if (peerStream.get() == mergeStream.get()) {
+    GTEST_SKIP() << "Requires distinct CUDA streams";
+  }
+  auto mr = rmm::mr::get_current_device_resource_ref();
+  CudfJoinMatchTracker tracker(512, mergeStream, mr);
+  CudfJoinMatchTracker peer(512, peerStream, mr);
+  // Initialize the OR kernel and allocator before delaying either stream.
+  peerStream.sync();
+  tracker.merge(peer, mergeStream, mr);
+  mergeStream.sync();
+  for (bool delayPeer : {true, false}) {
+    SCOPED_TRACE(delayPeer ? "peer write before OR" : "OR before peer free");
+    auto producer = delayPeer ? peerStream : mergeStream;
+    auto consumer = delayPeer ? mergeStream : peerStream;
+    StreamGate gate(producer);
+    ASSERT_EQ(gate.block(), cudaSuccess);
+    gate.expectBlocked([&] {
+      tracker.merge(peer, mergeStream, mr);
+      consumer.sync();
+    });
+  }
+}
 
 TEST_F(GpuResourcesTest, allocatedBytesWithoutCudf) {
   {

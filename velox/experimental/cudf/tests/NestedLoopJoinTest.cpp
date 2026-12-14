@@ -15,9 +15,13 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/tests/utils/ThrowingFinishTraceCtx.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/core/Expressions.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -26,6 +30,8 @@
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
 
 #include <fmt/format.h>
+
+#include <atomic>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -1752,20 +1758,8 @@ TEST_F(CudfNestedLoopJoinTest, leftSemiProjectLikeConditionSpanningBothSides) {
   ASSERT_TRUE(sawCudfNestedLoopJoinProbe);
 }
 
-// Regression test for a race in CudfNestedLoopJoinProbe::waitForBuildReady:
-// joinWithBuildBatch() grabs a fresh stream from cudfGlobalStreamPool() on
-// every call (once per probe batch), but this used to only wait on the
-// *first* such stream before discarding the build-ready event, leaving
-// later batches free to read build-side data before it was actually visible
-// on their stream. (The build-ready event is now created and recorded by
-// CudfNestedLoopJoinBuild itself, immediately when the build table is
-// materialized, rather than lazily by the probe - matching
-// CudfHashJoinProbe's waitForBuildReady()/buildReadyEvent_ pattern - so this
-// also guards against the event capturing a stale/recycled build stream.)
-// Uses many probe batches against a build side large enough to take
-// measurable GPU time, repeated several times, to exercise that ordering.
-// Every probe value has exactly one match in the build side, so any row
-// lost to the race shows up as a row-count mismatch.
+// Checks that every probe batch waits for the build table before reading it;
+// each probe value matches one build row, so an early read loses rows.
 TEST_F(CudfNestedLoopJoinTest, buildStreamVisibleToAllProbeBatches) {
   constexpr int32_t kNumBuildRows = 50'000;
   constexpr int32_t kNumProbeBatches = 20;
@@ -1798,6 +1792,100 @@ TEST_F(CudfNestedLoopJoinTest, buildStreamVisibleToAllProbeBatches) {
   for (int i = 0; i < 15; ++i) {
     assertQuery(plan, "SELECT t.c0, u.c0 FROM t, u WHERE t.c0 = u.c0");
   }
+}
+
+TEST_F(CudfNestedLoopJoinTest, earlyCloseWithLimitOnFilteredRightJoin) {
+  constexpr int32_t kBatchSize = 200;
+  constexpr int32_t kNumBatches = 20;
+  constexpr int32_t kTotalProbeRows = kBatchSize * kNumBatches;
+
+  auto buildVectors = {makeRowVector({sequence<int32_t>(500)})};
+  std::vector<RowVectorPtr> probeVectors;
+  for (int32_t b = 0; b < kNumBatches; ++b) {
+    probeVectors.push_back(
+        makeRowVector({sequence<int32_t>(kBatchSize, b * kBatchSize)}));
+  }
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVectors)
+                  .nestedLoopJoin(
+                      builder.newPlan()
+                          .values(buildVectors)
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      "c0 + u_c0 > 100",
+                      {"c0", "u_c0"},
+                      core::JoinType::kRight)
+                  .limit(0, 1, false)
+                  .planNode();
+
+  std::shared_ptr<Task> task;
+  auto count = AssertQueryBuilder(plan)
+                   .config(
+                       cudf_velox::CudfFromVelox::kGpuBatchSizeRows,
+                       std::to_string(kBatchSize))
+                   .countResults(task);
+  ASSERT_EQ(count, 1);
+  auto stats = toPlanStats(task->taskStats());
+  bool sawCudfProbe = false;
+  uint64_t probeInputRows = 0;
+  for (const auto& [_, nodeStats] : stats) {
+    auto it = nodeStats.operatorStats.find("CudfNestedLoopJoinProbe");
+    if (it != nodeStats.operatorStats.end()) {
+      sawCudfProbe = true;
+      probeInputRows += it->second->inputRows;
+    }
+  }
+  ASSERT_TRUE(sawCudfProbe);
+  ASSERT_LT(probeInputRows, kTotalProbeRows);
+}
+
+DEBUG_ONLY_TEST_F(CudfNestedLoopJoinTest, closeWaitsWhenBaseCloseThrows) {
+  std::atomic<int32_t> waitCalls{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::cudf_velox::CudfNestedLoopJoinProbe::doClose::afterWaitForCompletion",
+      std::function<void(void*)>([&](void*) { ++waitCalls; }));
+
+  std::vector<RowVectorPtr> probeVectors;
+  for (int32_t b = 0; b < 10; ++b) {
+    probeVectors.push_back(makeRowVector({sequence<int32_t>(200, b * 200)}));
+  }
+  auto build = makeRowVector({sequence<int32_t>(200)});
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVectors)
+                  .nestedLoopJoin(
+                      builder.newPlan()
+                          .values({build})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      "c0 = u_c0",
+                      {"c0", "u_c0"},
+                      core::JoinType::kRight)
+                  .limit(0, 1, false)
+                  .planNode();
+
+  std::atomic<int32_t> finishCalls{0};
+  auto queryCtx =
+      core::QueryCtx::Builder()
+          .executor(executor_.get())
+          .traceCtxProvider([&](core::QueryCtx&, const core::PlanFragment&) {
+            return std::make_unique<
+                cudf_velox::test_utils::ThrowingFinishTraceCtx>(
+                "CudfNestedLoopJoinProbe", finishCalls);
+          })
+          .build();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan)
+          .config(core::QueryConfig::kQueryTraceEnabled, true)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "200")
+          .queryCtx(queryCtx)
+          .countResults(),
+      "injected trace finish failure");
+  ASSERT_GT(finishCalls.load(), 0);
+  ASSERT_GT(waitCalls.load(), 0);
 }
 
 // Test empty build always consumes probe input.

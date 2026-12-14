@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/exec/CudfJoinIndices.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
@@ -25,23 +26,23 @@
 #include "velox/experimental/cudf/expression/AstExpressionUtils.h"
 #include "velox/experimental/cudf/expression/PrecomputeInstruction.h"
 
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/Task.h"
 #include "velox/expression/ExprOptimizer.h"
 #include "velox/type/TypeUtil.h"
 
 #include <cudf/ast/expressions.hpp>
-#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/join/conditional_join.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/reshape.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
-#include <cudf/search.hpp>
 #include <cudf/stream_compaction.hpp>
+
+#include <exception>
 
 namespace facebook::velox::cudf_velox {
 
@@ -130,9 +131,7 @@ void CudfNestedLoopJoinBuild::buildAndPublish(
   // Transfer build data to bridge - this will unblock probe operators.
   getCudfJoinBridge<CudfNestedLoopJoinBridge>(*operatorCtx_)
       ->setData(
-          {{std::move(table), buildRowCount},
-           stream,
-           std::move(buildReadyEvent)});
+          {{std::move(table), buildRowCount}, std::move(buildReadyEvent)});
 }
 
 // ============================================================================
@@ -217,15 +216,18 @@ void CudfNestedLoopJoinProbe::initialize() {
 }
 
 void CudfNestedLoopJoinProbe::doClose() {
-  Operator::close();
-  // No explicit stream sync needed here: every read of buildData_/
-  // buildPrecomputed_/scalars_/buildMatchedFlags_ already called
-  // recordReadCompletion(), which makes buildStream_ wait on that read's
-  // completion. buildData_'s eventual stream-ordered free is enqueued on
-  // buildStream_ too (it was allocated there), so CUDA's in-order stream
-  // execution guarantees that free can't run before any of those reads -
-  // whichever probe instance's reset() below actually triggers it. See
-  // recordReadCompletion().
+  // Wait for this probe's reads before releasing the state they read, even if
+  // Operator::close() throws.
+  std::exception_ptr closeError;
+  try {
+    Operator::close();
+  } catch (...) {
+    closeError = std::current_exception();
+  }
+  readTracker_.waitForCompletion();
+  common::testutil::TestValue::adjust(
+      "facebook::velox::cudf_velox::CudfNestedLoopJoinProbe::doClose::afterWaitForCompletion",
+      this);
   buildData_.reset();
   probeMatchedFlags_.reset();
   buildMatchedFlags_.reset();
@@ -233,6 +235,9 @@ void CudfNestedLoopJoinProbe::doClose() {
   scalars_.clear();
   tree_ = {};
   filterEvaluator_.reset();
+  if (closeError) {
+    std::rethrow_exception(closeError);
+  }
 }
 
 bool CudfNestedLoopJoinProbe::needsInput() const {
@@ -280,28 +285,10 @@ void CudfNestedLoopJoinProbe::doNoMoreInput() {
   isLastDriver_ = true;
 
   // Unfiltered cross_join matches every build row on every probe batch, so
-  // every driver's buildMatchedFlags_ would be all-true. Skip the stream-join
-  // and peer merge when there is no filter.
+  // every driver's buildMatchedFlags_ would be all-true. Skip the peer merge
+  // when there is no filter.
   if (!buildEmpty_ && hasFilter_) {
     auto stream = cudfGlobalStreamPool().get_stream();
-
-    // GPU stream synchronization: allPeersArrived synchronizes CPU threads
-    // but not GPU streams. A peer's CPU thread may have returned from
-    // getOutput() while its GPU work (updating buildMatchedFlags_) is still
-    // in flight. join_streams establishes GPU-side ordering.
-    std::vector<cuda::stream_ref> inputStreams;
-    if (lastProbeStream_.has_value()) {
-      inputStreams.push_back(lastProbeStream_.value());
-    }
-    for (const auto& peer : peerOperators) {
-      auto* probe = peer->as<CudfNestedLoopJoinProbe>();
-      if (probe != nullptr && probe->lastProbeStream_.has_value()) {
-        inputStreams.push_back(probe->lastProbeStream_.value());
-      }
-    }
-    if (!inputStreams.empty()) {
-      cudf::detail::join_streams(inputStreams, stream);
-    }
 
     // Merge buildMatchedFlags_ from all peers via BITWISE_OR.
     for (const auto& peer : peerOperators) {
@@ -309,18 +296,8 @@ void CudfNestedLoopJoinProbe::doNoMoreInput() {
       if (probe == nullptr) {
         continue;
       }
-      auto orResult = cudf::binary_operation(
-          buildMatchedFlags_->view(),
-          probe->buildMatchedFlags_->view(),
-          cudf::binary_operator::BITWISE_OR,
-          cudf::data_type{cudf::type_id::BOOL8},
-          stream,
-          tempMrs());
-      // binary_operation is async on `stream`; the old column destructs via
-      // cudaFreeAsync on its allocation stream (not `stream`), so the free
-      // can race the kernel. Drain `stream` before the move-assign.
-      stream.sync();
-      buildMatchedFlags_ = std::move(orResult);
+      buildMatchedFlags_->merge(
+          *probe->buildMatchedFlags_, stream, get_temp_mr());
     }
   }
 }
@@ -365,8 +342,7 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   }
 
   buildData_ = std::move(buildResult->payload);
-  buildReadyEvent_ = std::move(buildResult->buildReadyEvent);
-  buildStream_ = buildResult->buildStream;
+  readTracker_.setBuildReadyEvent(std::move(buildResult->buildReadyEvent));
 
   if (buildData_->numRows == 0) {
     buildEmpty_ = true;
@@ -384,10 +360,7 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   if (isRightOrFullJoin() && hasFilter_ && !buildEmpty_) {
     auto initStream = cudfGlobalStreamPool().get_stream();
     auto numRows = buildData_->numRows;
-    auto falseScalar =
-        cudf::numeric_scalar<bool>(false, true, initStream, tempMrs());
-    buildMatchedFlags_ = cudf::make_column_from_scalar(
-        falseScalar, numRows, initStream, tempMrs());
+    buildMatchedFlags_.emplace(numRows, initStream, get_temp_mr());
     initStream.sync();
   }
 
@@ -395,7 +368,7 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   // since the build table is fixed for the lifetime of this probe operator).
   if (hasFilter_ && !rightPrecomputeInstructions_.empty() && !buildEmpty_) {
     auto precomputeStream = cudfGlobalStreamPool().get_stream();
-    waitForBuildReady(precomputeStream);
+    auto readGuard = readTracker_.beginRead(precomputeStream);
     auto buildColumnViews = tableViewToColumnViews(buildData_->table->view());
     buildPrecomputed_ = precomputeSubexpressions(
         buildColumnViews,
@@ -409,40 +382,6 @@ exec::BlockingReason CudfNestedLoopJoinProbe::isBlocked(
   }
 
   return exec::BlockingReason::kNotBlocked;
-}
-
-void CudfNestedLoopJoinProbe::waitForBuildReady(cuda::stream_ref probeStream) {
-  if (buildReadyEvent_ != nullptr) {
-    // joinWithBuildBatch() is called once per probe input batch, and each
-    // call gets a fresh stream from cudfGlobalStreamPool(). The event was
-    // already recorded once by the build side (see
-    // CudfNestedLoopJoinBuild::buildAndPublish()); every probe stream that
-    // reads build-side data just needs to wait on it, not just the first
-    // one - otherwise later batches could start reading before the build
-    // data is actually visible on their stream. Matches
-    // CudfHashJoinProbe::waitForBuildReady().
-    buildReadyEvent_->waitOn(probeStream);
-  }
-}
-
-void CudfNestedLoopJoinProbe::recordReadCompletion(
-    cuda::stream_ref probeStream) {
-  if (buildStream_.has_value()) {
-    // buildData_'s underlying device memory is allocated on buildStream_
-    // (see CudfNestedLoopJoinBuild::buildAndPublish()), so its eventual free
-    // is stream-ordered there too, regardless of which probe instance's
-    // reference-drop actually triggers it. Recording a completion event
-    // from probeStream and waiting on it from buildStream_ chains a
-    // dependency: buildStream_ cannot proceed past this point (including
-    // to the eventual free) until this read has finished. Every probe
-    // batch/instance calls this after reading build-side state, so
-    // buildStream_ accumulates a wait for every one of them - matches
-    // CudfHashJoinProbe's cudaEvent_/buildStream_ pattern.
-    if (!cudaEvent_) {
-      cudaEvent_ = std::make_unique<CudaEvent>();
-    }
-    cudaEvent_->recordFrom(probeStream).waitOn(buildStream_.value());
-  }
 }
 
 std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>>
@@ -476,14 +415,8 @@ CudfNestedLoopJoinProbe::crossJoinConditionalIndices(
 
   // repeat() each probe index numBuildRows times, tile() the build range
   // numProbeRows times, matching cudf::cross_join's probe-major row order.
-  auto zero =
-      cudf::numeric_scalar<cudf::size_type>(0, true, stream, withTempMr(mr));
-  auto one =
-      cudf::numeric_scalar<cudf::size_type>(1, true, stream, withTempMr(mr));
-  auto probeRange =
-      cudf::sequence(numProbeRows, zero, one, stream, withTempMr(mr));
-  auto buildRange =
-      cudf::sequence(numBuildRows, zero, one, stream, withTempMr(mr));
+  auto probeRange = CudfJoinIndices::sequence(numProbeRows, stream, mr);
+  auto buildRange = CudfJoinIndices::sequence(numBuildRows, stream, mr);
   auto probeIndicesTable = cudf::repeat(
       cudf::table_view{{probeRange->view()}},
       numBuildRows,
@@ -621,18 +554,8 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
           "Conditional join output exceeds cudf::size_type limit: {} rows",
           leftIndicesBuffer->size());
 
-      leftIndicesView = cudf::column_view(
-          cudf::data_type{cudf::type_to_id<cudf::size_type>()},
-          leftIndicesBuffer->size(),
-          leftIndicesBuffer->data(),
-          nullptr,
-          0);
-      rightIndicesView = cudf::column_view(
-          cudf::data_type{cudf::type_to_id<cudf::size_type>()},
-          rightIndicesBuffer->size(),
-          rightIndicesBuffer->data(),
-          nullptr,
-          0);
+      leftIndicesView = CudfJoinIndices::view(*leftIndicesBuffer);
+      rightIndicesView = CudfJoinIndices::view(*rightIndicesBuffer);
     } else {
       // Condition spans both sides with a non-AST sub-expression; evaluate
       // it generally against the full cross product instead of driving
@@ -644,75 +567,30 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
     }
 
     // Track which probe rows matched for left/full join mismatch handling.
-    // Uses cudf::contains to check which probe row indices [0..N) appear
-    // in the join result.
     if (isLeftOrFullJoin()) {
-      auto numProbeRows = probeTableView.num_rows();
-      auto probeRowSequence = cudf::sequence(
-          numProbeRows,
-          cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
-          cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
-          stream,
-          tempMrs());
-
       // The build side is concatenated into a single table (see
       // CudfNestedLoopJoinBuild::buildAndPublish), so joinWithBuildBatch runs
       // exactly once per probe input. probeMatchedFlags_ is the result of
-      // this single contains() call; no cross-batch BITWISE_OR is needed.
-      probeMatchedFlags_ = cudf::contains(
-          leftIndicesView, probeRowSequence->view(), stream, tempMrs());
+      // this single matchedFlags() call; no cross-batch BITWISE_OR is needed.
+      probeMatchedFlags_ = CudfJoinMatchTracker::matchedFlags(
+          leftIndicesView, probeTableView.num_rows(), stream, get_temp_mr());
     }
 
     // Track which build rows matched for right/full join mismatch handling.
     if (isRightOrFullJoin()) {
-      auto numBuildRows = buildRows;
-      auto buildRowSequence = cudf::sequence(
-          numBuildRows,
-          cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
-          cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
-          stream,
-          tempMrs());
-
-      auto matchedInBatch = cudf::contains(
-          rightIndicesView, buildRowSequence->view(), stream, tempMrs());
-
-      auto updatedFlags = cudf::binary_operation(
-          buildMatchedFlags_->view(),
-          matchedInBatch->view(),
-          cudf::binary_operator::BITWISE_OR,
-          cudf::data_type{cudf::type_id::BOOL8},
-          stream,
-          tempMrs());
-      stream.sync();
-      buildMatchedFlags_ = std::move(updatedFlags);
+      buildMatchedFlags_->update(rightIndicesView, stream, get_temp_mr());
     }
 
     // Gather only the columns needed for output.
-    auto probeGatherView =
-        probeTableView.select(outputLayout_.probeColumnIndices());
-    auto buildGatherView = buildView.select(outputLayout_.buildColumnIndices());
-
-    auto gatheredProbe = cudf::gather(
-        probeGatherView,
+    auto outCols = outputLayout_.gatherOutputColumns(
+        probeTableView,
         leftIndicesView,
-        cudf::out_of_bounds_policy::DONT_CHECK,
-        stream,
-        withTempMr(get_output_mr()));
-
-    auto gatheredBuild = cudf::gather(
-        buildGatherView,
+        buildView,
         rightIndicesView,
+        numOutputColumns,
         cudf::out_of_bounds_policy::DONT_CHECK,
-        stream,
-        withTempMr(get_output_mr()));
+        stream);
 
-    std::vector<std::unique_ptr<cudf::column>> outCols(numOutputColumns);
-    auto probeCols = gatheredProbe->release();
-    auto buildCols = gatheredBuild->release();
-    outputLayout_.scatterGatheredProbeColumns(outCols, probeCols);
-    outputLayout_.scatterGatheredBuildColumns(outCols, buildCols);
-
-    recordReadCompletion(stream);
     return std::make_unique<cudf::table>(std::move(outCols));
   }
 
@@ -741,7 +619,6 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
   outputLayout_.scatterProbeInputColumns(outCols, allCols, 0);
   outputLayout_.scatterBuildInputColumns(outCols, allCols, numProbeCols);
 
-  recordReadCompletion(stream);
   return std::make_unique<cudf::table>(std::move(outCols));
 }
 
@@ -809,7 +686,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
   auto numOutputColumns = outputType_->size();
 
   // Select unmatched build rows (deletion mask removes matched rows).
-  auto matchedMask = buildMatchedFlags_->view();
+  auto matchedMask = buildMatchedFlags_->flags(stream);
   cudf::size_type numUnmatched;
   std::unique_ptr<cudf::table> unmatchedBuild;
   if (!outputLayout_.buildColumnIndices().empty()) {
@@ -827,7 +704,6 @@ RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
 
   finished_ = true;
   if (numUnmatched == 0) {
-    recordReadCompletion(stream);
     return nullptr;
   }
 
@@ -844,7 +720,6 @@ RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
 
   auto out = std::make_unique<cudf::table>(std::move(outCols));
   auto size = static_cast<vector_size_t>(out->num_rows());
-  recordReadCompletion(stream);
   return std::make_shared<CudfVector>(
       operatorCtx_->pool(), outputType_, size, std::move(out), stream);
 }
@@ -857,9 +732,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         !buildMismatchEmitted_) {
       buildMismatchEmitted_ = true;
       auto stream = cudfGlobalStreamPool().get_stream();
-      // Fresh pool stream - must wait for the build-ready event before
-      // emitBuildMismatchRows() reads buildData_.
-      waitForBuildReady(stream);
+      auto readGuard = readTracker_.beginRead(stream);
       return emitBuildMismatchRows(stream);
     }
     if (noMoreInput_) {
@@ -872,11 +745,8 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input_);
   VELOX_CHECK_NOT_NULL(cudfInput);
   auto stream = cudfInput->stream();
-  lastProbeStream_ = stream;
-  // Wait once here for the rest of doGetOutput(): the LeftSemiProject path
-  // below and joinWithBuildBatch() further down both read buildData_ on
-  // this same stream.
-  waitForBuildReady(stream);
+  // Covers every read in the rest of doGetOutput(), which all use this stream.
+  auto readGuard = readTracker_.beginRead(stream);
 
   // LeftSemiProject: emit all probe rows with a boolean match column.
   if (joinType_ == core::JoinType::kLeftSemiProject) {
@@ -893,11 +763,6 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
           scalar, numProbeRows, stream, tempMrs());
     } else {
       // Filtered: compute matched probe indices against the single build table.
-      auto falseScalar =
-          cudf::numeric_scalar<bool>(false, true, stream, tempMrs());
-      matchFlags = cudf::make_column_from_scalar(
-          falseScalar, numProbeRows, stream, tempMrs());
-
       // Owning storage for whichever path below produces the matched probe
       // indices; matchedIndicesView aliases into one of these two.
       std::unique_ptr<rmm::device_uvector<cudf::size_type>>
@@ -934,12 +799,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
             tempMrs());
         matchedIndicesSize =
             static_cast<cudf::size_type>(matchedIndicesBuffer->size());
-        matchedIndicesView = cudf::column_view(
-            cudf::data_type{cudf::type_to_id<cudf::size_type>()},
-            matchedIndicesBuffer->size(),
-            matchedIndicesBuffer->data(),
-            nullptr,
-            0);
+        matchedIndicesView = CudfJoinIndices::view(*matchedIndicesBuffer);
       } else {
         // Condition spans both sides with a non-AST sub-expression; a probe
         // row "matches" (for the semi-join match flag) if it appears at all
@@ -957,25 +817,11 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
       }
 
       if (matchedIndicesSize > 0) {
-        // Build a sequence [0..numProbeRows) and check which indices
-        // appear in the semi-join result.
-        auto probeRowSequence = cudf::sequence(
-            numProbeRows,
-            cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMrs()),
-            cudf::numeric_scalar<cudf::size_type>(1, true, stream, tempMrs()),
-            stream,
-            tempMrs());
-
-        auto matchedInBatch = cudf::contains(
-            matchedIndicesView, probeRowSequence->view(), stream, tempMrs());
-
-        matchFlags = cudf::binary_operation(
-            matchFlags->view(),
-            matchedInBatch->view(),
-            cudf::binary_operator::BITWISE_OR,
-            cudf::data_type{cudf::type_id::BOOL8},
-            stream,
-            tempMrs());
+        matchFlags = CudfJoinMatchTracker::matchedFlags(
+            matchedIndicesView, numProbeRows, stream, get_temp_mr());
+      } else {
+        matchFlags = CudfJoinMatchTracker::allFalseFlags(
+            numProbeRows, stream, get_temp_mr());
       }
     }
 
@@ -1000,15 +846,8 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
     auto result = std::make_unique<cudf::table>(std::move(outCols));
     input_.reset();
 
-    // Unconditional even though buildData_/buildPrecomputed_ are only
-    // actually read in the hasFilter_ branch above - a harmless no-op link
-    // in the other case, and much simpler than conditionally tracking it.
-    recordReadCompletion(stream);
-    if (result->num_rows() == 0) {
-      return nullptr;
-    }
     auto size = static_cast<vector_size_t>(result->num_rows());
-    return std::make_shared<CudfVector>(
+    return makeJoinOutput(
         operatorCtx_->pool(), outputType_, size, std::move(result), stream);
   }
 
@@ -1023,10 +862,14 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
           buildData_->table->view(),
           buildData_->numRows,
           stream);
-      if (result->num_rows() > 0) {
-        auto size = static_cast<vector_size_t>(result->num_rows());
-        return std::make_shared<CudfVector>(
-            operatorCtx_->pool(), outputType_, size, std::move(result), stream);
+      auto size = static_cast<vector_size_t>(result->num_rows());
+      if (auto output = makeJoinOutput(
+              operatorCtx_->pool(),
+              outputType_,
+              size,
+              std::move(result),
+              stream)) {
+        return output;
       }
       // Join produced no matched rows; fall through to mismatch emission.
     }
@@ -1036,16 +879,16 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         emitProbeMismatchRows(cudfInput->getTableView(), stream);
     input_.reset();
     probeMatchedFlags_.reset();
-    if (mismatchResult && mismatchResult->num_rows() > 0) {
-      auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
-      return std::make_shared<CudfVector>(
-          operatorCtx_->pool(),
-          outputType_,
-          size,
-          std::move(mismatchResult),
-          stream);
+    if (!mismatchResult) {
+      return nullptr;
     }
-    return nullptr;
+    auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
+    return makeJoinOutput(
+        operatorCtx_->pool(),
+        outputType_,
+        size,
+        std::move(mismatchResult),
+        stream);
   }
 
   // Join probe against the single build table.
@@ -1060,10 +903,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
       auto outputRows = checkedCrossJoinOutputRows(
           static_cast<cudf::size_type>(cudfInput->size()), buildData_->numRows);
       input_.reset();
-      if (outputRows == 0) {
-        return nullptr;
-      }
-      return std::make_shared<CudfVector>(
+      return makeJoinOutput(
           operatorCtx_->pool(),
           outputType_,
           outputRows,
@@ -1076,12 +916,10 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         buildData_->table->view(),
         buildData_->numRows,
         stream);
-    if (result->num_rows() > 0) {
-      input_.reset();
-      auto size = static_cast<vector_size_t>(result->num_rows());
-      return std::make_shared<CudfVector>(
-          operatorCtx_->pool(), outputType_, size, std::move(result), stream);
-    }
+    input_.reset();
+    auto size = static_cast<vector_size_t>(result->num_rows());
+    return makeJoinOutput(
+        operatorCtx_->pool(), outputType_, size, std::move(result), stream);
   }
 
   // Left/full join with empty build: emit all probe rows as mismatches.
@@ -1090,16 +928,16 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         emitProbeMismatchRows(cudfInput->getTableView(), stream);
     input_.reset();
     probeMatchedFlags_.reset();
-    if (mismatchResult && mismatchResult->num_rows() > 0) {
-      auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
-      return std::make_shared<CudfVector>(
-          operatorCtx_->pool(),
-          outputType_,
-          size,
-          std::move(mismatchResult),
-          stream);
+    if (!mismatchResult) {
+      return nullptr;
     }
-    return nullptr;
+    auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
+    return makeJoinOutput(
+        operatorCtx_->pool(),
+        outputType_,
+        size,
+        std::move(mismatchResult),
+        stream);
   }
 
   input_.reset();
