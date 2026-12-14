@@ -281,6 +281,51 @@ TEST_F(SumTest, sumDecimalOverflow) {
       "Value '-100000000000000000000000000000000000000' is not in the range of Decimal Type");
 }
 
+TEST_F(SumTest, sumDecimalConstantIntermediate) {
+  const auto rawInputType = DECIMAL(10, 2);
+  const auto decimalType = DECIMAL(38, 2);
+  auto partial = AssertQueryBuilder(
+                     PlanBuilder()
+                         .values({makeRowVector(
+                             {makeFlatVector<int64_t>({2, 4}, rawInputType)})})
+                         .partialAggregation({}, {"sum(c0)"})
+                         .planNode())
+                     .copyResults(pool());
+  auto constant = BaseVector::wrapInConstant(4, 0, partial->childAt(0));
+  ASSERT_EQ(constant->valueVector(), nullptr);
+
+  for (bool withNulls : {false, true}) {
+    SCOPED_TRACE(withNulls);
+    auto states = withNulls ? BaseVector::wrapInDictionary(
+                                  makeNulls({true, false, false, true}),
+                                  makeIndices({0, 1, 2, 3}),
+                                  4,
+                                  constant)
+                            : constant;
+    auto input = makeRowVector({makeFlatVector<int32_t>({0, 1, 0, 1}), states});
+
+    AssertQueryBuilder(
+        PlanBuilder()
+            .values({input})
+            .finalAggregation({"c0"}, {"sum(c1)"}, {{rawInputType}})
+            .planNode())
+        .assertResults(makeRowVector(
+            {makeFlatVector<int32_t>({0, 1}),
+             makeFlatVector<int128_t>(
+                 withNulls ? std::vector<int128_t>{6, 6}
+                           : std::vector<int128_t>{12, 12},
+                 decimalType)}));
+
+    AssertQueryBuilder(
+        PlanBuilder()
+            .values({input})
+            .finalAggregation({}, {"sum(c1)"}, {{rawInputType}})
+            .planNode())
+        .assertResults(makeRowVector({makeFlatVector<int128_t>(
+            std::vector<int128_t>{withNulls ? 12 : 24}, decimalType)}));
+  }
+}
+
 TEST_F(SumTest, sumWithMask) {
   auto rowType =
       ROW({"c0", "c1", "c2", "c3", "c4"},

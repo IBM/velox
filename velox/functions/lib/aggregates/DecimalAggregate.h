@@ -171,13 +171,9 @@ class DecimalAggregate : public exec::Aggregate {
       const std::vector<VectorPtr>& args,
       bool /* mayPushdown */) override {
     decodedPartial_.decode(*args[0], rows);
-    auto intermediateFlatVector =
-        dynamic_cast<const FlatVector<StringView>*>(decodedPartial_.base());
     if (decodedPartial_.isConstantMapping()) {
       if (!decodedPartial_.isNullAt(0)) {
-        auto decodedIndex = decodedPartial_.index(0);
-        auto serializedAccumulator =
-            intermediateFlatVector->valueAt(decodedIndex);
+        auto serializedAccumulator = decodedPartial_.valueAt<StringView>(0);
         rows.applyToSelected([&](vector_size_t i) {
           clearNull(groups[i]);
           auto accumulator = decimalAccumulator(groups[i]);
@@ -190,18 +186,14 @@ class DecimalAggregate : public exec::Aggregate {
           return;
         }
         clearNull(groups[i]);
-        auto decodedIndex = decodedPartial_.index(i);
-        auto serializedAccumulator =
-            intermediateFlatVector->valueAt(decodedIndex);
+        auto serializedAccumulator = decodedPartial_.valueAt<StringView>(i);
         auto accumulator = decimalAccumulator(groups[i]);
         accumulator->mergeWith(serializedAccumulator);
       });
     } else {
       rows.applyToSelected([&](vector_size_t i) {
         clearNull(groups[i]);
-        auto decodedIndex = decodedPartial_.index(i);
-        auto serializedAccumulator =
-            intermediateFlatVector->valueAt(decodedIndex);
+        auto serializedAccumulator = decodedPartial_.valueAt<StringView>(i);
         auto accumulator = decimalAccumulator(groups[i]);
         accumulator->mergeWith(serializedAccumulator);
       });
@@ -214,14 +206,9 @@ class DecimalAggregate : public exec::Aggregate {
       const std::vector<VectorPtr>& args,
       bool /* mayPushdown */) override {
     decodedPartial_.decode(*args[0], rows);
-    auto intermediateFlatVector =
-        dynamic_cast<const FlatVector<StringView>*>(decodedPartial_.base());
-
     if (decodedPartial_.isConstantMapping()) {
       if (!decodedPartial_.isNullAt(0)) {
-        auto decodedIndex = decodedPartial_.index(0);
-        auto serializedAccumulator =
-            intermediateFlatVector->valueAt(decodedIndex);
+        auto serializedAccumulator = decodedPartial_.valueAt<StringView>(0);
         if (rows.hasSelections()) {
           clearNull(group);
         }
@@ -235,9 +222,7 @@ class DecimalAggregate : public exec::Aggregate {
           return;
         }
         clearNull(group);
-        auto decodedIndex = decodedPartial_.index(i);
-        auto serializedAccumulator =
-            intermediateFlatVector->valueAt(decodedIndex);
+        auto serializedAccumulator = decodedPartial_.valueAt<StringView>(i);
         mergeAccumulators(group, serializedAccumulator);
       });
     } else {
@@ -245,9 +230,7 @@ class DecimalAggregate : public exec::Aggregate {
         clearNull(group);
       }
       rows.applyToSelected([&](vector_size_t i) {
-        auto decodedIndex = decodedPartial_.index(i);
-        auto serializedAccumulator =
-            intermediateFlatVector->valueAt(decodedIndex);
+        auto serializedAccumulator = decodedPartial_.valueAt<StringView>(i);
         mergeAccumulators(group, serializedAccumulator);
       });
     }
