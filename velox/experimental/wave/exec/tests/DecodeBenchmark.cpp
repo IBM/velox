@@ -239,7 +239,7 @@ RowTypePtr readSchema(
       factory,
       "No reader for format: {}",
       dwio::common::FileFormatName::toName(format));
-  dwio::common::ReaderOptions options(&pool);
+  dwio::common::ReaderOptions options(&pool, nullptr);
   options.setFileFormat(format);
   auto file = std::make_shared<LocalReadFile>(path);
   auto reader = factory->createReader(
