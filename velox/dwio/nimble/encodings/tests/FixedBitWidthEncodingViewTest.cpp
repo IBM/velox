@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <utility>
 
@@ -86,6 +87,37 @@ TEST_P(FixedBitWidthEncodingViewTest, readsInternallyCompressedPayload) {
     SCOPED_TRACE(nimble::toString(compressionType));
     expectReads<nimble::FixedBitWidthEncoding<uint32_t>>(
         values, positions, {}, compressionType);
+  }
+}
+
+// Chunk-stats row totals of a large stream pass 2^26 (e.g. 126,746,624 values
+// in one stripe), so their bit-packed values plus a bit offset span more than
+// 4 bytes. Reads every row of each width from 24 to 32 bits, so that each value
+// starts at every bit offset.
+TEST_P(FixedBitWidthEncodingViewTest, readsWideBitPackedValues) {
+  std::vector<uint32_t> allRows(kConcurrentRows);
+  std::iota(allRows.begin(), allRows.end(), 0);
+  for (int bits = 24; bits <= 32; ++bits) {
+    SCOPED_TRACE(fmt::format("{} bits", bits));
+    const uint64_t maxValue = (uint64_t{1} << bits) - 1;
+    std::mt19937 rng{static_cast<uint32_t>(bits)};
+    std::uniform_int_distribution<uint64_t> value{0, maxValue};
+    nimble::Vector<uint32_t> values{pool_.get()};
+    values.reserve(kConcurrentRows);
+    for (uint32_t i = 0; i < kConcurrentRows; ++i) {
+      values.push_back(static_cast<uint32_t>(value(rng)));
+    }
+    // Both ends of the range, so the chunk needs exactly 'bits' bits.
+    values[0] = 0;
+    values[1] = static_cast<uint32_t>(maxValue);
+
+    const auto encoded =
+        nimble::test::Encoder<nimble::FixedBitWidthEncoding<uint32_t>>::encode(
+            *buffer_, values);
+    EXPECT_EQ(
+        laneBitsAndBaseline<uint32_t>(encoded, *pool_),
+        std::make_pair(0, uint64_t{0}));
+    expectReads<nimble::FixedBitWidthEncoding<uint32_t>>(values, allRows);
   }
 }
 

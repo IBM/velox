@@ -1295,6 +1295,61 @@ TEST_F(ChunkStatsWriterTest, v2StreamIndexExtendedApis) {
       stream->chunkBounds(3), "Chunk index is beyond this stream's range");
 }
 
+// A large stream's chunk row totals pass 2^26, e.g. a list element stream of
+// 126,746,624 values in one stripe. Its stream index must report the total of
+// all its chunks, the end row of each chunk, and the chunk of the last row.
+TEST_F(ChunkStatsWriterTest, v2ReadsChunkRowTotalsPastTwoToThe26) {
+  constexpr uint32_t kChunkRows{29'184};
+  constexpr uint32_t kNumChunks{4'344};
+  constexpr uint32_t kTotalRows{kChunkRows * kNumChunks};
+  static_assert(kTotalRows > (1U << 26));
+  auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  // Stream 0 has small totals, so the group's chunk rows range from 1 to
+  // stream 1's total, as in a file with many small streams.
+  writer.newStripe(2);
+  writer.addStream(0, createChunks(buffer, {{1, 1}, {2, 1}}));
+  writer.addStream(
+      1,
+      createChunks(
+          buffer,
+          std::vector<ChunkSpec>(
+              kNumChunks, ChunkSpec{.rowCount = kChunkRows, .size = 1})));
+  writer.writeGroup(
+      /*streamCount=*/2,
+      /*stripeCount=*/1,
+      createMetadataSectionCallback(fileIndex));
+  ASSERT_EQ(fileIndex.groupMetadataSections.size(), 1);
+
+  const auto* group = flatbuffers::GetRoot<serialization::StripeChunkStatsV2>(
+      fileIndex.groupMetadataSections.front().data());
+  ASSERT_NE(group->stream_chunk_rows(), nullptr);
+  EXPECT_EQ(decode(*group->stream_chunk_rows()).back(), kTotalRows);
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2,
+      /*firstStripe=*/0,
+      /*stripeCount=*/1,
+      copyMetadata(fileIndex.groupMetadataSections.front()),
+      *pool_);
+  auto stream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/1, /*streamSize=*/kNumChunks);
+  ASSERT_NE(stream, nullptr);
+
+  EXPECT_EQ(stream->rowCount(), kTotalRows);
+  const auto [beginChunk, endChunk] = stream->chunkRange();
+  ASSERT_EQ(endChunk - beginChunk, kNumChunks);
+  for (uint32_t i = 0; i < kNumChunks; ++i) {
+    ASSERT_EQ(stream->chunkEndRow(beginChunk + i), kChunkRows * (i + 1))
+        << "chunk " << i;
+  }
+  const auto lastChunk = stream->lookupChunk(kTotalRows - 1);
+  EXPECT_EQ(lastChunk.chunkIndex, endChunk - 1);
+  EXPECT_EQ(lastChunk.rowOffset, kTotalRows - kChunkRows);
+}
+
 // A V2 group with bounds holds a min and a max table per stream, so a group of
 // more than 500k streams (e.g. a flat map with many keys) has more than the
 // 1M tables a default flatbuffers verifier accepts. The reader must still
