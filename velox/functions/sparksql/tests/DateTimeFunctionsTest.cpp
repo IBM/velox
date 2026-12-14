@@ -1206,6 +1206,13 @@ TEST_F(DateTimeFunctionsTest, second) {
   EXPECT_EQ(59, second("2024-01-08 00:59:59.999"));
   EXPECT_EQ(15, second("2015-04-08 13:10:15"));
   EXPECT_EQ(0, second("1969-01-01 13:43:00.001"));
+
+  // America/Los_Angeles used the local mean time offset -07:52:58 until 1883.
+  setQueryTimeZone("America/Los_Angeles");
+
+  EXPECT_EQ(2, second("1800-01-01 07:53:00"));
+  EXPECT_EQ(59, second("2024-01-08 00:59:59.999"));
+  EXPECT_EQ(15, second("2015-04-08 13:10:15"));
 }
 
 TEST_F(DateTimeFunctionsTest, secondTimestampUtc) {
@@ -1224,6 +1231,12 @@ TEST_F(DateTimeFunctionsTest, secondTimestampUtc) {
   EXPECT_EQ(0, secondUtc("2024-01-08 00:23:00.001"));
   EXPECT_EQ(59, secondUtc("2024-01-08 00:59:59.999"));
   EXPECT_EQ(15, secondUtc("2015-04-08 13:10:15"));
+
+  // America/Los_Angeles used the local mean time offset -07:52:58 until 1883,
+  // which would shift seconds for a regular TIMESTAMP.
+  setQueryTimeZone("America/Los_Angeles");
+
+  EXPECT_EQ(0, secondUtc("1800-01-01 07:53:00"));
 }
 
 TEST_F(DateTimeFunctionsTest, fromUnixtime) {
