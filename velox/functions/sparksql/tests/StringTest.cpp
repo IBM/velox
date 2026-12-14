@@ -1483,6 +1483,10 @@ TEST_F(StringTest, translate) {
   testTranslate({"translate", "rnlt", "123"}, "1a2s3ae");
   testTranslate({"translate", "rnlt", ""}, "asae");
   testTranslate({"abcd", "aba", "123"}, "12cd");
+  const std::string nul(1, '\0');
+  testTranslate({"A", "A", nul}, nul);
+  const std::string nulZ("\0Z", 2);
+  testTranslate({"AB", "AB", nulZ}, nulZ);
   // Test null input.
   testTranslate({"abc", std::nullopt, "\u2029"}, std::nullopt);
   testTranslate({"abc", "\u2028", std::nullopt}, std::nullopt);
