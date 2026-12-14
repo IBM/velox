@@ -44,6 +44,11 @@ class StringColumnReader : public velox::dwio::common::SelectiveColumnReader {
   bool estimateMaterializedSize(size_t& byteSize, size_t& rowCount)
       const override;
 
+  /// Also drops the per-entry filter verdicts of the kept dictionary, which
+  /// belong to the filter being replaced. The dictionary path keeps these
+  /// verdicts apart from the filter cache that the base class resets.
+  void resetFilterCaches() override;
+
  protected:
   ChunkedDecoder decoder_;
 
@@ -115,8 +120,9 @@ class StringColumnReader : public velox::dwio::common::SelectiveColumnReader {
 
   // Grows dictionaryState_.filterCache to one byte per merged-alphabet entry,
   // initializing newly added bytes to FilterResult::kUnknown. Extend-only: it
-  // never shrinks, relying on DictionaryState::clear() to drop the cache
-  // together with the alphabet so no stale verdict outlives its entry.
+  // never shrinks. Each verdict holds only for its entry under the filter that
+  // produced it. DictionaryState::clear() drops the cache together with the
+  // alphabet. resetFilterCaches() drops it alone when the filter changes.
   void ensureFilterCache();
 
   // Asserts the invariant that lets the dict-filter path write compacted output

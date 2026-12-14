@@ -3402,6 +3402,74 @@ TEST_P(StringColumnReaderTest, dictionaryIsNullFilterSparseRows) {
   });
 }
 
+// A chunk dictionary read over several batches keeps one filter verdict per
+// entry. Replacing the filter between those batches and calling
+// resetFilterCaches(), as FileDataSource::addDynamicFilter() does, must drop
+// the verdicts of the replaced filter.
+TEST_P(StringColumnReaderTest, dictionaryFilterChangeResetsVerdicts) {
+  constexpr vector_size_t kNumRows{1'000};
+  constexpr vector_size_t kFirstBatchSize{200};
+  const auto valueAt = [](auto row) { return "v_" + std::to_string(row % 5); };
+  auto input = makeRowVector({makeFlatVector<std::string>(kNumRows, valueAt)});
+
+  // One chunk with plain Dictionary encoding, so every batch reads the same
+  // dictionary.
+  EncodingLayout dictLayout{
+      EncodingType::Dictionary,
+      {},
+      CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt}};
+  WriterOptions writerOptions;
+  writerOptions.encodingLayoutTree.emplace(
+      Kind::Row,
+      std::
+          unordered_map<EncodingLayoutTree::StreamIdentifier, EncodingLayout>{},
+      "",
+      std::vector<EncodingLayoutTree>{EncodingLayoutTree{
+          Kind::Scalar, {{0, std::move(dictLayout)}}, "c0"}});
+  auto file = test::createNimbleFile(*rootPool(), input, writerOptions);
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto* valueSpec = scanSpec->childByName("c0");
+  const auto makeFilter = [](const std::vector<std::string>& values) {
+    return std::make_unique<common::BytesValues>(values, /*nullAllowed=*/false);
+  };
+  valueSpec->setFilter(makeFilter({"v_1", "v_3"}));
+  auto readers = makeReaders(input, file, scanSpec);
+
+  vector_size_t nextRow{0};
+  const auto readBatch = [&](vector_size_t numRows,
+                             const std::vector<std::string>& passingValues) {
+    std::vector<vector_size_t> expectedRows;
+    for (auto row = nextRow; row < nextRow + numRows; ++row) {
+      if (std::find(passingValues.begin(), passingValues.end(), valueAt(row)) !=
+          passingValues.end()) {
+        expectedRows.push_back(row);
+      }
+    }
+    nextRow += numRows;
+    VectorPtr result = BaseVector::create(input->type(), 0, pool());
+    ASSERT_EQ(
+        readers.rowReader->next(numRows, result),
+        static_cast<uint64_t>(numRows));
+    ASSERT_EQ(result->size(), expectedRows.size());
+    EXPECT_EQ(
+        getEncoding(result->asUnchecked<RowVector>()->childAt(0)),
+        VectorEncoding::Simple::DICTIONARY);
+    for (vector_size_t i = 0; i < result->size(); ++i) {
+      ASSERT_TRUE(result->equalValueAt(input.get(), i, expectedRows[i]))
+          << "Mismatch at input row " << expectedRows[i];
+    }
+  };
+
+  readBatch(kFirstBatchSize, {"v_1", "v_3"});
+  valueSpec->setFilter(makeFilter({"v_0", "v_3"}));
+  scanSpec->resetCachedValues(/*doReorder=*/true);
+  readers.rowReader->resetFilterCaches();
+  readBatch(kNumRows - kFirstBatchSize, {"v_0", "v_3"});
+}
+
 // Mainly-constant string column with chunking where read batches align with
 // chunk boundaries. This exercises the non-fallback dictionary fast path for
 // chunked layouts: each batch fits within a single chunk, so the dictionary

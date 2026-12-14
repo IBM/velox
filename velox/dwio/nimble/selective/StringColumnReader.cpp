@@ -56,6 +56,11 @@ void StringColumnReader::ensureDictionaryState() {
       decoder_.currentEncoding());
 }
 
+void StringColumnReader::resetFilterCaches() {
+  SelectiveColumnReader::resetFilterCaches();
+  dictionaryState_.filterCache.clear();
+}
+
 void StringColumnReader::ensureFilterCache() {
   using FilterResult = velox::dwio::common::FilterResult;
   const auto alphabetSize = dictionaryState_.alphabet.size();
@@ -64,8 +69,10 @@ void StringColumnReader::ensureFilterCache() {
   // monotonically: the alphabet only grows by appending within a read and the
   // cache extends to match; on a chunk boundary both are cleared and rebuilt
   // together (the cache is never reused across a different chunk), and the
-  // reader is rebuilt per stripe. So oldSize never exceeds alphabetSize — it is
-  // either equal (same alphabet reused) or smaller (alphabet grew).
+  // reader is rebuilt per stripe. resetFilterCaches() also empties the cache
+  // alone when the filter changes. So oldSize never exceeds alphabetSize — it
+  // is either equal (same alphabet reused) or smaller (alphabet grew, or the
+  // filter changed).
   NIMBLE_CHECK_LE(oldSize, alphabetSize);
   if (oldSize >= alphabetSize) {
     return;
