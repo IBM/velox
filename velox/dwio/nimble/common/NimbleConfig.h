@@ -47,6 +47,13 @@ class Config : public velox::config::ConfigBase {
   static Entry<bool> ENABLE_DEFAULT_ENCODING_EXECUTOR;
   static Entry<bool> ENABLE_STREAM_DEDUPLICATION;
   static Entry<bool> DISABLE_SHARED_STRING_BUFFERS;
+
+  /// Configures writer candidates through alpha.encodingselection.read.factors,
+  /// in "<Encoding>=<factor>;..." format. An explicit list replaces the
+  /// defaults; ENCODING_SELECTION_CONFIG with read_factors takes precedence.
+  /// The compiled default includes FSST at factor 1.0 for eligible string
+  /// streams. Omitting FSST from an explicit list disables automatic FSST
+  /// selection.
   static Entry<const std::vector<std::pair<EncodingType, float>>>
       MANUAL_ENCODING_SELECTION_READ_FACTORS;
   static Entry<float> ENCODING_SELECTION_COMPRESSION_ACCEPT_RATIO;
