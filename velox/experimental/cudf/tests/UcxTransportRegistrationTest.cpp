@@ -154,7 +154,8 @@ TEST_F(UcxTransportRegistrationTest, exchangeEnabledRegistersUcxTransport) {
   ASSERT_NE(exchangeEntry, nullptr);
   EXPECT_TRUE(static_cast<bool>(exchangeEntry->makeClient));
   EXPECT_TRUE(static_cast<bool>(exchangeEntry->makeExchangeOperator));
-  // UCX supports merge exchange by receiving and then sorting on the GPU.
+  // UCX supports merge exchange: a CudfOrderBy behind the exchange orders the
+  // received pages on the GPU.
   EXPECT_TRUE(static_cast<bool>(exchangeEntry->makeMergeExchangeOperator));
 
   auto outputEntry = OutputTransportRegistry::tryGet(ucx);

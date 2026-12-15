@@ -46,6 +46,7 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/experimental/cudf/exec/CudfOrderBy.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -643,14 +644,13 @@ TEST_F(UcxExchangeTaskTest, zeroColumnPayloadKeepsItsRowCount) {
 // End-to-end check of the UCX merge path: a kUcx MergeExchangeNode runs as
 // UcxExchange followed by CudfOrderBy, because UcxExchangeClient multiplexes
 // every source into one queue and so destroys the per-source orderings
-// exec::MergeExchange relies on. The transport builds only the exchange; the
-// sort is spliced in behind it by the cuDF driver-adaptation pass, which is
-// also what renumbers the operator ids.
+// exec::MergeExchange relies on. The transport builds only the exchange;
+// CudfOrderBy is spliced in behind it by the cuDF driver-adaptation pass, which
+// is also what renumbers the operator ids.
 //
-// Two properties are asserted, and only two: global ordering, since nothing
-// about merge internals, batch boundaries or per-source runs survives that
-// substitution, and the shape of the resulting operator pipeline, since that is
-// where the expansion and the renumbering are observable.
+// Three properties are asserted: global ordering, the shape of the resulting
+// operator pipeline, since that is where the expansion and the renumbering are
+// observable, and that the pages, one per producer, are merged.
 TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxIsGloballyOrdered) {
   registerSerdes();
   const auto taskPrefix = getUniqueTaskPrefix();
@@ -673,7 +673,7 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxIsGloballyOrdered) {
 
   // Two producers with interleaved key ranges: neither is globally ordered on
   // its own, so an ordered result can only come from ordering across both.
-  // CudfOrderBy accumulates every batch on the device before sorting, so the
+  // CudfOrderBy accumulates every page on the device before merging, so the
   // row counts stay small.
   constexpr vector_size_t kNumRowsPerProducer = 512;
   constexpr int kNumProducers = 2;
@@ -710,7 +710,7 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxIsGloballyOrdered) {
   EXPECT_TRUE(exec::test::assertEqualResults(expected, actual));
 
   // One plan node became four operators: the exchange the transport built, the
-  // sort the cuDF pass spliced in behind it, the conversion back to host
+  // CudfOrderBy the cuDF pass spliced in behind it, the conversion back to host
   // vectors that the CallbackSink needs, and the sink. The ids have to be
   // consecutive from zero -- Driver::initializeOperatorStats indexes the stats
   // by operatorId, so a repeated id would silently overwrite a slot and leave a
@@ -725,12 +725,22 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxIsGloballyOrdered) {
       testing::ElementsAre(0, 1, 2, 3));
 
   // UcxExchange and CudfOrderBy share the merge node's id, so the exchange
-  // reports only the node's input and the sort only its output
+  // reports only the node's input and the CudfOrderBy only its output
   // (Operator::planNodeBoundary()).
   const auto boundaries = planNodeBoundariesOf(consumerStats.pipelineStats[0]);
   ASSERT_GE(boundaries.size(), 2);
   EXPECT_EQ(boundaries[0], core::PlanNode::Boundary::kInput);
   EXPECT_EQ(boundaries[1], core::PlanNode::Boundary::kOutput);
+
+  // Each producer sends its rows as one sorted page.
+  const auto& orderByStats =
+      consumerStats.pipelineStats[0].operatorStats[1].runtimeStats;
+  const auto mergedInputs =
+      orderByStats.find(std::string(cudf_velox::CudfOrderBy::kMergedInputs));
+  ASSERT_NE(mergedInputs, orderByStats.end());
+  EXPECT_EQ(mergedInputs->second.sum, kNumProducers);
+  EXPECT_FALSE(orderByStats.contains(
+      std::string(cudf_velox::CudfOrderBy::kSortFallbacks)));
 
   expectGloballyOrdered(actual);
 }
@@ -866,7 +876,7 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxNumbersOperatorsConsecutively) {
     }
   }
 
-  // The sort still has to be a sort, or the assertions above would be happy
+  // The output still has to be ordered, or the assertions above would be happy
   // with a pipeline that merely has the right shape.
   ASSERT_EQ(totalRows(actual), kNumProducers * kNumRowsPerProducer);
   EXPECT_TRUE(exec::test::assertEqualResults(expected, actual));

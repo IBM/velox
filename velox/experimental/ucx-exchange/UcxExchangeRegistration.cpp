@@ -92,8 +92,8 @@ void registerUcxTransports() {
           // A merge exchange receives over UCX exactly like a plain one: this
           // slot is non-null only to say that the transport can carry a merge
           // exchange at all, which is what exec::Task and LocalPlanner check.
-          // The sort a merge needs is added by UcxExchangeAdapter in
-          // OperatorAdapters.cpp, which explains why.
+          // The CudfOrderBy a merge exchange needs is added by
+          // UcxExchangeAdapter in OperatorAdapters.cpp, which explains why.
           [](int32_t operatorId,
              exec::DriverCtx* ctx,
              const std::shared_ptr<const core::ExchangeNode>& node,
