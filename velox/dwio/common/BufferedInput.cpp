@@ -16,9 +16,11 @@
 
 #include <fmt/format.h>
 #include <numeric>
+#include <tuple>
 #include <utility>
 
 #include "folly/io/Cursor.h"
+#include "velox/common/file/Region.h"
 #include "velox/dwio/common/BufferedInput.h"
 
 DEFINE_bool(wsVRLoad, false, "Use WS VRead API to load");
@@ -229,8 +231,10 @@ void BufferedInput::sortRegions() {
 
   // Sort indices from low to high regions
   // "e" will contain the positions to which each region should be sorted to
-  std::sort(
-      e.begin(), e.end(), [&](size_t a, size_t b) { return r[a] < r[b]; });
+  const auto getKey = [&](size_t index) {
+    return std::tuple{r[index].offset, r[index].length};
+  };
+  velox::common::sortRegions(e.begin(), e.end(), getKey);
 
   // Now actually sort. This way we sorted and saved the mapping of the sort
   std::vector<Region> regions;

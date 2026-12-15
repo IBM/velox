@@ -20,6 +20,7 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <random>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/FileIds.h"
@@ -447,6 +448,101 @@ TEST_F(BufferedInputTest, readSorting) {
     auto next = getNext(*r.first);
     ASSERT_TRUE(next.has_value());
     EXPECT_EQ(next.value(), r.second);
+  }
+}
+
+// Loads more regions than the comparison sort handles, shuffled, with regions
+// that share an offset and with exact duplicates, so that the radix sort of
+// the regions and the merge of the sorted regions both run. Every stream must
+// return its bytes of the file.
+TEST_F(BufferedInputTest, readSortingManyRegions) {
+  std::string content(64 << 10, '\0');
+  for (size_t i = 0; i < content.size(); ++i) {
+    content[i] = static_cast<char>('a' + (i * 7) % 26);
+  }
+  std::mt19937 random(1);
+  std::vector<Region> regions;
+  for (int i = 0; i < 1'000; ++i) {
+    const uint64_t offset = random() % (content.size() - 64);
+    regions.emplace_back(offset, 1 + random() % 32);
+    // A longer region at the same offset.
+    regions.emplace_back(offset, 33 + random() % 31);
+  }
+  // Exact duplicates of some regions.
+  for (int i = 0; i < 200; ++i) {
+    regions.push_back(regions[random() % regions.size()]);
+  }
+  std::shuffle(regions.begin(), regions.end(), random);
+
+  for (const bool vread : {false, true}) {
+    for (const uint64_t maxMergeDistance : {uint64_t{0}, uint64_t{64}}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "vread {}, maxMergeDistance {}", vread, maxMergeDistance));
+      BufferedInput input(
+          std::make_shared<facebook::velox::InMemoryReadFile>(content),
+          facebook::velox::FileIoContext{.pool = pool_.get()},
+          MetricsLog::voidLog(),
+          nullptr,
+          maxMergeDistance,
+          vread);
+      std::vector<std::unique_ptr<SeekableInputStream>> streams;
+      streams.reserve(regions.size());
+      for (const auto& region : regions) {
+        streams.push_back(input.enqueue(region));
+        ASSERT_NE(streams.back(), nullptr);
+      }
+      input.load(LogType::TEST);
+      for (size_t i = 0; i < regions.size(); ++i) {
+        const auto next = getNext(*streams[i]);
+        ASSERT_TRUE(next.has_value());
+        ASSERT_EQ(
+            next.value(), content.substr(regions[i].offset, regions[i].length));
+      }
+    }
+  }
+}
+
+// Enqueues each region of a large load twice with a longer region at the same
+// offset in between. Vectored reads merge only exact duplicates, so the radix
+// sort must order the regions at one offset by length to put the duplicates
+// next to each other.
+TEST_F(BufferedInputTest, vreadSortingManyRegionsMergesDuplicates) {
+  constexpr uint64_t kNumOffsets{100};
+  const std::string content(kNumOffsets * 8, 'a');
+  std::vector<Region> regions;
+  std::vector<Region> reads;
+  for (uint64_t i = 0; i < kNumOffsets; ++i) {
+    const uint64_t offset = (kNumOffsets - 1 - i) * 8;
+    regions.emplace_back(offset, 4);
+    regions.emplace_back(offset, 6);
+    regions.emplace_back(offset, 4);
+  }
+  for (uint64_t i = 0; i < kNumOffsets; ++i) {
+    reads.emplace_back(i * 8, 4);
+    reads.emplace_back(i * 8, 6);
+  }
+  auto readFileMock = std::make_shared<ReadFileMock>();
+  expectPreadvs(*readFileMock, content, reads);
+  BufferedInput input(
+      readFileMock,
+      facebook::velox::FileIoContext{.pool = pool_.get()},
+      MetricsLog::voidLog(),
+      nullptr,
+      /*maxMergeDistance=*/1,
+      /*wsVRLoad=*/true);
+  std::vector<std::unique_ptr<SeekableInputStream>> streams;
+  streams.reserve(regions.size());
+  for (const auto& region : regions) {
+    streams.push_back(input.enqueue(region));
+    ASSERT_NE(streams.back(), nullptr);
+  }
+  input.load(LogType::TEST);
+  for (size_t i = 0; i < regions.size(); ++i) {
+    const auto next = getNext(*streams[i]);
+    ASSERT_TRUE(next.has_value());
+    ASSERT_EQ(
+        next.value(), content.substr(regions[i].offset, regions[i].length));
   }
 }
 

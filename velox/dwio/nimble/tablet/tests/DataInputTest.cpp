@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
 #include <random>
 #include <thread>
 #include <tuple>
@@ -390,6 +391,49 @@ TEST_P(DataInputParamTest, fuzz) {
   }
 }
 
+// A group of thousands of regions in shuffled order, with exact duplicates,
+// as a stripe of a FlatMap with many keys has. Each region reads its bytes, and
+// each duplicate refers to the copy enqueued first.
+TEST_P(DataInputParamTest, manyShuffledRegions) {
+  const size_t fileSize = 1 << 20;
+  std::string data(fileSize, '\0');
+  for (size_t i = 0; i < fileSize; ++i) {
+    data[i] = static_cast<char>((i * 7) % 251);
+  }
+  auto file = createFile(data);
+
+  std::mt19937 rng(7);
+  std::vector<std::pair<uint64_t, uint64_t>> regions;
+  for (uint64_t offset = 0; offset + 64 <= fileSize;) {
+    const uint64_t length = 1 + rng() % 64;
+    regions.emplace_back(offset, length);
+    offset += length + rng() % 32;
+  }
+  const auto numUnique = regions.size();
+  for (size_t i = 0; i < numUnique; i += 7) {
+    regions.push_back(regions[i]);
+  }
+  std::shuffle(regions.begin(), regions.end(), rng);
+
+  DirectDataInput input(file, makeOptions(GetParam()));
+  input.reserve(static_cast<uint32_t>(regions.size()));
+  input.startGroup();
+  std::vector<uint32_t> indices;
+  indices.reserve(regions.size());
+  for (const auto& [offset, length] : regions) {
+    indices.push_back(input.enqueue({offset, length}));
+  }
+  auto handle = input.load();
+
+  std::map<std::pair<uint64_t, uint64_t>, uint32_t> firstIndices;
+  for (size_t i = 0; i < regions.size(); ++i) {
+    const auto& ref = input.bufferRef(indices[i]);
+    ASSERT_EQ(refData(ref), data.substr(regions[i].first, regions[i].second));
+    const auto first = firstIndices.emplace(regions[i], indices[i]).first;
+    EXPECT_EQ(ref.canonicalIndex, first->second);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     DataInputOptions,
     DataInputParamTest,
@@ -401,6 +445,72 @@ INSTANTIATE_TEST_SUITE_P(
     [](const auto& info) { return info.param.toString(); });
 
 // --- Non-parameterized tests ---
+
+// A cached group of thousands of regions in shuffled order, with exact
+// duplicates and longer regions at the same offsets. Each region reads its
+// bytes, and each duplicate refers to the copy enqueued first, on a miss and on
+// a hit.
+TEST_F(DataInputTest, cachedDataInputManyShuffledRegions) {
+  const size_t fileSize = 256 << 10;
+  std::string data(fileSize, '\0');
+  for (size_t i = 0; i < fileSize; ++i) {
+    data[i] = static_cast<char>((i * 7) % 251);
+  }
+  auto file = createFile(data);
+
+  std::mt19937 rng(11);
+  std::vector<std::pair<uint64_t, uint64_t>> regions;
+  for (uint64_t offset = 0; offset + 128 <= fileSize;) {
+    const uint64_t length = 1 + rng() % 64;
+    regions.emplace_back(offset, length);
+    offset += length + rng() % 32;
+  }
+  const auto numUnique = regions.size();
+  for (size_t i = 0; i < numUnique; i += 7) {
+    regions.push_back(regions[i]);
+  }
+  for (size_t i = 0; i < numUnique; i += 11) {
+    regions.emplace_back(regions[i].first, regions[i].second + 16);
+  }
+  std::shuffle(regions.begin(), regions.end(), rng);
+
+  auto cache = velox::cache::AsyncDataCache::create(
+      velox::memory::memoryManager()->allocator());
+  auto* dataCache = getBlockCache(cache.get());
+  velox::StringIdLease fileId{
+      velox::fileIds(), "CachedDataInputTest.manyShuffledRegions"};
+  CachedDataInput::Options options{
+      .pool = pool_.get(),
+      .cache = dataCache,
+      .fileId = fileId,
+      .ioStats = ioStats_,
+  };
+  {
+    CachedDataInput input{file, options};
+    for (int32_t cycle = 0; cycle < 2; ++cycle) {
+      SCOPED_TRACE(fmt::format("cycle={}", cycle));
+      input.reserve(static_cast<uint32_t>(regions.size()));
+      input.startGroup(DataInput::Region{0, fileSize});
+      std::vector<uint32_t> indices;
+      indices.reserve(regions.size());
+      for (const auto& [offset, length] : regions) {
+        indices.push_back(input.enqueue({offset, length}));
+      }
+      auto handle = input.load();
+
+      std::map<std::pair<uint64_t, uint64_t>, uint32_t> firstIndices;
+      for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& ref = input.bufferRef(indices[i]);
+        ASSERT_EQ(
+            refData(ref), data.substr(regions[i].first, regions[i].second));
+        const auto first = firstIndices.emplace(regions[i], indices[i]).first;
+        EXPECT_EQ(ref.canonicalIndex, first->second);
+      }
+      input.clear();
+    }
+  }
+  cache->shutdown();
+}
 
 TEST_F(DataInputTest, cachesWholeGroups) {
   std::string data(4'096, '\0');

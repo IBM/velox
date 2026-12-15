@@ -19,10 +19,12 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <tuple>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/CoalesceIo.h"
 #include "velox/common/file/FileIoContext.h"
+#include "velox/common/file/Region.h"
 #include "velox/common/memory/MemoryAllocator.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/common/time/Timer.h"
@@ -311,21 +313,18 @@ DataInput::Handle DirectDataInput::load(LoadCallback loadCallback) {
     // Enqueue order is stream-index order and streams are serialised in the
     // stripe's file layout in stream-index order too, so this range is
     // already sorted by (offset, enqueueIndex) in the common case. Guard the
-    // sort with std::is_sorted so we pay one linear pass on the sorted path
-    // instead of full introsort work.
+    // sort with std::ranges::is_sorted so we pay one linear pass on the sorted
+    // path instead of a full sort.
     const auto beginIt = regions_.begin() + start;
     const auto endIt = regions_.begin() + end;
-    const auto cmp = [](const EnqueuedRegion& a, const EnqueuedRegion& b) {
-      if (a.region.offset != b.region.offset) {
-        return a.region.offset < b.region.offset;
-      }
-      // Tiebreak equal extents by enqueue index so the first member of each
+    const auto getKey = [](const EnqueuedRegion& enqueued) {
+      // Break offset ties by enqueue index so the first member of each
       // duplicate run is its stored copy (smallest enqueue index = earliest
       // processed by the consumer).
-      return a.enqueueIndex < b.enqueueIndex;
+      return std::tuple{enqueued.region.offset, enqueued.enqueueIndex};
     };
-    if (!std::is_sorted(beginIt, endIt, cmp)) {
-      std::sort(beginIt, endIt, cmp);
+    if (!std::ranges::is_sorted(beginIt, endIt, {}, getKey)) {
+      velox::common::sortRegions(beginIt, endIt, getKey);
     }
 
     if (i > 0) {
@@ -541,18 +540,18 @@ uint64_t CachedDataInput::populateBufferRefs(
   for (uint32_t i = group.enqueuedRegionOffset; i < endRegion; ++i) {
     sortedRegions.push_back(&regions_[i]);
   }
-  std::sort(
-      sortedRegions.begin(),
-      sortedRegions.end(),
-      [](const EnqueuedRegion* lhs, const EnqueuedRegion* rhs) {
-        if (lhs->region.offset != rhs->region.offset) {
-          return lhs->region.offset < rhs->region.offset;
-        }
-        if (lhs->region.length != rhs->region.length) {
-          return lhs->region.length < rhs->region.length;
-        }
-        return lhs->enqueueIndex < rhs->enqueueIndex;
-      });
+  const auto getKey = [](const EnqueuedRegion* enqueued) {
+    return std::tuple{
+        enqueued->region.offset,
+        enqueued->region.length,
+        enqueued->enqueueIndex,
+    };
+  };
+
+  // Order regions at one offset by length and enqueue index so duplicates
+  // share the earliest enqueued buffer reference.
+  velox::common::sortRegions(
+      sortedRegions.begin(), sortedRegions.end(), getKey);
 
   uint64_t payloadBytes{0};
   uint64_t coveredEnd{group.groupRegion.offset};

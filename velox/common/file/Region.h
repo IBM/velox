@@ -16,12 +16,17 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 
 #include <fmt/format.h>
 
+#include "folly/algorithm/StableRadixSort.h"
 #include "velox/common/base/SuccinctPrinter.h"
 
 namespace facebook::velox::common {
@@ -49,5 +54,45 @@ struct Region {
         label);
   }
 };
+
+/// Sorts a contiguous range by the tuple returned by getKey, whose first
+/// element is the unsigned file offset. Uses radix sort by offset for large
+/// ranges, then orders the regions at each offset by the full key.
+template <typename Iterator, typename GetKey>
+void sortRegions(Iterator begin, Iterator end, GetKey getKey) {
+  using Key = std::remove_cvref_t<decltype(getKey(*begin))>;
+  static_assert(
+      std::is_unsigned_v<std::tuple_element_t<0, Key>>,
+      "The first key element must be the unsigned file offset");
+  const auto compare = [&](const auto& lhs, const auto& rhs) {
+    return getKey(lhs) < getKey(rhs);
+  };
+
+  // Use radix sort rather than comparison sort from this number of regions.
+  constexpr size_t kMinRadixSortRegions{256};
+  if (static_cast<size_t>(end - begin) < kMinRadixSortRegions) {
+    std::sort(begin, end, compare);
+    return;
+  }
+
+  const auto getOffset = [&](const auto& region) {
+    return std::get<0>(getKey(region));
+  };
+  folly::stable_radix_sort(begin, end, getOffset);
+
+  // Radix sort keeps the input order of the regions at one offset. Sort those
+  // that are not already in key order.
+  for (auto runBegin = begin; runBegin != end;) {
+    const auto offset = getOffset(*runBegin);
+    const auto runEnd =
+        std::find_if(runBegin + 1, end, [&](const auto& region) {
+          return getOffset(region) != offset;
+        });
+    if (!std::is_sorted(runBegin, runEnd, compare)) {
+      std::sort(runBegin, runEnd, compare);
+    }
+    runBegin = runEnd;
+  }
+}
 
 } // namespace facebook::velox::common
