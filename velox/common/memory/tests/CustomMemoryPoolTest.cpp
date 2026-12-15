@@ -22,6 +22,7 @@
 #include "velox/common/memory/MallocAllocator.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/memory/MemoryArbitrator.h"
+#include "velox/common/memory/SharedArbitrator.h"
 #include "velox/core/QueryCtx.h"
 
 namespace facebook::velox::memory::test {
@@ -262,6 +263,34 @@ TEST_F(CustomMemoryPoolTest, deviceReclaimerSpillsToHostSibling) {
   EXPECT_EQ(mockReclaimer->numReclaimCalls(), 1);
   EXPECT_EQ(reclaimed, target);
   EXPECT_GE(hostPool->usedBytes(), static_cast<int64_t>(target));
+}
+
+// A custom root's pool arbitrates through the root's own arbitrator, not its
+// manager's: testing arbitration on one of its leaves shrinks the root's
+// unused capacity under the custom SHARED arbitrator while the manager's
+// arbitrator is NOOP.
+TEST_F(CustomMemoryPoolTest, testingArbitrationUsesThePoolsArbitrator) {
+  SharedArbitrator::registerFactory();
+  MemoryAllocator::Options allocatorOptions;
+  allocatorOptions.capacity = 1L << 30;
+  auto resource = std::make_shared<CustomMemoryResource>(
+      "shared",
+      std::make_shared<MallocAllocator>(allocatorOptions),
+      MemoryArbitrator::create({.kind = "SHARED", .capacity = 1L << 30}),
+      []() { return MemoryReclaimer::create(0); },
+      /*maxCapacity=*/1L << 28);
+  ASSERT_EQ(memoryManager()->arbitrator()->kind(), "NOOP");
+  auto root = memoryManager()->addCustomRootPool("q-shrink.shared", resource);
+  auto leaf = root->addLeafChild("leaf");
+  void* buffer = leaf->allocate(1 << 20);
+  const auto before = root->capacity();
+  ASSERT_GT(before, 2 << 20);
+
+  testingRunArbitration(leaf.get());
+
+  EXPECT_LT(root->capacity(), before);
+  EXPECT_GE(root->capacity(), leaf->usedBytes());
+  leaf->free(buffer, 1 << 20);
 }
 
 } // namespace facebook::velox::memory::test

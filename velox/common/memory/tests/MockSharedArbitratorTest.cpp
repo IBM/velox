@@ -2089,6 +2089,43 @@ DEBUG_ONLY_TEST_F(MockSharedArbitrationTest, globalArbitrationAbortTimeRatio) {
   }
 }
 
+// With global arbitration off there are no spill capacity tiers, and an
+// external shrink that allows spilling still spills: every reclaimable
+// participant is a candidate, a non-reclaimable one keeps its capacity, and
+// nothing is aborted.
+TEST_F(MockSharedArbitrationTest, localOnlyExternalShrinkSpills) {
+  const int64_t memoryCapacity = 256 << 20;
+  setupMemory(
+      {.memoryCapacity = memoryCapacity,
+       .memoryPoolMinReclaimBytes = 0,
+       .globalArtbitrationEnabled = false});
+  auto reclaimable = addTask(memoryCapacity);
+  reclaimable->addMemoryOp(true)->allocate(64 << 20);
+  auto other = addTask(memoryCapacity);
+  other->addMemoryOp(true)->allocate(32 << 20);
+  auto fixed = addTask(memoryCapacity);
+  fixed->addMemoryOp(false)->allocate(32 << 20);
+  // A root pool without a reclaimer has zero reclaimable used capacity and
+  // must not be admitted into spill candidate sorting.
+  auto noReclaimer =
+      manager_->addRootPool("noReclaimer", memoryCapacity, nullptr);
+  auto noReclaimerLeaf = noReclaimer->addLeafChild("leaf");
+  auto* rawBuf = noReclaimerLeaf->allocate(16 << 20);
+
+  const auto reclaimed = arbitrator_->shrinkCapacity(
+      96 << 20, /*allowSpill=*/true, /*force=*/false);
+
+  ASSERT_GE(reclaimed, 96 << 20);
+  ASSERT_EQ(reclaimable->capacity(), 0);
+  ASSERT_EQ(other->capacity(), 0);
+  ASSERT_EQ(fixed->capacity(), 32 << 20);
+  ASSERT_FALSE(reclaimable->pool()->aborted());
+  ASSERT_FALSE(other->pool()->aborted());
+  ASSERT_FALSE(fixed->pool()->aborted());
+  ASSERT_GE(arbitrator_->stats().reclaimedUsedBytes, 96 << 20);
+  noReclaimerLeaf->free(rawBuf, 16 << 20);
+}
+
 TEST_F(MockSharedArbitrationTest, globalArbitrationWithoutSpill) {
   const int64_t memoryCapacity = 512 << 20;
   const uint64_t memoryPoolInitCapacity = memoryCapacity / 2;

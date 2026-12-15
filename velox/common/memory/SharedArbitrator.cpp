@@ -550,9 +550,15 @@ SharedArbitrator::sortAndGroupSpillCandidates(
 
   const auto numCandidates = candidates.size();
   std::vector<std::vector<ArbitrationCandidate>> candidateGroups;
-  candidateGroups.reserve(globalArbitrationSpillCapacityLimits_.size());
+  // Without global arbitration there are no capacity tiers: an external
+  // shrink considers every candidate as one group.
+  static const std::vector<uint64_t> kOneGroup{1};
+  const auto& capacityLimits = globalArbitrationSpillCapacityLimits_.empty()
+      ? kOneGroup
+      : globalArbitrationSpillCapacityLimits_;
+  candidateGroups.reserve(capacityLimits.size());
   uint32_t candidateIdx{0};
-  for (const auto& capacityLimit : globalArbitrationSpillCapacityLimits_) {
+  for (const auto& capacityLimit : capacityLimits) {
     if (candidateIdx >= numCandidates) {
       break;
     }

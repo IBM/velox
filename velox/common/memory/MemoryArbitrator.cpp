@@ -524,9 +524,11 @@ void testingRunArbitration(
     uint64_t targetBytes,
     bool allowSpill) {
   {
+    // The pool's own arbitrator: a custom root pool's (see
+    // MemoryManager::addCustomRootPool) is not its manager's.
     MemoryPoolArbitrationSection arbitrationSection{pool};
-    static_cast<MemoryPoolImpl*>(pool)->testingManager()->shrinkPools(
-        targetBytes, allowSpill);
+    pool->arbitrator()->shrinkCapacity(
+        targetBytes, allowSpill, /*allowAbort=*/false);
   }
   static_cast<MemoryPoolImpl*>(pool)->testingCheckIfAborted();
 }
