@@ -51,6 +51,11 @@ DEFINE_int32(
     wave_assumed_string_bytes,
     24,
     "Assumed number of bytes of a string for costing");
+DEFINE_bool(
+    wave_join_filter_kernel,
+    false,
+    "Run every hash join filter in its own kernel, as filters that cannot be "
+    "inlined");
 
 namespace facebook::velox::wave {
 
@@ -723,6 +728,91 @@ Segment& CompileState::addSegment(
   return last;
 }
 
+namespace {
+// A join filter that costs more, or has a retriable call, runs in its own
+// kernel.
+constexpr int32_t kMaxInlineJoinFilterCost = 20;
+
+// True if 'op' or an operand under it is a retriable call.
+bool anyRetriable(const AbstractOperand* op) {
+  if (op->retriable) {
+    return true;
+  }
+  for (auto* input : op->inputs) {
+    if (anyRetriable(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Other join types run on CPU, both build and probe.
+bool isSupportedJoinType(core::JoinType joinType) {
+  return joinType == core::JoinType::kInner ||
+      joinType == core::JoinType::kLeft;
+}
+
+} // namespace
+
+void CompileState::placeDecoupledJoinFilter(
+    PipelineCandidate& candidate,
+    JoinExpand& expand) {
+  // Probe, filter and result are in consecutive kernels. A continue starts
+  // the filter kernel, which may also be retried for its own calls, so only
+  // the load and expressions are in it.
+  candidate.flags(expand.hits).needStore = true;
+  newKernel(candidate);
+  auto* load = expand.filterLoad;
+  for (auto* column : load->columns) {
+    candidate.flags(column).definedIn = CodePosition(
+        candidate.steps.size() - 1,
+        candidate.boxIdx,
+        candidate.currentBox->steps.size());
+  }
+  candidate.currentBox->steps.push_back(load);
+  placeExpr(candidate, expand.filter, false);
+  candidate.flags(expand.filter).needStore = true;
+  newKernel(candidate);
+  candidate.currentBox->steps.push_back(&expand);
+}
+
+void CompileState::planJoinFilter(const Expr& filter, JoinExpand& expand) {
+  auto& tableType = expand.tableType;
+  auto* load = makeStep<JoinFilterLoad>();
+  load->scope = std::make_unique<Scope>(&topScope_);
+  load->hits = expand.hits;
+  load->numKeys = expand.numKeys;
+  load->nullableKeys = expand.nullableKeys;
+  load->id = expand.id;
+  for (auto* field : filter.distinctFields()) {
+    auto& name = field->field();
+    auto channel = tableType->getChildIdxIfExists(name);
+    if (!channel.has_value()) {
+      continue;
+    }
+    auto* column = newOperand(tableType->childAt(channel.value()), name);
+    load->scope->operandMap[Value(toSubfield(name))] = column;
+    load->columns.push_back(column);
+    load->tableChannels.push_back(static_cast<int32_t>(channel.value()));
+    if (channel.value() >= expand.numKeys) {
+      const auto rowChannel = channel.value() - expand.numKeys;
+      VELOX_CHECK_LT(rowChannel, expand.rowColumns.size());
+      auto& rowColumn = expand.rowColumns[rowChannel];
+      if (!rowColumn) {
+        rowColumn = column;
+      }
+    }
+  }
+  expand.filter = exprToOperand(filter, load->scope.get());
+  expand.decoupledFilter = FLAGS_wave_join_filter_kernel ||
+      anyRetriable(expand.filter) ||
+      expand.filter->costWithChildren >= kMaxInlineJoinFilterCost;
+  if (!load->columns.empty() || expand.decoupledFilter) {
+    load->expand = &expand;
+    expand.filterLoad = load;
+  }
+}
+
 void CompileState::tryFilter(const Expr& expr, const RowTypePtr& outputType) {
   auto& last = addSegment(BoundaryType::kExpr, nullptr, nullptr);
   last.topLevelDefined.push_back(exprToOperand(expr, &topScope_));
@@ -841,6 +931,9 @@ bool CompileState::tryPlanOperator(
   } else if (name == "HashBuild") {
     auto* node = inputPlanNode<core::HashJoinNode>(nodeIndex);
     VELOX_CHECK_NOT_NULL(node);
+    if (!isSupportedJoinType(node->joinType())) {
+      return false;
+    }
     addSegment(BoundaryType::kHashBuild, node, node->outputType());
     auto step = makeStep<JoinBuild>();
     auto* state = newState(StateKind::kHashBuild, node->id(), "");
@@ -870,6 +963,9 @@ bool CompileState::tryPlanOperator(
     auto* node = dynamic_cast<const core::HashJoinNode*>(
         driverFactory_.planNodes[nodeIndex].get());
     VELOX_CHECK_NOT_NULL(node);
+    if (!isSupportedJoinType(node->joinType())) {
+      return false;
+    }
     addSegment(BoundaryType::kJoin, node, node->outputType());
     auto step = makeStep<JoinProbe>();
     auto* state = newState(StateKind::kHashBuild, node->id(), "");
@@ -904,12 +1000,28 @@ bool CompileState::tryPlanOperator(
     }
     expand->numKeys = step->keys.size();
     expand->nullableKeys = false;
+    expand->joinType = node->joinType();
+    expand->keys = step->keys;
     expand->continueLabel_ = ++nextContinueLabel_;
-    auto* filter = probe->filterExprSet();
-    if (filter) {
-      expand->filter = exprToOperand(*filter->exprs()[0], &topScope_);
-    }
     expand->hits = step->hits;
+    auto& tableType = expand->tableType;
+    expand->rowColumns.resize(tableType->size() - expand->numKeys, nullptr);
+    for (auto i = 0; i < expand->tableChannels.size(); ++i) {
+      auto channel = expand->tableChannels[i];
+      if (channel >= expand->numKeys) {
+        expand->rowColumns[channel - expand->numKeys] = expand->dependent[i];
+      }
+    }
+    if (auto* filterSet = probe->filterExprSet()) {
+      planJoinFilter(*filterSet->exprs()[0], *expand);
+    }
+    for (auto i = 0; i < expand->rowColumns.size(); ++i) {
+      if (!expand->rowColumns[i]) {
+        auto channel = expand->numKeys + i;
+        expand->rowColumns[i] =
+            newOperand(tableType->childAt(channel), tableType->nameOf(channel));
+      }
+    }
     expand->indices = newOperand(INTEGER(), "join_rows");
     expand->indices->notNull = true;
   } else if (name == "Aggregation") {
@@ -1142,9 +1254,10 @@ bool shouldDelay(const AbstractOperand* op, const OperandFlags& flags) {
 namespace {
 bool isExpressionStep(const KernelStep* step) {
   auto kind = step->kind();
+  // A JoinFilterLoad only loads, so running it again is idempotent.
   return kind == StepKind::kOperand || kind == StepKind::kNullCheck ||
       kind == StepKind::kEndNullCheck || kind == StepKind::kTryBegin ||
-      kind == StepKind::kSwitch;
+      kind == StepKind::kSwitch || kind == StepKind::kJoinFilterLoad;
 }
 
 bool boxIsPure(const KernelBox& box) {
@@ -1760,7 +1873,32 @@ void CompileState::planSegment(
       }
       candidate.currentBox->steps.push_back(&probe);
       auto& expand = *probe.expand;
+      if (expand.decoupledFilter) {
+        placeDecoupledJoinFilter(candidate, expand);
+        break;
+      }
+      if (expand.filterLoad) {
+        for (auto* column : expand.filterLoad->columns) {
+          candidate.flags(column).definedIn = CodePosition(
+              candidate.steps.size() - 1,
+              candidate.boxIdx,
+              candidate.currentBox->steps.size());
+        }
+        candidate.currentBox->steps.push_back(expand.filterLoad);
+      }
       if (expand.filter) {
+        // The filter runs again after each continue, which reloads the probe
+        // side values from memory.
+        for (auto* leaf : distinctLeaves(candidate, expand.filter)) {
+          const bool isBuildColumn = expand.filterLoad &&
+              std::find(
+                  expand.filterLoad->columns.begin(),
+                  expand.filterLoad->columns.end(),
+                  leaf) != expand.filterLoad->columns.end();
+          if (!isBuildColumn && !candidate.flags(leaf).definedIn.empty()) {
+            candidate.flags(leaf).needStore = true;
+          }
+        }
         placeExpr(candidate, expand.filter, false);
       }
       candidate.currentBox->steps.push_back(&expand);

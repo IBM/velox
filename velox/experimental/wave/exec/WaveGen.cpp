@@ -1328,7 +1328,7 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
   if (op.inRegister) {
     if (op.notNull) {
       declareNamed(fmt::format("bool flag{};\n", ord));
-      generated_ << fmt::format("flag{} = r{}", ord, ord);
+      generated_ << fmt::format("flag{} = r{};\n", ord, ord);
     } else {
       declareNamed(fmt::format("bool flag{};\n", ord));
       generated_ << fmt::format(
@@ -1344,7 +1344,7 @@ std::string CompileState::generateIsTrue(const AbstractOperand& op) {
     if (op.notNull || insideNullPropagating_) {
       declareNamed(fmt::format("bool flag{};\n", ord));
       generated_ << fmt::format(
-          "flag{} = nonNullOperand<bool, {}>(operands, {}, blockBase)",
+          "flag{} = nonNullOperand<bool, {}>(operands, {}, blockBase);\n",
           ord,
           mayWrap,
           ord);
@@ -1368,6 +1368,14 @@ FunctionMetadata CompileState::functionReferenced(const AbstractOperand* op) {
     types.push_back(input->type());
   }
   return functionReferenced(op->expr->name(), types, op->type);
+}
+
+void CompileState::addInlineOnce(
+    const std::string& key,
+    const std::string& text) {
+  if (inlineKeys_.insert(key).second) {
+    inlines_ << text;
+  }
 }
 
 void CompileState::addInclude(const std::string& path) {
@@ -1694,6 +1702,9 @@ ProgramKey CompileState::makeLevelText(
           "if (shared->programIdx == {}) {{\n", branchIdx_);
     }
     generated_ << "if (!shared->isContinue) {\n" << checkLaneStatus();
+    for (auto* step : box.steps) {
+      generated_ << step->freshLaunchCode(*this);
+    }
     // Results of an earlier batch must not look computed on a retry.
     for (auto* step : box.steps) {
       if (step->kind() == StepKind::kOperand) {
@@ -1807,6 +1818,7 @@ ProgramKey CompileState::makeLevelText(
   parallelDefinitions_.clear();
   includeText_ = std::stringstream();
   includes_.clear();
+  inlineKeys_.clear();
   namedDeclares_.clear();
   functions_.clear();
   templateDefinitions_.clear();

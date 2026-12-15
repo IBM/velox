@@ -24,6 +24,11 @@ Values::Values(CompileState& state, const core::ValuesNode& values)
     : WaveSourceOperator(state, values.outputType(), values.id()),
       values_(values.values()),
       roundsLeft_(values.repeatTimes()) {
+  // A launch needs at least one row.
+  std::erase_if(values_, [](const auto& rv) { return rv->size() == 0; });
+  if (values_.empty()) {
+    roundsLeft_ = 1;
+  }
   for (auto& rv : values_) {
     auto v = std::static_pointer_cast<BaseVector>(rv);
     BaseVector::flattenVector(v);

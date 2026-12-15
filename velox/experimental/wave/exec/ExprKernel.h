@@ -210,11 +210,25 @@ struct HashJoinExpandGridStatus {
   int32_t pad{0};
 };
 
+/// Join types of a Wave hash join. core::JoinType is not available in device
+/// code.
+enum class WaveJoinType : int8_t {
+  kInner,
+  kLeft,
+};
+
 /// Tracks the state of a hash join probe between batches of output. Needed when
 /// the join increases cardinality.
 struct HashJoinExpandBlockStatus {
   /// The next row in the hash table to look at. nullptr if all hits produced.
   void* next[kBlockSize];
+
+  /// Left join: 1 if the probe row of the lane has given all its rows.
+  uint8_t done[kBlockSize];
+
+  /// Left join: 1 if a build row passed the filter for the probe row of the
+  /// lane. If none did, the probe row gives a row of nulls at its end.
+  uint8_t anyHit[kBlockSize];
 };
 
 // Shared memory resident state for hash join expand.

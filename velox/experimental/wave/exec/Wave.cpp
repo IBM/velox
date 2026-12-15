@@ -984,7 +984,7 @@ LaunchControl* WaveStream::prepareProgramLaunch(
     // Memory is already set to all 0.
     for (auto i = 0; i < inputBlocksPerExe; ++i) {
       status[i].numRows =
-          i == inputBlocksPerExe - 1 ? inputRows % kBlockSize : kBlockSize;
+          std::min<int32_t>(kBlockSize, numRows_ - i * kBlockSize);
     }
   } else if (!inputControl) {
     // No input control and retry. the statuses are as left by the previous try.

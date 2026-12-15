@@ -27,6 +27,30 @@ bool joinTypeHasNext(core::JoinType joinType) {
   return true;
 }
 
+namespace {
+// Returns the field of the build row for 'channel' of the table type and the
+// bit of its null flag, -1 if the field is not nullable.
+std::pair<std::string, int32_t>
+buildRowField(int32_t channel, int32_t numKeys, bool nullableKeys) {
+  if (channel < numKeys) {
+    return {fmt::format("key{}", channel), nullableKeys ? channel : -1};
+  }
+  return {
+      fmt::format("dep{}", channel - numKeys),
+      nullableKeys ? channel : channel - numKeys};
+}
+
+std::string waveJoinType(core::JoinType joinType) {
+  if (joinType == core::JoinType::kInner) {
+    return "WaveJoinType::kInner";
+  }
+  if (joinType == core::JoinType::kLeft) {
+    return "WaveJoinType::kLeft";
+  }
+  VELOX_NYI("Join type not supported in Wave: {}", joinType);
+}
+} // namespace
+
 std::string makeJoinRow(
     CompileState& state,
     const std::vector<AbstractOperand*>& keys,
@@ -258,47 +282,59 @@ void JoinProbe::visitResults(
 
 const char* probeBoilerPlate =
     "  table$I$ = reinterpret_cast<GpuHashTable*>(shared->states[$SI$]);\n"
-    "  r$HIT$ = reinterpret_cast<int64_t>(table$I$->joinProbe<HashRow$I$>(hash$I$, ";
+    "  r$HIT$ = nullProbe$I$ ? 0 : reinterpret_cast<int64_t>(table$I$->joinProbe<HashRow$I$>(hash$I$, ";
 
-// List the non-key extracted build side columns  in the order of build side
-// layout.
-std::vector<AbstractOperand*> probeDependent(const JoinExpand* expand) {
-  std::vector<AbstractOperand*> deps(
-      expand->tableType->size() - expand->numKeys);
-  for (auto i = 0; i < expand->tableChannels.size(); ++i) {
-    auto channel = expand->tableChannels[i];
-    if (channel < expand->numKeys) {
-      continue;
-    }
-    deps[channel - expand->numKeys] = expand->dependent[i];
-  }
-  return deps;
-}
-
-void JoinProbe::generateMain(CompileState& state, int32_t syncLabel) {
+namespace {
+// Adds the includes and the build row struct of 'expand' to the kernel. The
+// probe, filter and result may be in different kernels.
+void addJoinRow(CompileState& state, const JoinExpand& expand) {
   state.addInclude("velox/experimental/wave/common/Hash.h");
   state.addInclude("velox/experimental/wave/common/HashTable.cuh");
+  state.addInclude("velox/experimental/wave/exec/Join.cuh");
+  state.addInlineOnce(
+      fmt::format("HashRow{}", expand.id),
+      makeJoinRow(
+          state, expand.keys, expand.rowColumns, expand.joinType, expand.id));
+}
 
-  state.inlines() << makeJoinRow(
-      state, keys, probeDependent(expand), joinType, id);
+// Emits the label where a continue of 'expand' picks up with the next build
+// row of each lane in the hits register. Probe side values after this are
+// loaded from memory.
+void emitJoinContinueLabel(CompileState& state, JoinExpand& expand) {
+  state.generated() << fmt::format("  continue{}: ;\n", expand.continueLabel_);
+  state.clearInRegister();
+  expand.hits->inRegister = true;
+}
+} // namespace
 
-  auto& out = state.generated();
-  state.declareNamed(fmt::format("bool nullProbe{};", id));
-  state.declareNamed(fmt::format("uint64_t hash{};", id));
+void JoinProbe::generateMain(
+    CompileState& compileState,
+    int32_t /*syncLabel*/) {
+  addJoinRow(compileState, *expand);
 
-  auto stateOrd = state.stateOrdinal(*this->state);
-  state.declareNamed("GpuHashTable*", fmt::format("table{}", id), "0xdeadbeef");
+  auto& out = compileState.generated();
+  compileState.declareNamed(fmt::format("bool nullProbe{};", id));
+  compileState.declareNamed(fmt::format("uint64_t hash{};", id));
+
+  auto stateOrd = compileState.stateOrdinal(*this->state);
+  compileState.declareNamed(
+      "GpuHashTable*", fmt::format("table{}", id), "0xdeadbeef");
   out << fmt::format("  nullProbe{} = false;\n", id);
-  makeHash(state, keys, false, fmt::format("  nullProbe{} = true;", id), id);
-  auto hitsOrdinal = state.declareVariable(*hits);
+  // A null key has no match. A left join gives a row of nulls for it, so the
+  // lane stays active.
+  auto nullCode = joinType == core::JoinType::kLeft
+      ? fmt::format("  nullProbe{} = true; laneStatus = ErrorCode::kOk;", id)
+      : fmt::format("  nullProbe{} = true;", id);
+  makeHash(compileState, keys, false, nullCode, id);
+  auto hitsOrdinal = compileState.declareVariable(*hits);
   auto temp = replaceAll(probeBoilerPlate, "$I$", fmt::format("{}", id));
   out << replaceAll(
       replaceAll(temp, "$SI$", fmt::format("{}", stateOrd)),
       "$HIT$",
       fmt::format("{}", hitsOrdinal));
-  makeCompareLambda(state, keys, false, id);
+  makeCompareLambda(compileState, keys, false, id);
   out << "));\n";
-  auto flags = state.flags(*hits);
+  auto flags = compileState.flags(*hits);
   flags.needStore = true;
   hits->isStored = true;
   hits->inRegister = true;
@@ -308,7 +344,99 @@ void JoinProbe::generateMain(CompileState& state, int32_t syncLabel) {
         hitsOrdinal,
         hitsOrdinal);
   }
-  out << fmt::format("  continue{}: ;\n", expand->continueLabel_);
+  if (!expand->decoupledFilter) {
+    emitJoinContinueLabel(compileState, *expand);
+  }
+}
+
+void JoinFilterLoad::visitStates(
+    std::function<void(AbstractState*)> visitor) const {
+  // The filter kernel has the instruction that continues the join.
+  if (expand->decoupledFilter) {
+    visitor(expand->state);
+  }
+}
+
+std::optional<int32_t> JoinFilterLoad::continueLabel() const {
+  if (expand->decoupledFilter) {
+    return expand->continueLabel_;
+  }
+  return std::nullopt;
+}
+
+std::string JoinFilterLoad::preContinueCode(CompileState& state) {
+  return expand->decoupledFilter ? expand->preContinueCode(state) : "";
+}
+
+std::string JoinFilterLoad::freshLaunchCode(CompileState& /*state*/) {
+  if (!expand->decoupledFilter) {
+    return "";
+  }
+  auto* status = expand->state->instruction->mutableInstructionStatus();
+  return fmt::format(
+      "  initJoinLanes<{}, {}>(shared, laneStatus);\n",
+      status->gridStateSize,
+      status->blockState);
+}
+
+std::unique_ptr<AbstractInstruction> JoinFilterLoad::addInstruction(
+    CompileState& state) {
+  return expand->decoupledFilter ? expand->makeInstruction(state) : nullptr;
+}
+
+void JoinFilterLoad::generateMain(CompileState& state, int32_t /*syncLabel*/) {
+  addJoinRow(state, *expand);
+  auto& out = state.generated();
+  state.ensureOperand(hits);
+  if (expand->decoupledFilter) {
+    emitJoinContinueLabel(state, *expand);
+  }
+  if (columns.empty()) {
+    return;
+  }
+  out << fmt::format("  if ({} != 0) {{\n", state.operandValue(hits))
+      << fmt::format(
+             "    auto* filterRow = reinterpret_cast<HashRow{}*>({});\n",
+             id,
+             state.operandValue(hits));
+  for (auto i = 0; i < columns.size(); ++i) {
+    auto ord = state.declareVariable(*columns[i]);
+    const auto [field, nullFlag] =
+        buildRowField(tableChannels[i], numKeys, nullableKeys);
+    out << fmt::format("    r{} = filterRow->{};\n", ord, field);
+    if (nullFlag == -1) {
+      out << fmt::format("    nulls{} |= 1U << {};\n", ord / 32, ord & 31);
+    } else {
+      out << fmt::format(
+          "    if (filterRow->nulls{} & {}) {{ nulls{} |= 1U << {}; }} "
+          "else {{ nulls{} &= ~(1U << {}); }}\n",
+          nullFlag / 32,
+          1U << (nullFlag & 31),
+          ord / 32,
+          ord & 31,
+          ord / 32,
+          ord & 31);
+    }
+  }
+  out << "  } else {\n";
+  for (auto* column : columns) {
+    auto ord = state.ordinal(*column);
+    out << fmt::format("    nulls{} &= ~(1U << {});\n", ord / 32, ord & 31);
+  }
+  out << "  }\n";
+  for (auto* column : columns) {
+    column->inRegister = true;
+  }
+}
+
+std::string JoinFilterLoad::toString() const {
+  std::stringstream out;
+  out << "JoinFilterLoad {";
+  for (auto* column : columns) {
+    out << column->toString() << " ";
+  }
+  out << "}\n";
+  return out.str();
 }
 
 void JoinExpand::visitReferences(
@@ -329,25 +457,29 @@ void JoinExpand::visitResults(
 
 void makeCopyRow(CompileState& state, const JoinExpand& expand) {
   auto& out = state.generated();
+  const bool isLeft = expand.joinType == core::JoinType::kLeft;
   out << "[&](HashRow" << expand.id << "* row, int32_t nth) {\n";
-  for (auto i = 0; i < expand.dependent.size(); ++i) {
-    auto tableOrd = expand.tableChannels[i];
-    std::string field;
-    int32_t nullFlag;
-    auto* op = expand.dependent[i];
-    if (tableOrd < expand.numKeys) {
-      field = fmt::format("key{}", tableOrd);
-      nullFlag = expand.nullableKeys ? tableOrd : -1;
-    } else {
-      field = fmt::format("dep{}", tableOrd - expand.numKeys);
-      nullFlag = expand.nullableKeys ? tableOrd : tableOrd - expand.numKeys;
+  if (isLeft) {
+    out << "  if (row == nullptr) {\n";
+    for (auto* op : expand.dependent) {
+      out << fmt::format(
+          "    setNull(operands, {}, blockBase, true);\n", state.ordinal(*op));
     }
+    out << "    return;\n  }\n";
+  }
+  for (auto i = 0; i < expand.dependent.size(); ++i) {
+    auto* op = expand.dependent[i];
+    const auto [field, nullFlag] = buildRowField(
+        expand.tableChannels[i], expand.numKeys, expand.nullableKeys);
     if (nullFlag != -1) {
       out << fmt::format(
           "   setNull(operands, {}, blockBase, (row->nulls{} & {}) == 0);\n",
           state.ordinal(*op),
           nullFlag / 32,
           (1 << (nullFlag & 31)));
+    } else if (isLeft) {
+      out << fmt::format(
+          "   setNull(operands, {}, blockBase, false);\n", state.ordinal(*op));
     }
     out << fmt::format(
         "  flatOperand<{}>(operands, {}, blockBase) = row->{};\n",
@@ -359,12 +491,24 @@ void makeCopyRow(CompileState& state, const JoinExpand& expand) {
 }
 
 void JoinExpand::generateMain(CompileState& state, int32_t syncLabel) {
-  state.addInclude("velox/experimental/wave/exec/Join.cuh");
+  addJoinRow(state, *this);
   auto& out = state.generated();
-  if (filter) {
-    state.generateIsTrue(*filter);
+  std::string filterResult = "true";
+  state.declareNamed("GpuHashTable*", fmt::format("table{}", id), "0xdeadbeef");
+  if (decoupledFilter) {
+    // The lanes that are not done may be beyond the row count of the launch,
+    // so the loads are after the jump target of inactive lanes.
+    out << fmt::format(" sync{}: ;\n", syncLabel);
+    state.ensureOperand(hits);
+    if (filter) {
+      filterResult = state.generateIsTrue(*filter);
+    }
+  } else {
+    if (filter) {
+      filterResult = state.generateIsTrue(*filter);
+    }
+    out << fmt::format(" sync{}: ;\n", syncLabel);
   }
-  out << fmt::format(" sync{}: ;\n", syncLabel);
   auto duplicatesStr = fmt::format(" table{}->hasDuplicates", id);
   auto* status = this->state->instruction->mutableInstructionStatus();
 
@@ -373,19 +517,34 @@ void JoinExpand::generateMain(CompileState& state, int32_t syncLabel) {
   out << "  table" << id << " = reinterpret_cast<GpuHashTable*>(shared->states["
       << state.stateOrdinal(*this->state) << "]);\n";
 
-  out << fmt::format(
-      "  if (joinResult<HashRow{}, {}, {}, {}, {}, {}>(",
+  const auto templateArgs = fmt::format(
+      "HashRow{}, {}, {}, {}, {}, {}, {}",
       id,
+      waveJoinType(joinType),
       state.ordinal(*indices),
       status->gridState,
       status->gridStateSize,
       status->blockState,
       state.ordinal(*hits));
-  out << state.operandValue(hits) << ", "
-      << (filter ? state.operandValue(filter) : "true")
-      << ", shared->localContinue || shared->startLabel == " << continueLabel_
-      << ", laneStatus,  shared," << duplicatesStr << ")) {\n";
-  out << "    goto continue" << continueLabel_ << ";}\n";
+  if (decoupledFilter) {
+    out << fmt::format(
+        "  decoupledJoinResult<{}>({}, {}, shared, {});\n",
+        templateArgs,
+        state.operandValue(hits),
+        filterResult,
+        duplicatesStr);
+  } else {
+    out << fmt::format(
+        "  if (joinResult<{}>({}, {}, shared->localContinue || "
+        "shared->startLabel == {}, laneStatus, shared, {})) {{\n"
+        "    goto continue{};}}\n",
+        templateArgs,
+        state.operandValue(hits),
+        filterResult,
+        continueLabel_,
+        duplicatesStr,
+        continueLabel_);
+  }
   out << "  __syncthreads();\n";
   out << "  laneStatus = threadIdx.x < shared->numRows ? ErrorCode::kOk : ErrorCode::kInactive;\n";
   state.generateWrap(wrapInfo_, nthWrap, indices);
@@ -405,8 +564,9 @@ std::string JoinExpand::preContinueCode(CompileState& state) {
   auto* status = this->state->instruction->mutableInstructionStatus();
   int32_t ord = state.ordinal(*hits);
   out << fmt::format(
-      "  r{} = loadJoinNext<{}, {}>(shared, laneStatus);\n",
+      "  r{} = loadJoinNext<{}, {}, {}>(shared, laneStatus);\n",
       ord,
+      waveJoinType(joinType),
       status->gridStateSize,
       status->blockState);
   if (state.flags(*hits).needStore) {
@@ -418,8 +578,14 @@ std::string JoinExpand::preContinueCode(CompileState& state) {
 
 std::unique_ptr<AbstractInstruction> JoinExpand::addInstruction(
     CompileState& state) {
-  auto result =
-      std::make_unique<AbstractHashJoinExpand>(state.nextSerial(), this->state);
+  // With a decoupled filter, the filter kernel has the instruction.
+  return decoupledFilter ? nullptr : makeInstruction(state);
+}
+
+std::unique_ptr<AbstractInstruction> JoinExpand::makeInstruction(
+    CompileState& compileState) {
+  auto result = std::make_unique<AbstractHashJoinExpand>(
+      compileState.nextSerial(), this->state);
   result->joinBridge = joinBridge;
   result->planNodeId = planNodeId;
   result->continueLabel = continueLabel_;

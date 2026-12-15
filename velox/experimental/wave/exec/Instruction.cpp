@@ -439,10 +439,8 @@ void AbstractHashJoinExpand::reserveState(InstructionStatus& state) {
   // 8 bytes per grid.
   status.gridState = state.gridState;
   state.gridState += 8;
-  // 8 bytes per lane. 8 for the next
-  // row pointer to look at.
   status.blockState = state.blockState;
-  state.blockState += kBlockSize * 8;
+  state.blockState += sizeof(HashJoinExpandBlockStatus);
 }
 
 exec::BlockingReason AbstractHashJoinExpand::isBlocked(
@@ -758,8 +756,20 @@ int32_t allocatedRowBytes(const AllocationRange& range) {
 void AbstractHashBuild::pipelineFinished(WaveStream& stream, Program* program) {
   auto deviceStream = WaveStream::streamFromReserve();
   auto stateId = state->id;
-  auto state = std::dynamic_pointer_cast<HashTableHolder>(
-      stream.operatorStateShared(stateId));
+  std::shared_ptr<HashTableHolder> state;
+  {
+    auto* states = stream.taskStateMap();
+    std::lock_guard<std::mutex> statesLock(states->mutex);
+    const auto entry = states->states.find(stateId);
+    if (entry != states->states.end()) {
+      state = std::dynamic_pointer_cast<HashTableHolder>(entry->second);
+    } else {
+      // The build side had no rows, so no launch made the table.
+      state = std::dynamic_pointer_cast<HashTableHolder>(
+          stateCreateFunction()(stream));
+      states->states.emplace(stateId, state);
+    }
+  }
   state->headerToHost(*deviceStream);
   auto* hashTable = state->hostTable();
   allocatorsToRanges(state.get());

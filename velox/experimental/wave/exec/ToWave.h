@@ -63,6 +63,7 @@ enum class StepKind : int8_t {
   kReadAggregation,
   kJoinBuild,
   kJoinProbe,
+  kJoinFilterLoad,
   kJoinExpand
 };
 
@@ -120,6 +121,12 @@ struct KernelStep {
   /// Returns code to execute before jumping to continueLabel() when continuing
   /// from this step.
   virtual std::string preContinueCode(CompileState& state) {
+    return "";
+  }
+
+  /// Returns code that all lanes run at the start of a launch that is not a
+  /// continue or retry.
+  virtual std::string freshLaunchCode(CompileState& /*state*/) {
     return "";
   }
 
@@ -711,6 +718,62 @@ struct JoinProbe : public KernelStep {
   int32_t id{-1};
 };
 
+/// Loads the build side columns that a join filter reads from the candidate
+/// build row of each lane, before the filter. A lane with no candidate gets
+/// nulls.
+struct JoinFilterLoad : public KernelStep {
+  StepKind kind() const override {
+    return StepKind::kJoinFilterLoad;
+  }
+
+  void visitReferences(
+      std::function<void(AbstractOperand*)> visitor) const override {
+    visitor(hits);
+  }
+
+  void visitResults(
+      std::function<void(AbstractOperand*)> visitor) const override {
+    for (auto* column : columns) {
+      visitor(column);
+    }
+  }
+
+  void visitStates(std::function<void(AbstractState*)> visitor) const override;
+
+  /// If the filter runs in its own kernel, the join continues at the filter.
+  std::optional<int32_t> continueLabel() const override;
+
+  bool autoContinueLabel() const override {
+    return false;
+  }
+
+  std::string preContinueCode(CompileState& state) override;
+
+  std::string freshLaunchCode(CompileState& state) override;
+
+  std::unique_ptr<AbstractInstruction> addInstruction(
+      CompileState& state) override;
+
+  void generateMain(CompileState& state, int32_t syncLabel) override;
+
+  std::string toString() const override;
+
+  JoinExpand* expand{nullptr};
+  AbstractOperand* hits{nullptr};
+
+  /// The build side columns of the filter, with their channels in the table
+  /// type.
+  std::vector<AbstractOperand*> columns;
+  std::vector<int32_t> tableChannels;
+  int32_t numKeys{0};
+  bool nullableKeys{false};
+  int32_t id{-1};
+
+  /// Resolves the build side names of the filter to 'columns' and the other
+  /// names to the probe side.
+  std::unique_ptr<Scope> scope;
+};
+
 struct JoinExpand : public KernelStep {
   StepKind kind() const override {
     return StepKind::kJoinExpand;
@@ -725,6 +788,9 @@ struct JoinExpand : public KernelStep {
   }
 
   std::optional<int32_t> continueLabel() const override {
+    if (decoupledFilter) {
+      return std::nullopt;
+    }
     return continueLabel_;
   }
 
@@ -746,6 +812,10 @@ struct JoinExpand : public KernelStep {
   void visitResults(
       std::function<void(AbstractOperand*)> visitor) const override;
 
+  void visitStates(std::function<void(AbstractState*)> visitor) const override {
+    visitor(state);
+  }
+
   std::unique_ptr<AbstractInstruction> addInstruction(
       CompileState& state) override;
 
@@ -755,6 +825,9 @@ struct JoinExpand : public KernelStep {
 
   std::string toString() const override;
 
+  /// Makes the host side instruction that continues the join.
+  std::unique_ptr<AbstractInstruction> makeInstruction(CompileState& state);
+
   AbstractState* state;
   AbstractOperand* hits;
   AbstractOperand* indices;
@@ -762,7 +835,23 @@ struct JoinExpand : public KernelStep {
   std::vector<AbstractOperand*> dependent;
   int32_t numKeys;
   bool nullableKeys;
+  core::JoinType joinType{core::JoinType::kInner};
   AbstractOperand* filter{nullptr};
+
+  /// The probe keys. Give the key types of the build row.
+  std::vector<AbstractOperand*> keys;
+
+  /// Set if 'filter' reads build side columns or runs in its own kernel.
+  JoinFilterLoad* filterLoad{nullptr};
+
+  /// True if 'filter' runs in its own kernel between the probe and the
+  /// result. The result kernel then gives at most one row per probe row and
+  /// the join continues at the filter kernel.
+  bool decoupledFilter{false};
+
+  /// An operand of the type of each non-key column of the build row, in the
+  /// order of the row. Gives the layout of the build row on the probe side.
+  std::vector<AbstractOperand*> rowColumns;
   int32_t nthWrap{-1};
   WrapInfo wrapInfo_;
   int32_t continueLabel_{-1};
@@ -1097,6 +1186,10 @@ class CompileState {
     return inlines_;
   }
 
+  /// Adds 'text' to the inline definitions of the kernel if no text with
+  /// 'key' was added for the kernel.
+  void addInlineOnce(const std::string& key, const std::string& text);
+
   void ensureOperand(AbstractOperand* op);
 
   std::string isNull(const AbstractOperand* op);
@@ -1423,6 +1516,16 @@ class CompileState {
 
   void tryFilter(const exec::Expr& expr, const RowTypePtr& outputType);
 
+  // Sets the filter of 'expand' from 'filter'. Build side columns of the
+  // filter are loaded from the candidate build row by a JoinFilterLoad.
+  void planJoinFilter(const exec::Expr& filter, JoinExpand& expand);
+
+  // Places the filter of 'expand' in its own kernel between the probe and
+  // the result.
+  void placeDecoupledJoinFilter(
+      PipelineCandidate& candidate,
+      JoinExpand& expand);
+
   void tryFilterProject(
       exec::Operator* op,
       RowTypePtr& outputType,
@@ -1581,6 +1684,9 @@ class CompileState {
 
   // Distinct includes pulled in by functions called from the generated kernel.
   folly::F14FastSet<std::string> includes_;
+
+  // Keys of the texts added by addInlineOnce() for the kernel.
+  folly::F14FastSet<std::string> inlineKeys_;
 
   // Deduplicates declareNamed().
   folly::F14FastSet<std::string> namedDeclares_;

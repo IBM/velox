@@ -115,10 +115,12 @@ inline T* __device__ blockStatus(
     int32_t gridStatusSize,
     int32_t blockStatusOffset,
     int32_t blockStatusSize = sizeof(T)) {
+  // 'shared->status' is the BlockStatus of the current block, not the first.
   return reinterpret_cast<T*>(
       roundUp(
-          reinterpret_cast<uintptr_t>(shared->status) +
-              shared->numBlocks * sizeof(BlockStatus),
+          reinterpret_cast<uintptr_t>(
+              &shared->status
+                   [shared->numBlocks - (shared->blockBase / kBlockSize)]),
           8) +
       gridStatusSize + (blockStatusOffset * shared->numBlocks) +
       (blockStatusSize * (shared->blockBase / kBlockSize)));
