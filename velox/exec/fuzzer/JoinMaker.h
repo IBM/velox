@@ -194,12 +194,18 @@ class JoinMaker {
 
   PlanWithSplits makeMergeJoinWithTableScan(const JoinOrder joinOrder) const;
 
+  /// Combines key equalities and the optional filter for an equi-join.
+  std::string makeNestedLoopJoinCondition() const;
+
+  /// Pass an empty join condition for a cross join.
   PlanWithSplits makeNestedLoopJoin(
       const InputType inputType,
-      const JoinOrder joinOrder) const;
+      const JoinOrder joinOrder,
+      const std::string& joinCondition) const;
 
   PlanWithSplits makeNestedLoopJoinWithTableScan(
-      const JoinOrder joinOrder) const;
+      const JoinOrder joinOrder,
+      const std::string& joinCondition) const;
 
   /// Returns whether or not the join type supports reversing the order of the
   /// inputs in a hash join.
@@ -243,10 +249,6 @@ class JoinMaker {
   // support the given JoinOrder.
   core::JoinType getJoinType(const JoinOrder joinOrder) const;
 
-  std::string makeNestedLoopJoinFilter(
-      const std::shared_ptr<JoinSource>& left,
-      const std::shared_ptr<JoinSource>& righ) const;
-
   core::PlanNodePtr makeHashJoinPlan(
       test::PlanBuilder& probePlan,
       test::PlanBuilder& buildPlan,
@@ -264,8 +266,7 @@ class JoinMaker {
   core::PlanNodePtr makeNestedLoopJoinPlan(
       test::PlanBuilder& probePlan,
       test::PlanBuilder& buildPlan,
-      const std::shared_ptr<JoinSource>& probeSource,
-      const std::shared_ptr<JoinSource>& buildSource,
+      const std::string& joinCondition,
       const core::JoinType joinType) const;
 
   const core::JoinType joinType_;

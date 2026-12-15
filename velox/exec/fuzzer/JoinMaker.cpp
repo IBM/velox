@@ -314,10 +314,9 @@ core::JoinType JoinMaker::getJoinType(const JoinOrder joinOrder) const {
   }
 }
 
-std::string JoinMaker::makeNestedLoopJoinFilter(
-    const std::shared_ptr<JoinSource>& left,
-    const std::shared_ptr<JoinSource>& right) const {
-  const std::string keysFilter = makeJoinFilter(left->keys(), right->keys());
+std::string JoinMaker::makeNestedLoopJoinCondition() const {
+  const auto keysFilter =
+      makeJoinFilter(sources_[0]->keys(), sources_[1]->keys());
   return filter_.empty() ? keysFilter
                          : fmt::format("{} AND {}", keysFilter, filter_);
 }
@@ -360,15 +359,11 @@ core::PlanNodePtr JoinMaker::makeMergeJoinPlan(
 core::PlanNodePtr JoinMaker::makeNestedLoopJoinPlan(
     test::PlanBuilder& probePlan,
     test::PlanBuilder& buildPlan,
-    const std::shared_ptr<JoinSource>& probeSource,
-    const std::shared_ptr<JoinSource>& buildSource,
+    const std::string& joinCondition,
     const core::JoinType joinType) const {
   return probePlan
       .nestedLoopJoin(
-          buildPlan.planNode(),
-          makeNestedLoopJoinFilter(probeSource, buildSource),
-          outputColumns_,
-          joinType)
+          buildPlan.planNode(), joinCondition, outputColumns_, joinType)
       .planNode();
 }
 
@@ -516,7 +511,8 @@ JoinMaker::PlanWithSplits JoinMaker::makeMergeJoinWithTableScan(
 
 JoinMaker::PlanWithSplits JoinMaker::makeNestedLoopJoin(
     const InputType inputType,
-    const JoinOrder joinOrder) const {
+    const JoinOrder joinOrder,
+    const std::string& joinCondition) const {
   test::PlanBuilder builder;
 
   auto joinSources = getJoinSources(joinOrder);
@@ -528,15 +524,12 @@ JoinMaker::PlanWithSplits JoinMaker::makeNestedLoopJoin(
   auto buildSourcePlan = makeJoinSourcePlan(buildSource, inputType, builder);
 
   return PlanWithSplits(makeNestedLoopJoinPlan(
-      probeSourcePlan,
-      buildSourcePlan,
-      probeSource,
-      buildSource,
-      getJoinType(joinOrder)));
+      probeSourcePlan, buildSourcePlan, joinCondition, getJoinType(joinOrder)));
 }
 
 JoinMaker::PlanWithSplits JoinMaker::makeNestedLoopJoinWithTableScan(
-    const JoinOrder joinOrder) const {
+    const JoinOrder joinOrder,
+    const std::string& joinCondition) const {
   test::PlanBuilder builder;
 
   auto joinSources = getJoinSources(joinOrder);
@@ -553,11 +546,7 @@ JoinMaker::PlanWithSplits JoinMaker::makeNestedLoopJoinWithTableScan(
       makeTableScanJoinSourcePlan(buildSource, builder, buildTableScanId);
 
   const auto plan = makeNestedLoopJoinPlan(
-      probeSourcePlan,
-      buildSourcePlan,
-      probeSource,
-      buildSource,
-      getJoinType(joinOrder));
+      probeSourcePlan, buildSourcePlan, joinCondition, getJoinType(joinOrder));
 
   return PlanWithSplits(
       plan,
