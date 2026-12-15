@@ -104,12 +104,14 @@ bool SubPartitionedSortWindowBuild::switchToNextSubPartition() {
     return false;
   }
 
-  VELOX_CHECK_NOT_NULL(subWindowBuilds_[currentSubPartition_]);
+  auto& windowBuild = subWindowBuilds_[currentSubPartition_];
+  VELOX_CHECK_NOT_NULL(windowBuild);
   // WindowBuild starts processing the partitions when 'noMoreInput' is called,
   // which allocates additional memory. We want to defer the memory allocation
   // as late as possible to reduce memory usage, so we don't call 'noMoreInput'
   // until the sub partition's data is to be consumed.
-  subWindowBuilds_[currentSubPartition_]->noMoreInput();
+  windowBuild->setCancellationToken(cancellationToken_);
+  windowBuild->noMoreInput();
   return true;
 }
 

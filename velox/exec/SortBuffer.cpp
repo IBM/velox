@@ -147,7 +147,8 @@ bool isSorted(
 }
 } // namespace
 
-void SortBuffer::noMoreInput() {
+void SortBuffer::noMoreInput(
+    const folly::CancellationToken& cancellationToken) {
   velox::common::testutil::TestValue::adjust(
       "facebook::velox::exec::SortBuffer::noMoreInput", this);
   VELOX_CHECK(!noMoreInput_);
@@ -183,7 +184,8 @@ void SortBuffer::noMoreInput() {
           sortCompareFlags_,
           prefixSortConfig_,
           pool_,
-          sortedRows_);
+          sortedRows_,
+          cancellationToken);
     }
   } else {
     // Spill the remaining in-memory state to disk if spilling has been

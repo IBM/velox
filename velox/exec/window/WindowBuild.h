@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/CancellationToken.h>
+
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/WindowPartition.h"
 
@@ -35,6 +37,12 @@ class WindowBuild {
       tsan_atomic<bool>* nonReclaimableSection);
 
   virtual ~WindowBuild() = default;
+
+  /// Sets a cancellation token checked at bounded intervals inside long
+  /// in-memory sorts.
+  void setCancellationToken(folly::CancellationToken token) {
+    cancellationToken_ = std::move(token);
+  }
 
   /// The Window operator invokes this function to check if the WindowBuild can
   /// accept input. The Streaming Window build doesn't accept input if it has a
@@ -102,6 +110,7 @@ class WindowBuild {
 
   const common::SpillConfig* const spillConfig_;
   tsan_atomic<bool>* const nonReclaimableSection_;
+  folly::CancellationToken cancellationToken_;
 
   /// The below 2 vectors represent the ChannelIndex of the partition keys
   /// and the order by keys. These keyInfo are used for sorting by those

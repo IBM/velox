@@ -26,6 +26,7 @@
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/PrefixSort.h"
 #include "velox/exec/Spiller.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -1460,5 +1461,31 @@ TEST_F(OrderByTest, planNodeStats) {
 
   EXPECT_EQ(stats.inputRows, 200);
   EXPECT_EQ(stats.outputRows, 200);
+}
+
+TEST_F(OrderByTest, prefixSortHonorsCancellationToken) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(100'000, [](auto row) { return 100'000 - row; }),
+  });
+  folly::CancellationSource source;
+  source.requestCancellation();
+  std::vector<TypePtr> types{BIGINT()};
+  auto container = std::make_unique<RowContainer>(types, pool_.get());
+  std::vector<char*, memory::StlAllocator<char*>> rows(
+      data->size(), memory::StlAllocator<char*>(pool_.get()));
+  DecodedVector decoded(*data->childAt(0));
+  for (vector_size_t i = 0; i < data->size(); ++i) {
+    rows[i] = container->newRow();
+    container->store(decoded, i, rows[i], 0);
+  }
+  VELOX_ASSERT_THROW(
+      PrefixSort::sort(
+          container.get(),
+          {CompareFlags{}},
+          common::PrefixSortConfig{},
+          pool_.get(),
+          rows,
+          source.getToken()),
+      "Task cancelled");
 }
 } // namespace facebook::velox::exec::test

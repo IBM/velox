@@ -295,7 +295,12 @@ void SortWindowBuild::sortPartitions() {
   data_->listRows(&iter, std::span(sortedRows_.data(), numRows_));
 
   PrefixSort::sort(
-      data_.get(), compareFlags_, prefixSortConfig_, pool_, sortedRows_);
+      data_.get(),
+      compareFlags_,
+      prefixSortConfig_,
+      pool_,
+      sortedRows_,
+      cancellationToken_);
 
   computePartitionStartRows();
 }

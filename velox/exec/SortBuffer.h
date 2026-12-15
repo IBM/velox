@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/CancellationToken.h>
+
 #include "velox/exec/ContainerRowSerde.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorUtils.h"
@@ -56,7 +58,7 @@ class SortBuffer {
   ///    rows that tie on the sort columns in input order.
   ///  - Finish spilling and setup the sort merge reader for the un-spilling
   ///  processing for the output.
-  void noMoreInput();
+  void noMoreInput(const folly::CancellationToken& cancellationToken = {});
 
   /// Returns the sorted output rows in batch.
   RowVectorPtr getOutput(vector_size_t maxOutputRows);

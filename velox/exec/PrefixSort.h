@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/CancellationToken.h>
+
 #include <optional>
 
 #include "velox/common/base/PrefixSortConfig.h"
@@ -132,9 +134,10 @@ class PrefixSort {
       const std::vector<CompareFlags>& compareFlags,
       const velox::common::PrefixSortConfig& config,
       memory::MemoryPool* pool,
-      std::vector<char*, memory::StlAllocator<char*>>& rows) {
+      std::vector<char*, memory::StlAllocator<char*>>& rows,
+      const folly::CancellationToken& cancellationToken = {}) {
     if (rowContainer->numRows() < config.minNumRows) {
-      stdSort(rows, rowContainer, compareFlags);
+      stdSort(rows, rowContainer, compareFlags, cancellationToken);
       return;
     }
     const auto sortLayout =
@@ -142,12 +145,12 @@ class PrefixSort {
     // All keys can not normalize, skip the binary string compare opt.
     // Putting this outside sort-internal helps with stdSort.
     if (!sortLayout.hasNormalizedKeys) {
-      stdSort(rows, rowContainer, compareFlags);
+      stdSort(rows, rowContainer, compareFlags, cancellationToken);
       return;
     }
 
     PrefixSort prefixSort(rowContainer, sortLayout, pool);
-    prefixSort.sortInternal(rows);
+    prefixSort.sortInternal(rows, cancellationToken);
   }
 
   /// The std::sort won't require bytes while prefix sort may require buffers
@@ -170,7 +173,8 @@ class PrefixSort {
   static void stdSort(
       std::vector<char*, memory::StlAllocator<char*>>& rows,
       const RowContainer* rowContainer,
-      const std::vector<CompareFlags>& compareFlags);
+      const std::vector<CompareFlags>& compareFlags,
+      const folly::CancellationToken& cancellationToken);
 
   FOLLY_ALWAYS_INLINE static PrefixSortLayout generateSortLayout(
       const RowContainer* rowContainer,
@@ -204,7 +208,9 @@ class PrefixSort {
   // swap buffer.
   uint64_t maxRequiredBytes() const;
 
-  void sortInternal(std::vector<char*, memory::StlAllocator<char*>>& rows);
+  void sortInternal(
+      std::vector<char*, memory::StlAllocator<char*>>& rows,
+      const folly::CancellationToken& cancellationToken);
 
   int compareAllNormalizedKeys(char* left, char* right);
 

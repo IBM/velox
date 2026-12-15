@@ -2126,5 +2126,82 @@ DEBUG_ONLY_TEST_F(WindowTest, releaseWindowBuildInTime) {
               "ORDER BY d");
 }
 
+TEST_F(WindowTest, sortWindowBuildHonorsCancellation) {
+  constexpr vector_size_t kNumRows = 100'000;
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, [](auto row) { return row % 17; }),
+      makeFlatVector<int64_t>(
+          kNumRows, [](auto row) { return kNumRows - row; }),
+  });
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .window({"row_number() over (partition by c0 order by c1)"})
+                  .planFragment();
+  auto windowNode =
+      std::dynamic_pointer_cast<const core::WindowNode>(plan.planNode);
+  ASSERT_NE(windowNode, nullptr);
+
+  const auto testCancellation = [&](int numSubPartitions, bool duringOutput) {
+    SCOPED_TRACE(
+        fmt::format(
+            "numSubPartitions: {}, duringOutput: {}",
+            numSubPartitions,
+            duringOutput));
+    auto queryCtx = core::QueryCtx::create(
+        executor_.get(),
+        core::QueryConfig({
+            {core::QueryConfig::kWindowNumSubPartitions,
+             std::to_string(numSubPartitions)},
+            {core::QueryConfig::kPrefixSortMinRows, "1"},
+            {core::QueryConfig::kPrefixSortNormalizedKeyMaxBytes, "128"},
+        }));
+    auto task = Task::create(
+        fmt::format(
+            "window-sort-cancellation-{}-{}", numSubPartitions, duringOutput),
+        plan,
+        /*destination=*/0,
+        std::move(queryCtx),
+        Task::ExecutionMode::kParallel);
+    // Keep the task unstarted so the test can drive the operator directly.
+    auto driverCtx = std::make_unique<DriverCtx>(
+        task,
+        /*driverId=*/0,
+        /*pipelineId=*/0,
+        kUngroupedGroupId,
+        /*partitionId=*/0);
+    auto* ctx = driverCtx.get();
+    auto driver = Driver::testingCreate(std::move(driverCtx));
+    Window window(/*operatorId=*/0, ctx, windowNode);
+    window.initialize();
+    window.addInput(data);
+
+    if (duringOutput) {
+      window.noMoreInput();
+      ASSERT_NE(window.getOutput(), nullptr);
+    }
+
+    task->requestAbort();
+    EXPECT_THAT(
+        task->errorMessage(), testing::HasSubstr("Aborted for external error"));
+    // Call the operator directly so the driver's termination check cannot
+    // make the test pass after a sort that ignored cancellation.
+    if (duringOutput) {
+      VELOX_ASSERT_THROW(
+          [&]() {
+            while (window.getOutput() != nullptr) {
+            }
+          }(),
+          "Task cancelled");
+    } else {
+      VELOX_ASSERT_THROW(window.noMoreInput(), "Task cancelled");
+    }
+    window.close();
+  };
+
+  testCancellation(1, false);
+  testCancellation(2, false);
+  testCancellation(2, true);
+}
+
 } // namespace
 } // namespace facebook::velox::exec

@@ -99,6 +99,7 @@ Window::Window(
           &stats_,
           spillStats_.get());
     }
+    windowBuild_->setCancellationToken(driverCtx->task->getCancellationToken());
   }
 }
 

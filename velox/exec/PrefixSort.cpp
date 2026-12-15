@@ -327,20 +327,54 @@ uint64_t PrefixSort::maxRequiredBytes(
   return prefixSort.maxRequiredBytes();
 }
 
+namespace {
+// Checks cancellation once every kCancellationCheckRowInterval comparisons.
+class CancellationChecker {
+ public:
+  static constexpr uint32_t kCancellationCheckRowInterval{1 << 16};
+
+  explicit CancellationChecker(const folly::CancellationToken& token)
+      : token_{token} {}
+
+  FOLLY_ALWAYS_INLINE void tick() {
+    if (FOLLY_UNLIKELY(--countdown_ == 0)) {
+      countdown_ = kCancellationCheckRowInterval;
+      if (FOLLY_UNLIKELY(token_.isCancellationRequested())) {
+        VELOX_USER_FAIL("Task cancelled");
+      }
+    }
+  }
+
+ private:
+  const folly::CancellationToken& token_;
+  uint32_t countdown_{kCancellationCheckRowInterval};
+};
+} // namespace
+
 // static
 void PrefixSort::stdSort(
     std::vector<char*, memory::StlAllocator<char*>>& rows,
     const RowContainer* rowContainer,
-    const std::vector<CompareFlags>& compareFlags) {
+    const std::vector<CompareFlags>& compareFlags,
+    const folly::CancellationToken& cancellationToken) {
+  const auto less = [&](const char* leftRow, const char* rightRow) {
+    for (auto i = 0; i < compareFlags.size(); ++i) {
+      if (auto result =
+              rowContainer->compare(leftRow, rightRow, i, compareFlags[i])) {
+        return result < 0;
+      }
+    }
+    return false;
+  };
+  if (!cancellationToken.canBeCancelled()) {
+    std::sort(rows.begin(), rows.end(), less);
+    return;
+  }
+  CancellationChecker cancellationChecker{cancellationToken};
   std::sort(
       rows.begin(), rows.end(), [&](const char* leftRow, const char* rightRow) {
-        for (auto i = 0; i < compareFlags.size(); ++i) {
-          if (auto result = rowContainer->compare(
-                  leftRow, rightRow, i, compareFlags[i])) {
-            return result < 0;
-          }
-        }
-        return false;
+        cancellationChecker.tick();
+        return less(leftRow, rightRow);
       });
 }
 
@@ -357,7 +391,8 @@ uint64_t PrefixSort::maxRequiredBytes() const {
 }
 
 void PrefixSort::sortInternal(
-    std::vector<char*, memory::StlAllocator<char*>>& rows) {
+    std::vector<char*, memory::StlAllocator<char*>>& rows,
+    const folly::CancellationToken& cancellationToken) {
   const auto numRows = rows.size();
   const auto entrySize = sortLayout_.entrySize;
   memory::ContiguousAllocation prefixBufferAlloc;
@@ -368,10 +403,19 @@ void PrefixSort::sortInternal(
     pool_->allocateContiguous(numPages, prefixBufferAlloc);
   }
   char* prefixBuffer = prefixBufferAlloc.data<char>();
+  const auto checkCancellation = [&](size_t row) {
+    static constexpr size_t kCancellationCheckRowInterval{1 << 16};
+    if (cancellationToken.canBeCancelled() &&
+        row % kCancellationCheckRowInterval == 0 &&
+        FOLLY_UNLIKELY(cancellationToken.isCancellationRequested())) {
+      VELOX_USER_FAIL("Task cancelled");
+    }
+  };
 
   // Extracts rows, and stores the serialized normalized keys plus the row
   // address (in row container) to prefix sort buffer.
   for (auto i = 0; i < rows.size(); ++i) {
+    checkCancellation(i);
     extractRowAndEncodePrefixKeys(rows[i], prefixBuffer + entrySize * i);
   }
 
@@ -387,22 +431,33 @@ void PrefixSort::sortInternal(
           RuntimeCounter(
               sortLayout_.numNormalizedKeys, RuntimeCounter::Unit::kNone));
     }
+    const auto quickSort = [&](auto compare) {
+      if (!cancellationToken.canBeCancelled()) {
+        sortRunner.quickSort(prefixBufferStart, prefixBufferEnd, compare);
+        return;
+      }
+      CancellationChecker cancellationChecker{cancellationToken};
+      sortRunner.quickSort(
+          prefixBufferStart, prefixBufferEnd, [&](char* lhs, char* rhs) {
+            cancellationChecker.tick();
+            return compare(lhs, rhs);
+          });
+    };
     if (sortLayout_.hasNonNormalizedKey ||
         sortLayout_.nonPrefixSortStartIndex < sortLayout_.numNormalizedKeys) {
-      sortRunner.quickSort(
-          prefixBufferStart, prefixBufferEnd, [&](char* lhs, char* rhs) {
-            return comparePartNormalizedKeys(lhs, rhs);
-          });
+      quickSort([&](char* lhs, char* rhs) {
+        return comparePartNormalizedKeys(lhs, rhs);
+      });
     } else {
-      sortRunner.quickSort(
-          prefixBufferStart, prefixBufferEnd, [&](char* lhs, char* rhs) {
-            return compareAllNormalizedKeys(lhs, rhs);
-          });
+      quickSort([&](char* lhs, char* rhs) {
+        return compareAllNormalizedKeys(lhs, rhs);
+      });
     }
   }
 
   // Output sorted row addresses.
   for (auto i = 0; i < rows.size(); ++i) {
+    checkCancellation(i);
     rows[i] = getRowAddrFromPrefixBuffer(prefixBuffer + i * entrySize);
   }
 }

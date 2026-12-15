@@ -98,7 +98,7 @@ void OrderBy::reclaim(
 
 void OrderBy::noMoreInput() {
   Operator::noMoreInput();
-  sortBuffer_->noMoreInput();
+  sortBuffer_->noMoreInput(operatorCtx_->task()->getCancellationToken());
   maxOutputRows_ = outputBatchRows(sortBuffer_->estimateOutputRowSize());
 }
 
