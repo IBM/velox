@@ -376,6 +376,7 @@ class ArrayAggAggregate : public exec::Aggregate {
 
     auto& values = value<ArrayAccumulator>(group)->elements;
     auto elements = arrayVector->elements();
+    auto tracker = trackRowSize(group);
     rows.applyToSelected([&](vector_size_t row) {
       if (!decodedIntermediate_.isNullAt(row)) {
         auto decodedRow = decodedIntermediate_.index(row);

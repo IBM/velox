@@ -166,7 +166,9 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
         VELOX_USER_FAIL("Cannot add NaN to approx_winsorized_mean");
       }
       checkAndSetQuantileBounds(row);
-      auto* accumulator = getAccumulator(groups[row]);
+      auto* group = groups[row];
+      auto tracker = trackRowSize(group);
+      auto* accumulator = getAccumulator(group);
       if (hasCompression_) {
         checkAndSetCompression(accumulator, row);
       }
@@ -180,6 +182,7 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
       const std::vector<VectorPtr>& args,
       bool /*mayPushdown*/) override {
     decodeArguments(rows, args);
+    auto tracker = trackRowSize(group);
     auto* accumulator = getAccumulator(group);
     std::vector<int16_t> positions;
     rows.applyToSelected([&](vector_size_t row) {
@@ -221,18 +224,7 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
       const std::vector<VectorPtr>& args) {
     decodedIntermediate_.decode(*args[0], rows);
     std::vector<int16_t> positions;
-    rows.applyToSelected([&](vector_size_t row) {
-      if (decodedIntermediate_.isNullAt(row)) {
-        return;
-      }
-
-      TDigestAccumulator* accumulator;
-      if constexpr (kSingleGroup) {
-        accumulator = getAccumulator(group);
-      } else {
-        accumulator = getAccumulator(group[row]);
-      }
-
+    auto mergeRow = [&](TDigestAccumulator* accumulator, vector_size_t row) {
       auto serialized = decodedIntermediate_.valueAt<StringView>(row);
       VELOX_CHECK_GE(
           serialized.size(),
@@ -250,7 +242,24 @@ class ApproxWinsorizedMeanAggregate : public exec::Aggregate {
       // Merge the TDigest bytes after the header.
       accumulator->digest.mergeDeserialized(
           positions, data + kQuantileBoundsHeaderSize);
-    });
+    };
+    if constexpr (kSingleGroup) {
+      auto tracker = trackRowSize(group);
+      auto* accumulator = getAccumulator(group);
+      rows.applyToSelected([&](vector_size_t row) {
+        if (!decodedIntermediate_.isNullAt(row)) {
+          mergeRow(accumulator, row);
+        }
+      });
+    } else {
+      rows.applyToSelected([&](vector_size_t row) {
+        if (!decodedIntermediate_.isNullAt(row)) {
+          auto* targetGroup = group[row];
+          auto tracker = trackRowSize(targetGroup);
+          mergeRow(getAccumulator(targetGroup), row);
+        }
+      });
+    }
   }
 
   void extractValues(char** groups, int32_t numGroups, VectorPtr* result)

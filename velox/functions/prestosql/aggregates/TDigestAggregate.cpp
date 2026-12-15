@@ -98,7 +98,9 @@ class TDigestAggregate : public exec::Aggregate {
       if (std::isnan(value)) {
         VELOX_USER_FAIL("Cannot add NaN to t-digest");
       }
-      auto* accumulator = getAccumulator(groups[row]);
+      auto* group = groups[row];
+      auto tracker = trackRowSize(group);
+      auto* accumulator = getAccumulator(group);
       if (hasCompression_) {
         checkAndSetCompression(accumulator, row);
       }
@@ -130,25 +132,32 @@ class TDigestAggregate : public exec::Aggregate {
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args) {
     DecodedVector decodedSerializedDigests;
-    TDigestAccumulator* accumulator = nullptr;
     decodedSerializedDigests.decode(*args[0], rows);
     std::vector<int16_t> positions;
-    rows.applyToSelected([&](vector_size_t row) {
-      // Skip null serialized digests
-      if (decodedSerializedDigests.isNullAt(row)) {
-        return;
-      }
-      if constexpr (kSingleGroup) {
-        if (!accumulator) {
-          accumulator = getAccumulator(group);
-        }
-      } else {
-        accumulator = getAccumulator(group[row]);
-      }
+    auto mergeRow = [&](TDigestAccumulator* accumulator, vector_size_t row) {
       auto serialized =
           decodedSerializedDigests.valueAt<facebook::velox::StringView>(row);
       accumulator->digest.mergeDeserialized(positions, serialized.data());
-    });
+    };
+    if constexpr (kSingleGroup) {
+      auto tracker = trackRowSize(group);
+      auto* accumulator = getAccumulator(group);
+      rows.applyToSelected([&](vector_size_t row) {
+        // Skip null serialized digests
+        if (!decodedSerializedDigests.isNullAt(row)) {
+          mergeRow(accumulator, row);
+        }
+      });
+    } else {
+      rows.applyToSelected([&](vector_size_t row) {
+        // Skip null serialized digests
+        if (!decodedSerializedDigests.isNullAt(row)) {
+          auto* targetGroup = group[row];
+          auto tracker = trackRowSize(targetGroup);
+          mergeRow(getAccumulator(targetGroup), row);
+        }
+      });
+    }
   }
 
   void addSingleGroupRawInput(
@@ -157,6 +166,7 @@ class TDigestAggregate : public exec::Aggregate {
       const std::vector<VectorPtr>& args,
       bool /*mayPushdown*/) override {
     decodeArguments(rows, args);
+    auto tracker = trackRowSize(group);
     auto* accumulator = getAccumulator(group);
     std::vector<int16_t> positions;
     rows.applyToSelected([&](vector_size_t row) {

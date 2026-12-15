@@ -28,6 +28,7 @@
 #include "velox/dwio/dwrf/writer/Writer.h"
 #include "velox/exec/AggregateCompanionSignatures.h"
 #include "velox/exec/AggregateFunctionRegistry.h"
+#include "velox/exec/AggregateInfo.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/Spill.h"
@@ -1028,35 +1029,6 @@ void AggregationTestBase::testReadFromFiles(
   }
 }
 
-namespace {
-
-std::vector<VectorPtr> extractArgColumns(
-    const core::CallTypedExprPtr& aggregateExpr,
-    const RowVectorPtr& input,
-    memory::MemoryPool* pool) {
-  auto& type = input->type()->asRow();
-  std::vector<VectorPtr> columns;
-  for (const auto& arg : aggregateExpr->inputs()) {
-    if (auto field = core::TypedExprs::asFieldAccess(arg)) {
-      columns.push_back(input->childAt(field->name()));
-    }
-    if (core::TypedExprs::isConstant(arg)) {
-      auto constant = core::TypedExprs::asConstant(arg);
-      columns.push_back(constant->toConstantVector(pool));
-    }
-    if (auto lambda = core::TypedExprs::asLambda(arg)) {
-      for (const auto& name : lambda->signature()->names()) {
-        if (auto captureIndex = type.getChildIdxIfExists(name)) {
-          columns.push_back(input->childAt(captureIndex.value()));
-        }
-      }
-    }
-  }
-  return columns;
-}
-
-} // namespace
-
 RowVectorPtr AggregationTestBase::validateStreamingInTestAggregations(
     const std::function<void(PlanBuilder&)>& makeSource,
     const std::vector<std::string>& aggregates,
@@ -1483,9 +1455,9 @@ void AggregationTestBase::testAggregations(
       duckDbQueryRunner_,
       pool());
 
-  if (incremental) {
-    SCOPED_TRACE("testIncrementalAggregation");
-    testIncrementalAggregation(makeSource, aggregates, config);
+  {
+    SCOPED_TRACE("Check accumulators");
+    testAccumulators(makeSource, groupingKeys, aggregates, config, incremental);
   }
 
   if (!hasOrderSensitive(makeSource, aggregates, pool()) &&
@@ -1707,76 +1679,215 @@ void testIgnoreNullInputs(
   }
 }
 
-} // namespace
+struct ArgumentBatch {
+  std::vector<VectorPtr> input;
+  SelectivityVector rows;
+};
 
-void AggregationTestBase::testIncrementalAggregation(
-    const std::function<void(exec::test::PlanBuilder&)>& makeSource,
-    const std::vector<std::string>& aggregates,
-    const std::unordered_map<std::string, std::string>& config) {
-  PlanBuilder builder(pool());
-  makeSource(builder);
-  auto data = AssertQueryBuilder(builder.planNode())
-                  .configs(config)
-                  .copyResults(pool());
-  auto inputSize = data->size();
-  if (inputSize == 0) {
-    return;
+std::vector<ArgumentBatch> selectGroupArgumentBatches(
+    const std::vector<RowVectorPtr>& batches,
+    const std::vector<std::string>& groupingKeys,
+    const core::FieldAccessTypedExprPtr& mask,
+    const exec::AggregateInfo& arguments) {
+  std::vector<ArgumentBatch> selectedBatches;
+  RowVectorPtr referenceBatch;
+  vector_size_t referenceRow{0};
+  for (const auto& batch : batches) {
+    const auto batchSize = batch->size();
+    if (batchSize == 0) {
+      continue;
+    }
+
+    SelectivityVector rows(batchSize);
+    if (mask) {
+      DecodedVector decodedMask(*batch->childAt(mask->name()), rows);
+      for (auto i = 0; i < batchSize; ++i) {
+        rows.setValid(
+            i, !decodedMask.isNullAt(i) && decodedMask.valueAt<bool>(i));
+      }
+      rows.updateBounds();
+    }
+
+    if (!groupingKeys.empty() && rows.hasSelections()) {
+      // Some arguments must stay constant within a group, such as the
+      // third argument to min_by. Select the first group that passes the mask.
+      if (!referenceBatch) {
+        referenceBatch = batch;
+        referenceRow = rows.begin();
+      }
+      for (auto i = rows.begin(); i < rows.end(); ++i) {
+        if (rows.isValid(i) &&
+            !std::all_of(
+                groupingKeys.begin(), groupingKeys.end(), [&](const auto& key) {
+                  return batch->childAt(key)->equalValueAt(
+                      referenceBatch->childAt(key).get(), i, referenceRow);
+                })) {
+          rows.setValid(i, false);
+        }
+      }
+      rows.updateBounds();
+    }
+
+    if (rows.hasSelections()) {
+      std::vector<VectorPtr> input;
+      input.reserve(arguments.inputs.size());
+      for (auto i = 0; i < arguments.inputs.size(); ++i) {
+        const auto channel = arguments.inputs[i];
+        input.push_back(
+            channel == kConstantChannel
+                ? BaseVector::wrapInConstant(
+                      batchSize, 0, arguments.constantInputs[i])
+                : batch->childAt(channel));
+      }
+      selectedBatches.push_back({std::move(input), std::move(rows)});
+    }
+  }
+  return selectedBatches;
+}
+
+char* initializeGroup(exec::Aggregate& func, exec::RowContainer& groupRows) {
+  char* group = groupRows.newRow();
+  const vector_size_t index = 0;
+  func.initializeNewGroups(&group, folly::Range(&index, 1));
+  return group;
+}
+
+template <typename MakeAggregate>
+void testAccumulatorRowSize(
+    const MakeAggregate& makeAggregate,
+    const TypePtr& intermediateType,
+    const std::vector<ArgumentBatch>& batches,
+    memory::MemoryPool* pool) {
+  const auto checkRowSize = [](exec::RowContainer& groupRows,
+                               const char* group) {
+    // The container has one group and no keys, so all live allocations in
+    // its string allocator belong to this accumulator.
+    EXPECT_EQ(
+        groupRows.rowSize(group) - groupRows.fixedRowSize(),
+        groupRows.stringAllocator().currentBytes());
+  };
+
+  for (const bool singleGroup : {false, true}) {
+    SCOPED_TRACE(singleGroup ? "addSingleGroupRawInput" : "addRawInput");
+    auto func = makeAggregate(/*rawInput=*/true);
+    auto groupRows = makeGroupRows(*func, intermediateType, pool);
+    char* group = initializeGroup(*func, *groupRows);
+    if (batches.empty()) {
+      checkRowSize(*groupRows, group);
+      continue;
+    }
+    for (const auto& batch : batches) {
+      if (singleGroup) {
+        func->addSingleGroupRawInput(group, batch.rows, batch.input, false);
+      } else {
+        std::vector<char*> groups(batch.rows.size(), group);
+        func->addRawInput(groups.data(), batch.rows, batch.input, false);
+      }
+      checkRowSize(*groupRows, group);
+    }
+
+    auto intermediate = BaseVector::create(intermediateType, 1, pool);
+    func->extractAccumulators(&group, 1, &intermediate);
+
+    SCOPED_TRACE(
+        singleGroup ? "addSingleGroupIntermediateResults"
+                    : "addIntermediateResults");
+    auto mergeFunc = makeAggregate(/*rawInput=*/false);
+    auto mergeRows = makeGroupRows(*mergeFunc, intermediateType, pool);
+    char* mergeGroup = initializeGroup(*mergeFunc, *mergeRows);
+    const SelectivityVector mergeSelection(1);
+    if (singleGroup) {
+      mergeFunc->addSingleGroupIntermediateResults(
+          mergeGroup, mergeSelection, {intermediate}, false);
+    } else {
+      mergeFunc->addIntermediateResults(
+          &mergeGroup, mergeSelection, {intermediate}, false);
+    }
+    checkRowSize(*mergeRows, mergeGroup);
+  }
+}
+
+void testIncrementalAggregation(
+    exec::Aggregate& func,
+    const TypePtr& intermediateType,
+    const std::vector<ArgumentBatch>& batches,
+    memory::MemoryPool* pool) {
+  SCOPED_TRACE("Check repeated extraction");
+  auto groupRows = makeGroupRows(func, intermediateType, pool);
+  char* group = initializeGroup(func, *groupRows);
+  for (const auto& batch : batches) {
+    func.addSingleGroupRawInput(group, batch.rows, batch.input, false);
   }
 
-  auto& aggregationNode = static_cast<const core::AggregationNode&>(
-      *builder.singleAggregation({}, aggregates).planNode());
-  for (int i = 0; i < aggregationNode.aggregates().size(); ++i) {
-    const auto& aggregate = aggregationNode.aggregates()[i];
-    const auto& aggregateExpr = aggregate.call;
-    const auto& functionName = aggregateExpr->name();
-    auto input = extractArgColumns(aggregateExpr, data, pool());
+  auto intermediate1 = BaseVector::create(intermediateType, 1, pool);
+  auto intermediate2 = BaseVector::create(intermediateType, 1, pool);
+  func.extractAccumulators(&group, 1, &intermediate1);
+  func.extractAccumulators(&group, 1, &intermediate2);
+  velox::test::assertEqualVectors(intermediate1, intermediate2);
+
+  auto result1 = BaseVector::create(func.resultType(), 1, pool);
+  auto result2 = BaseVector::create(func.resultType(), 1, pool);
+  func.extractValues(&group, 1, &result1);
+  func.extractValues(&group, 1, &result2);
+  velox::test::assertEqualVectors(result1, result2);
+}
+
+} // namespace
+
+void AggregationTestBase::testAccumulators(
+    const std::function<void(exec::test::PlanBuilder&)>& makeSource,
+    const std::vector<std::string>& groupingKeys,
+    const std::vector<std::string>& aggregates,
+    const std::unordered_map<std::string, std::string>& config,
+    bool incremental) {
+  PlanBuilder builder(pool());
+  makeSource(builder);
+  exec::TaskPtr sourceTask;
+  const auto batches = AssertQueryBuilder(builder.planNode())
+                           .configs(config)
+                           .results(sourceTask);
+  const auto& node = static_cast<const core::AggregationNode&>(
+      *builder.singleAggregation(groupingKeys, aggregates).planNode());
+  const auto& inputType = node.sources()[0]->outputType();
+  auto queryCtx = core::QueryCtx::create(nullptr, core::QueryConfig(config));
+  auto expressionEvaluator =
+      std::make_shared<exec::SimpleExpressionEvaluator>(queryCtx.get(), pool());
+
+  for (const auto& aggregate : node.aggregates()) {
+    const auto& call = aggregate.call;
+    SCOPED_TRACE(call->toString());
+    const auto intermediateType =
+        exec::resolveIntermediateType(call->name(), aggregate.rawInputTypes);
+    const auto arguments =
+        exec::AggregateInfo::withInputs(aggregate, inputType, pool());
+    const auto selectedBatches = selectGroupArgumentBatches(
+        batches, groupingKeys, aggregate.mask, arguments);
 
     std::vector<core::LambdaTypedExprPtr> lambdas;
-    for (const auto& arg : aggregate.call->inputs()) {
-      if (auto lambda =
-              std::dynamic_pointer_cast<const core::LambdaTypedExpr>(arg)) {
-        lambdas.push_back(lambda);
+    for (const auto& arg : call->inputs()) {
+      if (auto lambda = core::TypedExprs::asLambda(arg)) {
+        lambdas.push_back(std::move(lambda));
       }
     }
-    auto queryCtxConfig = config;
-    auto func = createAggregateFunction(
-        functionName, aggregate.rawInputTypes, config, input);
-    auto intermediateType =
-        exec::resolveIntermediateType(functionName, aggregate.rawInputTypes);
-    auto queryCtx =
-        core::QueryCtx::create(nullptr, core::QueryConfig{queryCtxConfig});
+    const auto makeAggregate = [&](bool rawInput) {
+      auto func = createAggregateFunction(
+          call->name(),
+          aggregate.rawInputTypes,
+          config,
+          rawInput ? arguments.constantInputs : std::vector<VectorPtr>{});
+      if (!lambdas.empty()) {
+        func->setLambdaExpressions(lambdas, expressionEvaluator);
+      }
+      return func;
+    };
 
-    std::shared_ptr<core::ExpressionEvaluator> expressionEvaluator;
-    if (!lambdas.empty()) {
-      expressionEvaluator = std::make_shared<exec::SimpleExpressionEvaluator>(
-          queryCtx.get(), pool());
-      func->setLambdaExpressions(lambdas, expressionEvaluator);
+    testAccumulatorRowSize(
+        makeAggregate, intermediateType, selectedBatches, pool());
+    if (incremental && !selectedBatches.empty()) {
+      auto func = makeAggregate(/*rawInput=*/true);
+      testIncrementalAggregation(
+          *func, intermediateType, selectedBatches, pool());
     }
-
-    auto groupRows = makeGroupRows(*func, intermediateType, pool());
-    char* group = groupRows->newRow();
-    std::vector<char*> groups(inputSize, group);
-    std::vector<vector_size_t> indices(1, 0);
-    func->initializeNewGroups(groups.data(), indices);
-    func->addSingleGroupRawInput(
-        group, SelectivityVector(inputSize), input, false);
-
-    // Extract intermediate result from the same accumulator twice and expect
-    // results to be the same.
-    auto intermediateResult1 = BaseVector::create(intermediateType, 1, pool());
-    auto intermediateResult2 = BaseVector::create(intermediateType, 1, pool());
-    func->extractAccumulators(groups.data(), 1, &intermediateResult1);
-    func->extractAccumulators(groups.data(), 1, &intermediateResult2);
-    velox::test::assertEqualVectors(intermediateResult1, intermediateResult2);
-
-    // Extract values from the same accumulator twice and expect results to be
-    // the same.
-    auto result1 = BaseVector::create(func->resultType(), 1, pool());
-    auto result2 = BaseVector::create(func->resultType(), 1, pool());
-    func->extractValues(groups.data(), 1, &result1);
-    func->extractValues(groups.data(), 1, &result2);
-
-    velox::test::assertEqualVectors(result1, result2);
   }
 }
 
@@ -2046,32 +2157,4 @@ AggregationTestBase::AggregationTester::aggregateArgTypes() const {
   return argTypes;
 }
 
-uint32_t aggregateAndReadRowSize(
-    memory::MemoryPool* pool,
-    const std::string& name,
-    const TypePtr& valueType,
-    const VectorPtr& values,
-    const VectorPtr& comparisons) {
-  core::QueryConfig queryConfig({});
-  auto fn = exec::Aggregate::create(
-      name,
-      core::AggregationNode::Step::kSingle,
-      std::vector<TypePtr>{valueType, comparisons->type()},
-      valueType,
-      queryConfig,
-      /*constantInputs=*/{});
-
-  auto groupRows = makeGroupRows(*fn, valueType, pool);
-
-  const auto size = values->size();
-  char* group = groupRows->newRow();
-  std::vector<char*> groups(size, group);
-  std::vector<vector_size_t> indices{0};
-  fn->initializeNewGroups(groups.data(), indices);
-
-  SelectivityVector rows{size};
-  fn->addRawInput(groups.data(), rows, {values, comparisons}, false);
-
-  return groupRows->rowSize(group) - groupRows->fixedRowSize();
-}
 } // namespace facebook::velox::functions::aggregate::test

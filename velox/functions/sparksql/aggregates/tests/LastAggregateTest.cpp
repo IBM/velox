@@ -558,8 +558,12 @@ TEST_F(LastAggregateTest, releasesValueOnNullIntermediate) {
 
     addIntermediate(intermediate);
     ASSERT_GT(groupRows.stringAllocator().currentBytes(), 0);
+    EXPECT_EQ(
+        groupRows.rowSize(group) - groupRows.fixedRowSize(),
+        groupRows.stringAllocator().currentBytes());
     addIntermediate(nullIntermediate);
     EXPECT_EQ(groupRows.stringAllocator().currentBytes(), 0);
+    EXPECT_EQ(groupRows.rowSize(group) - groupRows.fixedRowSize(), 0);
     auto result = BaseVector::create(VARCHAR(), 1, pool());
     aggregate->extractValues(&group, 1, &result);
     EXPECT_TRUE(result->isNullAt(0));
