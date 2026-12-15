@@ -621,8 +621,18 @@ void SelectiveMapAsStructColumnReader::getValues(
   BaseVector::prepareForReuse(*result, rows.size());
   auto* resultRow = result->get()->asChecked<RowVector>();
   setComplexNulls(rows, *result);
+  const auto& resultType = resultRow->type()->asRow();
   for (column_index_t i = 0; i < resultRow->childrenSize(); ++i) {
     auto& child = resultRow->childAt(i);
+    // A field whose scan spec is constant takes that constant instead of the
+    // map's values, as in a struct read.
+    const auto& fieldName = resultType.nameOf(i);
+    const auto* fieldSpec = scanSpec_->childByName(fieldName);
+    if (fieldSpec != nullptr && fieldSpec->isConstant()) {
+      child = BaseVector::wrapInConstant(
+          rows.size(), 0, fieldSpec->constantValue());
+      continue;
+    }
     // prepareForReuse() above reuses or reallocates existing children, but it
     // skips children left as nullptr by prepareResult() in
     // SelectiveStructColumnReaderBase, which only pre-allocates ROW-typed
@@ -631,7 +641,7 @@ void SelectiveMapAsStructColumnReader::getValues(
     // children with copyRanges() rather than recreating them per batch, so it
     // must ensure they exist. Create any missing child here (directly at the
     // final size); resize the rest, which prepareForReuse() shrank to 0.
-    if (!child) [[unlikely]] {
+    if (!child || child->isConstantEncoding()) [[unlikely]] {
       child =
           BaseVector::create(resultRow->type()->childAt(i), rows.size(), pool_);
     } else {
@@ -668,7 +678,11 @@ void SelectiveMapAsStructColumnReader::getValues(
           "Unsupported key type: {}", mapKeys_->type()->toString());
   }
   for (column_index_t i = 0; i < resultRow->childrenSize(); ++i) {
-    resultRow->childAt(i)->copyRanges(mapValues_.get(), copyRanges_[i]);
+    auto& child = resultRow->childAt(i);
+    // Constant fields (see above) don't take the map's values.
+    if (!child->isConstantEncoding()) {
+      child->copyRanges(mapValues_.get(), copyRanges_[i]);
+    }
   }
 }
 

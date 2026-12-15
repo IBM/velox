@@ -4210,6 +4210,71 @@ TEST_F(TestReader, mapAsStructAllEmpty) {
   assertEqualVectors(expected, batch);
 }
 
+// A field whose scan spec is constant takes the constant, not the map's value
+// for that key, as in a struct read.
+TEST_F(TestReader, mapAsStructConstantField) {
+  auto row = makeRowVector({
+      makeMapVector<int32_t, int64_t>({{{1, 4}, {2, 5}}, {{1, 6}, {3, 7}}}),
+  });
+  auto outType = ROW("c0", ROW({"3", "1"}, BIGINT()));
+  auto spec = std::make_shared<common::ScanSpec>("<root>");
+  spec->addAllChildFields(*outType);
+  auto* c0Spec = spec->childByName("c0");
+  c0Spec->setFlatMapAsStruct(true);
+  c0Spec->childByName("1")->setConstantValue(
+      BaseVector::createNullConstant(BIGINT(), 1, pool()));
+  auto [writer, reader] =
+      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
+  RowReaderOptions rowReaderOpts;
+  auto rowReader = reader->createRowReader(rowReaderOpts);
+  VectorPtr batch = BaseVector::create(outType, 0, pool());
+  ASSERT_EQ(rowReader->next(10, batch), 2);
+  auto expected = makeRowVector({
+      makeRowVector(
+          {"3", "1"},
+          {
+              makeNullableFlatVector<int64_t>({std::nullopt, 7}),
+              makeNullConstant(TypeKind::BIGINT, 2),
+          }),
+  });
+  assertEqualVectors(expected, batch);
+}
+
+// A field that was a constant in an earlier batch reads the map's values again
+// once its scan spec is no longer constant.
+TEST_F(TestReader, mapAsStructConstantFieldCleared) {
+  auto row = makeRowVector({
+      makeMapVector<int32_t, int64_t>({{{1, 4}, {2, 5}}, {{1, 6}, {3, 7}}}),
+  });
+  auto outType = ROW("c0", ROW({"3", "1"}, BIGINT()));
+  auto spec = std::make_shared<common::ScanSpec>("<root>");
+  spec->addAllChildFields(*outType);
+  auto* c0Spec = spec->childByName("c0");
+  c0Spec->setFlatMapAsStruct(true);
+  auto* field1 = c0Spec->childByName("1");
+  field1->setConstantValue(BaseVector::createNullConstant(BIGINT(), 1, pool()));
+  auto [writer, reader] =
+      createWriterReader({row}, spec, pool(), dataIoStats_, metadataIoStats_);
+  RowReaderOptions rowReaderOpts;
+  auto rowReader = reader->createRowReader(rowReaderOpts);
+  VectorPtr batch = BaseVector::create(outType, 0, pool());
+  ASSERT_EQ(rowReader->next(1, batch), 1);
+  assertEqualVectors(
+      makeRowVector({makeRowVector(
+          {"3", "1"},
+          {makeNullConstant(TypeKind::BIGINT, 1),
+           makeNullConstant(TypeKind::BIGINT, 1)})}),
+      batch);
+
+  field1->setConstantValue(nullptr);
+  ASSERT_EQ(rowReader->next(1, batch), 1);
+  assertEqualVectors(
+      makeRowVector({makeRowVector(
+          {"3", "1"},
+          {makeFlatVector<int64_t>({7}), makeFlatVector<int64_t>({6})})}),
+      batch);
+}
+
 // A map-as-struct read that projects only a small subset of the keys present in
 // the (regular) map on disk. The reader pushes an IN filter over the projected
 // keys onto the map key sub-reader so the element reader never decodes values
