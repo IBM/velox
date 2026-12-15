@@ -59,6 +59,7 @@ velox_add_library(
   Map.cpp
   MapFromArrays.cpp
   MapFromEntries.cpp
+  MapSort.cpp
   RegexFunctions.cpp
   Size.cpp
   String.cpp
@@ -114,6 +115,7 @@ velox_add_library(
   Map.h
   MapFromArrays.h
   MapFromEntries.h
+  MapSort.h
   MaskFunction.h
   MightContain.h
   MonotonicallyIncreasingId.h

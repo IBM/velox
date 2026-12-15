@@ -85,6 +85,17 @@ Map Functions
 
     Returns all the keys in the map ``x``.
 
+.. spark:function:: map_sort(map(K,V)) -> map(K,V)
+
+    Returns the map with its entries sorted by key in ascending order. NULLs inside a key sort
+    first, NaN is larger than every other value, and -0.0 equals 0.0. ``K`` must be orderable.
+    Note: This function is not directly callable in Spark SQL. Spark's optimizer adds it before
+    grouping or repartitioning by a map, see
+    `Spark's InsertMapSortExpression <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/InsertMapSortExpression.scala>`_. ::
+
+        map_sort(map(3, 'c', 1, 'a', 2, 'b')) -- {1 -> 'a', 2 -> 'b', 3 -> 'c'}
+        map_sort(map(array(1, 2), 'a', array(1), 'b')) -- {[1] -> 'b', [1, 2] -> 'a'}
+
 .. spark:function:: map_values(x(K,V)) -> array(V)
 
     Returns all the values in the map ``x``.

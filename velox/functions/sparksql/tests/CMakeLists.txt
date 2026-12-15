@@ -71,6 +71,7 @@ add_executable(
   MapConcatTest.cpp
   MapFromArraysTest.cpp
   MapFromEntriesTest.cpp
+  MapSortTest.cpp
   MapTest.cpp
   MapZipWithTest.cpp
   MaskTest.cpp

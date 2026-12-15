@@ -19,6 +19,7 @@
 #include "velox/functions/sparksql/Map.h"
 #include "velox/functions/sparksql/MapFromArrays.h"
 #include "velox/functions/sparksql/MapFromEntries.h"
+#include "velox/functions/sparksql/MapSort.h"
 #include "velox/functions/sparksql/TransformKeys.h"
 
 namespace facebook::velox::functions {
@@ -47,6 +48,7 @@ void registerMapFunctions(const std::string& prefix) {
   registerSparkMapFunctions(prefix);
   registerMapFunction(prefix + "map");
   registerMapFromArraysFunction(prefix + "map_from_arrays");
+  registerMapSortFunction(prefix + "map_sort");
   registerTransformKeysFunction(prefix + "transform_keys");
   // This is the semantics of spark.sql.ansi.enabled = false.
   registerElementAtFunction(prefix + "element_at", true);

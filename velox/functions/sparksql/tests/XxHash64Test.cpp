@@ -16,6 +16,7 @@
 
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
+#include "velox/vector/FlatMapVector.h"
 
 #include <stdint.h>
 
@@ -265,6 +266,31 @@ TEST_F(XxHash64Test, map) {
       makeFlatVector<int64_t>(
           {-7001672635703045582, 7217681953522744649, 3188756510806108107}),
       xxhash64(mapWithNullArrays));
+}
+
+TEST_F(XxHash64Test, flatMap) {
+  // Row 0 has every key, row 1 keys 1 and 3 only, and row 2 is null.
+  auto inMap = AlignedBuffer::allocate<bool>(3, pool(), true);
+  bits::clearBit(inMap->asMutable<uint64_t>(), 1);
+  auto flatMap = std::make_shared<FlatMapVector>(
+      pool(),
+      MAP(BIGINT(), DOUBLE()),
+      makeNulls({false, false, true}),
+      3,
+      makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6}),
+      std::vector<VectorPtr>{
+          makeFlatVector<double>({17.0, 1.0, 0.0}),
+          makeFlatVector<double>({36.0, 0.0, 0.0}),
+          makeFlatVector<double>({8.0, 2.0, 0.0}),
+          makeFlatVector<double>({28.0, 0.0, 0.0}),
+          makeFlatVector<double>({24.0, 0.0, 0.0}),
+          makeFlatVector<double>({32.0, 0.0, 0.0})},
+      std::vector<BufferPtr>{nullptr, inMap, nullptr, inMap, inMap, inMap});
+  // A flat map hashes as the same maps in a MapVector.
+  assertEqualVectors(xxhash64(flatMap->toMapVector()), xxhash64(flatMap));
+  assertEqualVectors(
+      makeFlatVector<int64_t>(std::vector<int64_t>{-6303587702533348160}),
+      xxhash64(flatMap->slice(0, 1)));
 }
 
 TEST_F(XxHash64Test, row) {
