@@ -88,6 +88,11 @@ class Config : public velox::config::ConfigBase {
   // Selects the enabled chunk stats representation; defaults to "v2".
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<std::string> CHUNK_STATS_VERSION;
+  /// Limits the length in bytes of string or binary values kept as chunk
+  /// bounds. A chunk whose minimum or maximum is longer stores no bounds, so
+  /// filters cannot skip it. Defaults to 64.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<uint32_t> CHUNK_STATS_MAX_STRING_SIZE;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_LOW_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_TARGET_STRIPE_STORAGE_SIZE;

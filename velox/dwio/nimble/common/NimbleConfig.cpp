@@ -287,6 +287,12 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     "nimble.chunk.stats.version",
     "v2");
 
+// Keep the default equal to ChunkStatsWriter::Options::
+// kDefaultMaxChunkStringStatSize so an unset key leaves the writer default.
+/* static */ Config::Entry<uint32_t> Config::CHUNK_STATS_MAX_STRING_SIZE(
+    "nimble.chunk.stats.max_string_size",
+    64);
+
 /// Threshold to trigger chunking to relieve memory pressure.
 /* static */ Config::Entry<uint64_t>
     Config::CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD(
