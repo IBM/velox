@@ -45,6 +45,7 @@
 #include "velox/dwio/nimble/common/tests/NimbleFileWriter.h"
 #include "velox/dwio/nimble/encodings/ALPEncoding.h"
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
+#include "velox/dwio/nimble/encodings/DictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
@@ -5964,6 +5965,24 @@ TEST_F(ReadWithVisitorTest, encodingLevelDictionaryIndexEncodings) {
       }
     }
   }
+}
+
+// Checks that the hook of the regular dictionary read opts in to the bulk path
+// of the index encoding without scanFastPath, as the fused read does.
+// encodingLevelDictionaryIndexEncodings checks the values that it reads.
+TEST_F(ReadWithVisitorTest, dictionaryIndicesTakeBulkPathByDefault) {
+  using IndicesExtract =
+      dwio::common::ExtractToHook<nimble::detail::DictionaryIndicesHook>;
+  static_assert(nimble::detail::bulkFastPathByDefault<DecoderVisitor<
+                    int32_t,
+                    common::AlwaysTrue,
+                    IndicesExtract,
+                    /*dense=*/true>>());
+  static_assert(nimble::detail::bulkFastPathByDefault<DecoderVisitor<
+                    int32_t,
+                    common::AlwaysTrue,
+                    IndicesExtract,
+                    /*dense=*/false>>());
 }
 
 // Checks dictionary-aware reads with a filter that keeps nulls against a
