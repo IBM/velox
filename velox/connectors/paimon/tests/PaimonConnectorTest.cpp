@@ -38,6 +38,7 @@
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/dwio/orc/reader/OrcReader.h"
 #include "velox/exec/Cursor.h"
@@ -2802,6 +2803,132 @@ TEST_F(PaimonConnectorTest, randomSampleSkipsStripes) {
     const double expectedNumRows = kSampleRate *
         (kNumRows - static_cast<int64_t>(deletedPositions.size()));
     EXPECT_NEAR(sampledRows.size(), expectedNumRows, 0.2 * expectedNumRows);
+  }
+}
+
+// The data source reports the row reader stats of every file in a split, for
+// raw reads and for the reads after a merge.
+TEST_F(PaimonConnectorTest, rowReaderStatsAcrossFiles) {
+  auto queryCtx = core::QueryCtx::create();
+  const auto config = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto context = queryContextBuilder(queryCtx.get())
+                     .sessionProperties(config.get())
+                     .build();
+  const auto connector = ConnectorRegistry::tryGet(kPaimonConnectorId);
+  // Reads the split of 'source' to the end and returns the batches.
+  auto readAll = [](DataSource& source) {
+    std::vector<RowVectorPtr> results;
+    ContinueFuture future = ContinueFuture::makeEmpty();
+    for (;;) {
+      const auto result = source.next(1'000, future);
+      VELOX_CHECK(result.has_value());
+      if (*result == nullptr) {
+        return results;
+      }
+      results.emplace_back(
+          std::static_pointer_cast<RowVector>(BaseVector::copy(**result)));
+    }
+  };
+  // Returns the sum of stat 'name', or 0 when 'stats' leaves it out.
+  auto sum = [](const std::unordered_map<std::string, RuntimeMetric>& stats,
+                std::string_view name) -> int64_t {
+    const auto it = stats.find(std::string(name));
+    return it == stats.end() ? 0 : it->second.sum;
+  };
+
+  {
+    SCOPED_TRACE("raw split");
+    constexpr int32_t kNumStripes{3};
+    constexpr int32_t kNumStripeRows{100};
+    // Each stripe is one stride, since the default stride has 10'000 rows.
+    std::vector<RowVectorPtr> stripes;
+    stripes.reserve(kNumStripes);
+    for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+      stripes.emplace_back(makeRowVector(
+          {makeFlatVector<int64_t>(kNumStripeRows, [stripe](auto row) {
+            return stripe * kNumStripeRows + row;
+          })}));
+    }
+    const auto files = makeFilePaths(2);
+    for (const auto& file : files) {
+      writeStripes(file->getPath(), stripes, dwio::common::FileFormat::DWRF);
+    }
+    const auto rowType = ROW("c0", BIGINT());
+    // Keeps only the second stripe of each file.
+    common::SubfieldFilters filters;
+    filters.emplace(
+        common::Subfield("c0"),
+        std::make_unique<common::BigintRange>(100, 199, false));
+    auto source = connector->createDataSource(
+        rowType,
+        makePaimonTableHandle(rowType, std::move(filters)),
+        makePaimonColumnHandles(rowType),
+        context.get());
+    source->addSplit(makePaimonSplit(
+        {files[0]->getPath(), files[1]->getPath()},
+        PaimonTableType::kAppendOnly,
+        dwio::common::FileFormat::DWRF));
+    ASSERT_TRUE(
+        exec::test::assertEqualResults(
+            {stripes[1], stripes[1]}, readAll(*source)));
+    const auto stats = source->getRuntimeStats();
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedSplits), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kSkippedStrides), 4);
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedStrides), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kNumStripes), 6);
+  }
+
+  {
+    SCOPED_TRACE("merge-on-read split");
+    const auto rowType = ROW({"id", "value"}, BIGINT());
+    const auto older = makeRowVector(
+        {"id", "value"},
+        {makeFlatVector<int64_t>({1, 2, 3}),
+         makeFlatVector<int64_t>({10, 20, 30})});
+    const auto newer = makeRowVector(
+        {"id", "value"},
+        {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({11, 21})});
+    const auto files = makeFilePaths(2);
+    auto source = connector->createDataSource(
+        rowType,
+        makePaimonTableHandle(
+            rowType,
+            /*subfieldFilters=*/{},
+            /*remainingFilter=*/nullptr,
+            /*partitionNames=*/{},
+            /*filterColumns=*/{},
+            /*options=*/{},
+            PaimonTableType::kPrimaryKey,
+            /*primaryKeys=*/{"id"}),
+        makePaimonColumnHandles(rowType),
+        context.get());
+    source->addSplit(makePaimonSplit(
+        {writePrimaryKeyFile(
+             files[0]->getPath(),
+             older,
+             {1, 2, 3},
+             dwio::common::FileFormat::DWRF),
+         writePrimaryKeyFile(
+             files[1]->getPath(),
+             newer,
+             {4, 5},
+             dwio::common::FileFormat::DWRF)},
+        PaimonTableType::kPrimaryKey,
+        /*rawConvertible=*/false));
+    ASSERT_TRUE(
+        exec::test::assertEqualResults(
+            {makeRowVector(
+                {"id", "value"},
+                {makeFlatVector<int64_t>({1, 2, 3}),
+                 makeFlatVector<int64_t>({11, 21, 30})})},
+            readAll(*source)));
+    // Only the reads after the key merge add to these stats, so each file
+    // counts once. The reads of the key merge add only to the IO stats.
+    const auto stats = source->getRuntimeStats();
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedSplits), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kProcessedStrides), 2);
+    EXPECT_EQ(sum(stats, dwio::common::kNumStripes), 2);
   }
 }
 

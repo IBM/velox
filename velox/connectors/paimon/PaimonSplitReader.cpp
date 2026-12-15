@@ -292,6 +292,10 @@ void PaimonSplitReader::finishFileSplitReader() {
   VELOX_CHECK_LT(currentFileIndex_, fileSplits_.size());
   VELOX_CHECK_NOT_NULL(baseReader_);
   VELOX_CHECK_NOT_NULL(baseRowReader_);
+  VELOX_CHECK_NOT_NULL(runtimeStats_);
+  // The data source collects row reader stats only when the split ends, by
+  // which time the reader of every file is gone.
+  baseRowReader_->updateRuntimeStats(*runtimeStats_);
   ++currentFileIndex_;
   baseReader_ = nullptr;
   baseRowReader_ = nullptr;
