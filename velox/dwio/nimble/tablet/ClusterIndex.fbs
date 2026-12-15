@@ -97,6 +97,11 @@ table ClusterIndex {
   /// stripe group. These stripe groups are the partitions of partition_keys
   /// and partition_row_counts.
   index_groups:[MetadataSection];
+
+  /// Whether the writer rejected duplicate keys, so each key is on at most one
+  /// row. Point lookups through NimbleIndexProjector require it. Roots written
+  /// before it read as false.
+  no_duplicate_key:bool = false;
 }
 
 root_type ClusterIndex;

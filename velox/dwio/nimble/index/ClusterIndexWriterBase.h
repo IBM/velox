@@ -94,6 +94,9 @@ class ClusterIndexWriterBase : public IndexWriter {
     std::vector<SortOrder> sortOrders;
     uint64_t maxRowsPerKeyChunk;
     CompressionType keyChunkCompressionType;
+    /// Whether the key chunk builder rejects duplicate keys, which the index
+    /// root records for readers.
+    bool noDuplicateKey{false};
     /// Where the index stores its key chunks. The Stripe layout stores the keys
     /// of each stripe as one key chunk in stream 'keyStreamId' of that stripe,
     /// so maxRowsPerKeyChunk does not apply, and the index root records
@@ -223,6 +226,7 @@ class ClusterIndexWriterBase : public IndexWriter {
   // Chunk-level compression applied to each encoded key chunk (Prefix encoding
   // never compresses its own output).
   const CompressionParams keyCompressionParams_;
+  const bool noDuplicateKey_;
   const KeyStreamLayout keyStreamLayout_;
   // Id of the stream of each stripe that holds its key chunk in the Stripe
   // layout. Unset in the Partition layout.

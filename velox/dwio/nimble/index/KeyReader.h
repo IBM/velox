@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/RowRange.h"
 #include "velox/dwio/nimble/index/KeyCursor.h"
 
 namespace facebook::nimble::index {
@@ -39,6 +40,12 @@ class KeyReader {
   /// `inclusive` is true, or strictly greater when false.
   virtual std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const = 0;
+
+  /// Returns the rows whose key equals `value`, or an empty range when no row
+  /// has it. Finds both ends of the rows with one search, where
+  /// seek(value, /*inclusive=*/true) and seek(value, /*inclusive=*/false)
+  /// search twice.
+  virtual RowRange seek(std::string_view value) const = 0;
 
   /// Returns the encoded key at `row`.
   virtual std::string get(uint32_t row) const = 0;
@@ -63,6 +70,8 @@ class FlatKeyReader final : public KeyReader {
 
   std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const override;
+
+  RowRange seek(std::string_view value) const override;
 
   std::string get(uint32_t row) const override;
 

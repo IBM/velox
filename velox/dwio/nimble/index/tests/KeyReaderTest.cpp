@@ -96,6 +96,7 @@ TEST_P(KeyReaderTest, readsFlatKeys) {
   EXPECT_EQ(reader->rowCount(), keys.size());
   EXPECT_EQ(reader->seek("bb", /*inclusive=*/true), 1);
   EXPECT_EQ(reader->seek("bb", /*inclusive=*/false), 3);
+  EXPECT_EQ(reader->seek("bb"), RowRange(1, 3));
   EXPECT_EQ(reader->get(3), "cc");
   EXPECT_THAT(reader->materialize(1, 2), ElementsAre("bb", "bb"));
 
@@ -127,6 +128,8 @@ TEST_P(KeyReaderTest, readsFlatKeysWithComparator) {
   EXPECT_EQ(reader->seek("bb", /*inclusive=*/false), 3);
   EXPECT_EQ(reader->seek("ccc", /*inclusive=*/true), 0);
   EXPECT_EQ(reader->seek("a", /*inclusive=*/true), std::nullopt);
+  EXPECT_EQ(reader->seek("bb"), RowRange(1, 3));
+  EXPECT_TRUE(reader->seek("a").empty());
 }
 
 INSTANTIATE_TEST_SUITE_P(

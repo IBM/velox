@@ -652,6 +652,7 @@ TrieClusterIndexWriter::TrieClusterIndexWriter(
               .sortOrders = sortOrders,
               .maxRowsPerKeyChunk = config.maxRowsPerKeyChunk,
               .keyChunkCompressionType = config.keyChunkCompressionType,
+              .noDuplicateKey = config.enforceKeyOrder && config.noDuplicateKey,
               .keyStreamLayout = options.keyStreamLayout,
               .keyStreamId = stripeKeyStreamId(
                   options.keyStreamLayout,

@@ -370,8 +370,14 @@ void NimbleIndexProjector::loadStripes(
     const index::IndexLookup::LookupRequest& request,
     const Options& options) {
   initRequest(request, options);
+
+  // A co-load resolves only range scans in the key streams that it reads. A
+  // point lookup resolves its keys through the index lookup, and a pinned index
+  // keeps the key chunks that it decodes for later lookups.
+  // TODO: Co-load the key streams of point lookups.
   if (!coLoadKeyStreams_ || request.options().rowRange.has_value() ||
-      typeid(request) != typeid(index::IndexLookup::LookupRequest)) {
+      typeid(request) != typeid(index::IndexLookup::LookupRequest) ||
+      request.mode() == index::IndexLookup::LookupRequest::Mode::PointLookup) {
     lookupRows();
     prepareStripes();
     loadStripeStreams();
@@ -1038,10 +1044,11 @@ void NimbleIndexProjector::initRequest(
     const Options& options) {
   NIMBLE_CHECK_NULL(ctx_.request, "Projection is not reentrant");
   NIMBLE_CHECK_NULL(ctx_.options, "Projection is not reentrant");
-  NIMBLE_USER_CHECK_EQ(
-      request.mode(),
-      index::IndexLookup::LookupRequest::Mode::RangeScan,
-      "Projection requires a range-scan request");
+  if (request.mode() == index::IndexLookup::LookupRequest::Mode::PointLookup) {
+    NIMBLE_USER_CHECK(
+        clusterIndex().noDuplicateKey(),
+        "Point lookups require a cluster index written with noDuplicateKey");
+  }
   NIMBLE_CHECK(
       std::isfinite(options.maxOverfetchRowsRatio) &&
           options.maxOverfetchRowsRatio >= 0.0 &&
@@ -2467,17 +2474,32 @@ void NimbleIndexProjector::prepareResumeKeys() {
   }
 
   // A request whose ranges all lie in unprocessed stripes was never reached,
-  // so it resumes from its original lower key. A reached request that
+  // so it resumes from its original lower key, or from its key when it is a
+  // point lookup. A reached request that
   // continues past the cut already has its key, set above or by setResumeKey()
   // when it hit maxRowsPerRequest, and so does a never-reached request seen in
   // an earlier unprocessed stripe. A request that matched no rows has no
   // ranges, so it is not sent back to re-scan.
+  const bool pointLookup = ctx_.request->mode() ==
+      index::IndexLookup::LookupRequest::Mode::PointLookup;
   for (auto resolvedStripeIndex = firstUnprocessed;
        resolvedStripeIndex < resolvedStripes.size();
        ++resolvedStripeIndex) {
     for (const auto& range : ctx_.stripeRanges.getRanges(resolvedStripeIndex)) {
       auto& resumeKey = ctx_.resumeKeys[range.requestIndex];
       if (resumeKey.has_value()) {
+        continue;
+      }
+      if (pointLookup) {
+        // A point lookup has at most one row, so one that resumes at its key
+        // must have no row in the result.
+        NIMBLE_CHECK_EQ(
+            ctx_.rowsPerRequest[range.requestIndex],
+            0,
+            "A point lookup that resumes at its key must have no row built: "
+            "request {}",
+            range.requestIndex);
+        resumeKey = std::string{ctx_.request->pointKey(range.requestIndex)};
         continue;
       }
       const auto& keyBounds = ctx_.request->rangeBound(range.requestIndex);

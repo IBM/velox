@@ -304,8 +304,9 @@ class TrieKeyReaderTest : public testing::Test {
 
   // Checks every read of 'index' against 'expected', the sorted packed keys of
   // its rows: get(), materialize() of sub-ranges, cursors from several rows,
-  // and both seek() forms of every key and of keys around them. Each column
-  // packs one zero marker byte and big-endian value bytes of equal width.
+  // and both seek() forms and seek(value) of every key and of keys around
+  // them. Each column packs one zero marker byte and big-endian value bytes of
+  // equal width.
   static void checkReads(
       const TrieKeyReader& index,
       const std::vector<std::string>& expected) {
@@ -315,6 +316,14 @@ class TrieKeyReaderTest : public testing::Test {
       for (const bool inclusive : {true, false}) {
         EXPECT_EQ(
             index.seek(key, inclusive), expectedSeek(expected, key, inclusive));
+      }
+      const RowRange expectedRows(
+          expectedSeek(expected, key, /*inclusive=*/true).value_or(numRows),
+          expectedSeek(expected, key, /*inclusive=*/false).value_or(numRows));
+      if (expectedRows.empty()) {
+        EXPECT_TRUE(index.seek(key).empty());
+      } else {
+        EXPECT_EQ(index.seek(key), expectedRows);
       }
     };
     for (uint32_t row = 0; row < numRows; ++row) {
@@ -639,6 +648,8 @@ TEST_F(TrieKeyReaderTest, readsAndSeeksTheKeysOfItsCodec) {
   // A longer target lands past the keys of its leading bytes.
   EXPECT_EQ(index->seek(rawKey(7, 1) + '\0', /*inclusive=*/true), 2);
   EXPECT_EQ(index->seek(rawKey(9, 2) + '\0', /*inclusive=*/true), std::nullopt);
+  // Such a target matches no row.
+  EXPECT_TRUE(index->seek(rawKey(7, 1) + '\0').empty());
 }
 
 // The unicorn/Figtable shape: one integer column whose values repeat, so each
@@ -669,6 +680,12 @@ TEST_F(TrieKeyReaderTest, bracketsDuplicateRunsForSingleColumnKey) {
 
   EXPECT_EQ(index->seek(makeKey({5}), /*inclusive=*/true), 0);
   EXPECT_EQ(index->seek(makeKey({40}), /*inclusive=*/true), std::nullopt);
+
+  // seek(value) returns the bracket of both seeks in one search.
+  EXPECT_EQ(index->seek(ten), RowRange(0, 3));
+  EXPECT_EQ(index->seek(thirty), RowRange(4, 6));
+  EXPECT_TRUE(index->seek(fifteen).empty());
+  EXPECT_TRUE(index->seek(makeKey({40})).empty());
 }
 
 TEST_F(TrieKeyReaderTest, duplicatesAcrossInnerColumns) {

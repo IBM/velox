@@ -155,6 +155,15 @@ std::optional<uint32_t> TrivialKeyEncoding::seek(
   return static_cast<uint32_t>(std::distance(values_.begin(), it));
 }
 
+RowRange TrivialKeyEncoding::seek(std::string_view value) const {
+  const auto [first, last] = withKeyOrder(comparator_, [&](auto keyOrder) {
+    return std::equal_range(values_.begin(), values_.end(), value, keyOrder);
+  });
+  return RowRange(
+      static_cast<uint32_t>(std::distance(values_.begin(), first)),
+      static_cast<uint32_t>(std::distance(values_.begin(), last)));
+}
+
 std::string TrivialKeyEncoding::get(uint32_t row) const {
   NIMBLE_CHECK_LT(row, values_.size());
   return std::string(values_[row]);
@@ -381,15 +390,17 @@ std::optional<uint32_t> PrefixKeyEncoding::seek(
   });
 }
 
-template <typename KeyOrder>
-std::optional<uint32_t> PrefixKeyEncoding::seekWithOrder(
-    std::string_view targetValue,
-    bool inclusive,
-    KeyOrder keyOrder) const {
-  auto& scratch = scanScratch();
-  const char* pos{nullptr};
-  uint32_t row{0};
+RowRange PrefixKeyEncoding::seek(std::string_view targetValue) const {
+  return withKeyOrder(comparator_, [&](auto keyOrder) {
+    return seekWithOrder(targetValue, keyOrder);
+  });
+}
 
+template <typename KeyOrder>
+uint32_t PrefixKeyEncoding::seekRestart(
+    std::string_view targetValue,
+    KeyOrder keyOrder,
+    KeyScratch& scratch) const {
   // Binary search among restart points to find the block containing the target.
   uint32_t left = 0;
   uint32_t right = numRestarts_;
@@ -397,8 +408,8 @@ std::optional<uint32_t> PrefixKeyEncoding::seekWithOrder(
   while (left < right) {
     const uint32_t mid = left + (right - left) / 2;
 
-    pos = restartPosition(mid);
-    row = mid * restartInterval_;
+    const char* pos = restartPosition(mid);
+    uint32_t row = mid * restartInterval_;
     scratch.clear();
     const auto restartValue = decodeEntryAt(pos, dataEnd_, row, scratch);
 
@@ -415,9 +426,18 @@ std::optional<uint32_t> PrefixKeyEncoding::seekWithOrder(
   if (left > 0) {
     --left;
   }
+  return left;
+}
 
-  pos = restartPosition(left);
-  row = left * restartInterval_;
+template <typename KeyOrder>
+std::optional<uint32_t> PrefixKeyEncoding::seekWithOrder(
+    std::string_view targetValue,
+    bool inclusive,
+    KeyOrder keyOrder) const {
+  auto& scratch = scanScratch();
+  const auto restart = seekRestart(targetValue, keyOrder, scratch);
+  const char* pos = restartPosition(restart);
+  uint32_t row = restart * restartInterval_;
   scratch.clear();
 
   if (inclusive) {
@@ -437,6 +457,36 @@ std::optional<uint32_t> PrefixKeyEncoding::seekWithOrder(
   }
 
   return std::nullopt;
+}
+
+template <typename KeyOrder>
+RowRange PrefixKeyEncoding::seekWithOrder(
+    std::string_view targetValue,
+    KeyOrder keyOrder) const {
+  auto& scratch = scanScratch();
+  const auto restart = seekRestart(targetValue, keyOrder, scratch);
+  const char* pos = restartPosition(restart);
+  uint32_t row = restart * restartInterval_;
+  scratch.clear();
+
+  int comparison{-1};
+  while (row < rowCount_ && comparison < 0) {
+    comparison = keyOrder.compare(
+        decodeEntryAt(pos, dataEnd_, row, scratch), targetValue);
+  }
+  if (comparison != 0) {
+    return RowRange{};
+  }
+
+  // The rows of the target continue from 'startRow' to the first row past it.
+  const uint32_t startRow = row - 1;
+  while (row < rowCount_) {
+    if (keyOrder.compare(
+            decodeEntryAt(pos, dataEnd_, row, scratch), targetValue) > 0) {
+      return RowRange(startRow, row - 1);
+    }
+  }
+  return RowRange(startRow, rowCount_);
 }
 
 std::unique_ptr<KeyCursor> PrefixKeyEncoding::cursor(uint32_t startRow) const {

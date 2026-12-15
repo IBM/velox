@@ -348,6 +348,22 @@ TEST_P(KeyEncodingTest, seekWithKeyComparator) {
       }
     }
   }
+
+  for (const auto& target : targets) {
+    SCOPED_TRACE(folly::hexlify(target));
+    const auto [first, last] =
+        std::equal_range(keys.begin(), keys.end(), target, less);
+    const auto rows = keyEncoding->seek(target);
+    if (first == last) {
+      EXPECT_TRUE(rows.empty());
+    } else {
+      EXPECT_EQ(
+          rows,
+          RowRange(
+              static_cast<uint32_t>(first - keys.begin()),
+              static_cast<uint32_t>(last - keys.begin())));
+    }
+  }
 }
 
 TEST_P(KeyEncodingTest, seekBeforeAll) {
@@ -396,6 +412,22 @@ TEST_P(KeyEncodingTest, seekWithDuplicateValues) {
 
   result = keyEncoding->seek("ddd", /*inclusive=*/false);
   EXPECT_FALSE(result.has_value());
+}
+
+// The rows of a key can span Prefix restart intervals of 16. A missing key has
+// no rows.
+TEST_P(KeyEncodingTest, seekRowsOfKey) {
+  std::vector<std::string_view> values{"bbb"};
+  values.insert(values.end(), 40, "ccc");
+  values.insert(values.end(), 2, "eee");
+  auto keyEncoding = createKeyEncoding(values);
+
+  EXPECT_TRUE(keyEncoding->seek("aaa").empty());
+  EXPECT_EQ(keyEncoding->seek("bbb"), RowRange(0, 1));
+  EXPECT_EQ(keyEncoding->seek("ccc"), RowRange(1, 41));
+  EXPECT_TRUE(keyEncoding->seek("ddd").empty());
+  EXPECT_EQ(keyEncoding->seek("eee"), RowRange(41, 43));
+  EXPECT_TRUE(keyEncoding->seek("fff").empty());
 }
 
 TEST_P(KeyEncodingTest, fuzzerSeek) {

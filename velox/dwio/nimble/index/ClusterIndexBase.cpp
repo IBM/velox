@@ -601,6 +601,31 @@ IndexLookup::LookupResult ClusterIndexBase::lookup(
     const std::optional<KeyChunk>& keyChunk,
     SeekChunk* lowerBoundChunk) const {
   validateLookupRequest(request);
+  if (request.mode() == LookupRequest::Mode::PointLookup) {
+    std::vector<RowRange> keyRows(request.size());
+    for (uint32_t i = 0; i < request.size(); ++i) {
+      const auto encodedKey = request.pointKey(i);
+      const auto partitionId = lookupPartition(encodedKey);
+      if (!partitionId.has_value()) {
+        continue;
+      }
+      const auto* partition = loadPartition(partitionId.value());
+      const auto chunkLocation = lookupChunk(partition, encodedKey);
+      const auto chunk =
+          getDecodedChunk(partition, chunkLocation, keyChunk).data;
+      const auto rowsInChunk = chunk->reader->seek(encodedKey);
+      if (rowsInChunk.empty()) {
+        continue;
+      }
+      const auto chunkStartRow =
+          partitionRows_.at(partitionId.value()) + chunkLocation.rowOffset;
+      keyRows[i] = RowRange(
+          chunkStartRow + rowsInChunk.startRow,
+          chunkStartRow + rowsInChunk.endRow);
+    }
+    return buildLookupResult(request, keyRows);
+  }
+
   std::vector<PartitionLookup> partitionLookups;
   std::vector<RowRange> partitionRowRanges;
   lookupPartitions(request, partitionLookups, partitionRowRanges);

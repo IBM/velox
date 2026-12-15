@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/RowRange.h"
 #include "velox/dwio/nimble/index/KeyComparator.h"
 #include "velox/dwio/nimble/index/KeyCursor.h"
 
@@ -72,6 +73,12 @@ class KeyEncoding {
   virtual std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const = 0;
 
+  /// Returns the rows whose key equals 'value', or an empty range when no row
+  /// has it. Finds both ends of the rows with one search, where
+  /// seek(value, /*inclusive=*/true) and seek(value, /*inclusive=*/false)
+  /// search twice.
+  virtual RowRange seek(std::string_view value) const = 0;
+
   /// Returns the key at the given row index.
   virtual std::string get(uint32_t row) const = 0;
 
@@ -101,6 +108,8 @@ class TrivialKeyEncoding final : public KeyEncoding {
 
   std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const override;
+
+  RowRange seek(std::string_view value) const override;
 
   std::string get(uint32_t row) const override;
 
@@ -135,6 +144,10 @@ class PrefixKeyEncoding final : public KeyEncoding {
   std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const override;
 
+  /// Searches the restart points once, then decodes keys from there through
+  /// the first key past 'value', so the cost grows with the run of 'value'.
+  RowRange seek(std::string_view value) const override;
+
   std::string get(uint32_t row) const override;
 
   std::vector<std::string> materialize(uint32_t startRow, uint32_t count)
@@ -163,12 +176,27 @@ class PrefixKeyEncoding final : public KeyEncoding {
       uint32_t& row,
       KeyScratch& scratch);
 
-  // Implements seek() under 'keyOrder', a key order from withKeyOrder().
+  // Returns the restart point to decode from to reach the first key not below
+  // 'targetValue' under 'keyOrder', a key order from withKeyOrder(): the one
+  // before the first restart point whose key is not below it, or the first
+  // restart point. Decodes the keys of restart points into 'scratch'.
+  template <typename KeyOrder>
+  uint32_t seekRestart(
+      std::string_view targetValue,
+      KeyOrder keyOrder,
+      KeyScratch& scratch) const;
+
+  // Implements seek(value, inclusive) under 'keyOrder', a key order from
+  // withKeyOrder().
   template <typename KeyOrder>
   std::optional<uint32_t> seekWithOrder(
       std::string_view targetValue,
       bool inclusive,
       KeyOrder keyOrder) const;
+
+  // Implements seek(value) under 'keyOrder', a key order from withKeyOrder().
+  template <typename KeyOrder>
+  RowRange seekWithOrder(std::string_view targetValue, KeyOrder keyOrder) const;
 
   uint32_t restartOffset(uint32_t restartIndex) const;
 

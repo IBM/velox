@@ -57,9 +57,10 @@ class StreamSlicer;
 
 using Subfield = velox::common::Subfield;
 
-/// Projects columns for a batch of range lookups with already-encoded keys,
-/// using the Nimble cluster index to read the matching stripe rows. Single-key
-/// point lookups are available through lookup(encodedKey). Results can be
+/// Projects columns for a batch of point lookups or range scans with
+/// already-encoded keys, using the Nimble cluster index to read the matching
+/// stripe rows. Point lookups require a cluster index written with
+/// noDuplicateKey, so each key is on at most one row. Results can be
 /// serialized for transport, decoded into a Velox vector, or supplied as
 /// stripe streams to iterators.
 ///
@@ -133,9 +134,10 @@ class NimbleIndexProjector {
   /// streams it read, and resolves only the bounds in those streams: a request
   /// that the limits keep the projection from reaching gets its lowerKey back
   /// as its resume key, even when it matches no row. Without a co-load, the
-  /// projector reads the key chunks before the stripe streams. Row windows and
-  /// derived lookup requests use the index lookup before loading stripes, so
-  /// their constraints are applied before stripe planning.
+  /// projector reads the key chunks before the stripe streams, as it does for
+  /// point lookups. Row windows and derived lookup requests use the index
+  /// lookup before loading stripes, so their constraints are applied before
+  /// stripe planning.
   ///
   /// co_projectRows() returns each top-level FlatMap column of the projection
   /// that `readFlatMapFieldAsStruct` names as a struct instead of a map. A
@@ -201,8 +203,9 @@ class NimbleIndexProjector {
     /// When set, every request whose results were cut short by a limit
     /// (maxRows, maxBytes, or maxRowsPerRequest) is given a resume key so the
     /// caller can continue from where the request stopped (use the resume key
-    /// as the new lowerKey with the original upperKey). When unset, no resume
-    /// keys are produced even if a limit truncated the results.
+    /// as the new lowerKey with the original upperKey). The resume key of a
+    /// point lookup is its key, as it has at most one row. When unset, no
+    /// resume keys are produced even if a limit truncated the results.
     bool needResumeKey{false};
     /// Caps the summed StripeGroupDescriptor::metadataSize of the stripe groups
     /// that one metadata load returns while planning which stripes to read. A
@@ -297,9 +300,9 @@ class NimbleIndexProjector {
     std::vector<RowProjectionResponse> responses;
   };
 
-  /// Projects the requested columns for the given batch of index lookups.
-  /// Returns one SerializedResponse per lookup position, in order. Processes
-  /// all relevant stripes internally. 'request' must be a range scan.
+  /// Projects the requested columns for the given batch of index lookups, point
+  /// lookups or range scans. Returns one SerializedResponse per lookup
+  /// position, in order. Processes all relevant stripes internally.
   SerializedResult projectStreams(
       const index::IndexLookup::LookupRequest& request,
       const Options& options);
@@ -307,9 +310,10 @@ class NimbleIndexProjector {
   /// Projects rows directly into a Velox vector. Flat scalar projections use
   /// random-access EncodingView reads when supported. Nested projections use
   /// the general FieldReader path without serializing an intermediate kTablet
-  /// payload. 'request' must be a range scan. The request and options must
-  /// remain alive until the returned task completes. Returns the FlatMap
-  /// columns that create() names in `readFlatMapFieldAsStruct` as structs.
+  /// payload. 'request' holds point lookups or range scans. The request and
+  /// options must remain alive until the returned task completes. Returns the
+  /// FlatMap columns that create() names in `readFlatMapFieldAsStruct` as
+  /// structs.
   folly::coro::Task<RowProjectionResult> co_projectRows(
       const index::IndexLookup::LookupRequest& request,
       const Options& options);

@@ -73,6 +73,10 @@ class TrieKeyReader final : public KeyReader {
   std::optional<uint32_t> seek(std::string_view value, bool inclusive)
       const override;
 
+  /// Returns the run of 'value' from the one search that seek(value, inclusive)
+  /// makes, which finds both ends of the run.
+  RowRange seek(std::string_view value) const override;
+
   std::string get(uint32_t row) const override;
 
   /// Appends the keys of the 'numRows' rows from 'startRow' to 'keys', and

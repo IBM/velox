@@ -69,6 +69,7 @@ ClusterIndexWriterBase::ClusterIndexWriterBase(
       keyColumnIndices_{getKeyColumnIndices({columns_}, inputType)},
       maxRowsPerKeyChunk_{options.maxRowsPerKeyChunk},
       keyCompressionParams_{.type = options.keyChunkCompressionType},
+      noDuplicateKey_{options.noDuplicateKey},
       keyStreamLayout_{options.keyStreamLayout},
       keyStreamId_{options.keyStreamId},
       keyChunkBuilder_{std::move(keyChunkBuilder)} {
@@ -304,7 +305,8 @@ std::optional<IndexDescriptor> ClusterIndexWriterBase::close(
               stripeLayout ? serialization::KeyStreamLayout_Stripe
                            : serialization::KeyStreamLayout_Partition),
           keyStreamId_.value_or(0),
-          stripeLayout ? partitionsVector : noSections));
+          stripeLayout ? partitionsVector : noSections,
+          noDuplicateKey_));
 
   return IndexDescriptor{
       .family = IndexFamily::Cluster,

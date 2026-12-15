@@ -8426,6 +8426,48 @@ TEST_P(WriterIndexTest, keyStreamLayout) {
   }
 }
 
+// The index root records noDuplicateKey only when the writer rejected duplicate
+// keys, which it does only when it also enforces key order.
+TEST_P(WriterIndexTest, noDuplicateKey) {
+  const auto type = velox::ROW("key_col", velox::BIGINT());
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto batch = vectorMaker.rowVector(
+      {"key_col"}, {vectorMaker.flatVector<int64_t>({1, 2, 3})});
+  for (const auto& [enforceKeyOrder, noDuplicateKey, expected] :
+       std::vector<std::tuple<bool, bool, bool>>{
+           {true, true, true},
+           {true, false, false},
+           {false, true, false},
+       }) {
+    SCOPED_TRACE(
+        fmt::format(
+            "enforceKeyOrder={} noDuplicateKey={}",
+            enforceKeyOrder,
+            noDuplicateKey));
+    std::string file;
+    nimble::Writer writer(
+        type,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        createWriterOptions(
+            nimble::index::ClusterIndexConfigBuilder{}
+                .withKeyColumns({"key_col"})
+                .withEnforceKeyOrder(enforceKeyOrder)
+                .withNoDuplicateKey(noDuplicateKey)
+                .build()));
+    writer.write(batch);
+    writer.close();
+
+    const auto tablet = nimble::TabletReader::create(
+        std::make_shared<velox::InMemoryReadFile>(file),
+        leafPool_.get(),
+        makeTestTabletOptions(leafPool_.get()));
+    const auto* index = tablet->clusterIndex();
+    ASSERT_NE(index, nullptr);
+    EXPECT_EQ(index->noDuplicateKey(), expected);
+  }
+}
+
 // A trie cluster index reads the same keys and finds the same rows
 // whether it stores its key chunks in stripes or after them.
 TEST_F(WriterTest, trieClusterIndexStripeKeyStreams) {
