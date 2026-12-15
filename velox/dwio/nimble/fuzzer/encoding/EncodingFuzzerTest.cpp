@@ -456,6 +456,10 @@ TEST(FsstFuzzerTest, correctness) {
         FLAGS_fuzzer_max_rows,
         FLAGS_fuzzer_seed,
         FLAGS_fuzzer_compression,
+        /*minDistinctValues=*/1,
+        /*maxDistinctValues=*/std::numeric_limits<uint32_t>::max(),
+        /*largeInputRows=*/0,
+        /*realNestedSelection=*/false,
         options);
     fuzzer.run();
   }
@@ -512,10 +516,10 @@ TEST(FsstFuzzerTest, corruptedDecodedLengths) {
         FLAGS_fuzzer_seed,
         FLAGS_fuzzer_iterations,
         FLAGS_fuzzer_max_rows,
-        options,
         [&](std::string_view encoded, uint32_t numRows) {
           return readFsstEncodingTwice(*pool, encoded, numRows, options);
-        });
+        },
+        options);
   }
 }
 
@@ -531,10 +535,10 @@ TEST(FsstFuzzerTest, corruptedCompressedLengths) {
         FLAGS_fuzzer_seed,
         FLAGS_fuzzer_iterations,
         FLAGS_fuzzer_max_rows,
-        options,
         [&](std::string_view encoded, uint32_t numRows) {
           return readFsstEncodingTwice(*pool, encoded, numRows, options);
-        });
+        },
+        options);
   }
 }
 
@@ -559,7 +563,6 @@ TYPED_TEST(HuffmanFuzzerTest, correctness) {
       FLAGS_fuzzer_max_rows,
       FLAGS_fuzzer_seed,
       FLAGS_fuzzer_compression,
-      {},
       /*minDistinctValues=*/2,
       /*maxDistinctValues=*/HuffmanEncoding<int8_t>::kMaxSymbols);
   fuzzer.run();
@@ -648,7 +651,12 @@ class TopLevelEncodingSelectionPolicy
       const Encoding::Options& options) override {
     const auto estimatedSize =
         nimble::detail::EncodingSizeEstimation<T>::estimateSize(
-            *this, encodingType_, values, statistics, options);
+            *this,
+            encodingType_,
+            values,
+            statistics,
+            /*nestedEncodingReadFactors=*/{},
+            options);
     if (!estimatedSize.has_value()) {
       NIMBLE_INCOMPATIBLE_ENCODING(
           "Values do not fit encoding {}.", toString(encodingType_));
@@ -1032,7 +1040,6 @@ TYPED_TEST(SubIntSplitFuzzerTest, correctness) {
       maxRows,
       FLAGS_fuzzer_seed,
       /*testCompression=*/false,
-      /*options=*/{},
       /*minDistinctValues=*/1,
       /*maxDistinctValues=*/std::numeric_limits<uint32_t>::max(),
       /*largeInputRows=*/65537u,
@@ -1051,11 +1058,11 @@ TYPED_TEST(SubIntSplitFuzzerTest, compressionAndRowCountFormats) {
         /*maxRows=*/128,
         /*seed=*/0x51'51,
         /*testCompression=*/true,
-        options,
         /*minDistinctValues=*/1,
         /*maxDistinctValues=*/std::numeric_limits<uint32_t>::max(),
         /*largeInputRows=*/0,
-        /*realNestedSelection=*/true);
+        /*realNestedSelection=*/true,
+        options);
     fuzzer.run();
   }
 }

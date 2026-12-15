@@ -80,8 +80,8 @@ UncompressedData uncompressIfNeeded(
 template <typename T>
 Vector<T> makeScratchVector(
     velox::memory::MemoryPool& pool,
-    const Encoding::Options& options,
-    uint64_t capacity) {
+    uint64_t capacity,
+    const Encoding::Options& options) {
   if (auto* bufferPool = options.bufferPool) {
     if (auto buffer = bufferPool->get(capacity * sizeof(T))) {
       return Vector<T>{std::move(buffer)};
@@ -288,7 +288,7 @@ std::string_view TrivialEncoding<std::string_view>::slice(
       EncodingFactory::slice(payload.lengths, offset, length, buffer, options);
   const auto rowEnd = offset + length;
   auto materializedLengths =
-      makeScratchVector<uint32_t>(buffer.getMemoryPool(), options, rowEnd);
+      makeScratchVector<uint32_t>(buffer.getMemoryPool(), rowEnd, options);
   materializedLengths.resize(rowEnd);
   auto lengthsEncoding = EncodingFactory{options}.create(
       buffer.getMemoryPool(),

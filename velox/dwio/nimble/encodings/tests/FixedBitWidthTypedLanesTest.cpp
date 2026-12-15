@@ -1432,7 +1432,7 @@ void checkNestedEstimates(
     SCOPED_TRACE(fmt::format("option set {}", i));
     const auto& options = optionSets[i];
     const auto estimate = detail::EncodingSizeEstimation<T>::estimateSize(
-        encodingType, values.size(), statistics, options, nested);
+        encodingType, values.size(), statistics, nested, options);
     ASSERT_TRUE(estimate.has_value());
     estimates[i] = *estimate;
 
@@ -1488,8 +1488,8 @@ TEST(FixedBitWidthTypedLanesTest, exactBitsWideWindowsSelectTrivialUnderLanes) {
   uncompressedOptions.compressionType = CompressionType::Uncompressed;
   const auto selected = [&](auto tag,
                             uint32_t bits,
-                            const Encoding::Options& options,
-                            std::optional<CompressionOptions> compression) {
+                            std::optional<CompressionOptions> compression,
+                            const Encoding::Options& options) {
     using T = decltype(tag);
     const auto values = spreadValues<T>(4'096, bits);
     const auto encoded = encode<T>(
@@ -1505,19 +1505,19 @@ TEST(FixedBitWidthTypedLanesTest, exactBitsWideWindowsSelectTrivialUnderLanes) {
                const Encoding::Options&, std::optional<CompressionOptions>)>>>{
            {"uint32 17 bits",
             [&](const auto& options, const auto& compression) {
-              return selected(uint32_t{}, 17, options, compression);
+              return selected(uint32_t{}, 17, compression, options);
             }},
            {"uint32 19 bits",
             [&](const auto& options, const auto& compression) {
-              return selected(uint32_t{}, 19, options, compression);
+              return selected(uint32_t{}, 19, compression, options);
             }},
            {"uint64 33 bits",
             [&](const auto& options, const auto& compression) {
-              return selected(uint64_t{}, 33, options, compression);
+              return selected(uint64_t{}, 33, compression, options);
             }},
            {"uint64 39 bits",
             [&](const auto& options, const auto& compression) {
-              return selected(uint64_t{}, 39, options, compression);
+              return selected(uint64_t{}, 39, compression, options);
             }},
        }) {
     SCOPED_TRACE(name);

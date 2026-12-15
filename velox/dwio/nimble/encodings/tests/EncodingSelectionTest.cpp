@@ -141,6 +141,7 @@ void verifySizeEstimate(
       encodingTypeForEstimation,
       values,
       nimble::Statistics<T>::create(values),
+      /*nestedEncodingReadFactors=*/{},
       options);
   EXPECT_EQ(estimatedSize, expectedEstimatedSize);
 
@@ -171,7 +172,12 @@ void verifySelectedEstimate(
   EXPECT_EQ(selection.encodingType, nimble::EncodingType::FixedBitWidth);
   const auto expectedEstimate =
       nimble::detail::EncodingSizeEstimation<T>::estimateSize(
-          policy, selection.encodingType, valueSpan, statistics, options);
+          policy,
+          selection.encodingType,
+          valueSpan,
+          statistics,
+          /*nestedEncodingReadFactors=*/{},
+          options);
   ASSERT_TRUE(expectedEstimate.has_value());
   EXPECT_EQ(selection.estimatedSize, expectedEstimate);
 }
@@ -307,7 +313,12 @@ void verifyHuffmanRejectedForFloatingPoint() {
       {{nimble::EncodingType::Huffman, 1.0}}, std::nullopt, std::nullopt};
   EXPECT_FALSE(
       nimble::detail::EncodingSizeEstimation<T>::estimateSize(
-          policy, nimble::EncodingType::Huffman, valueSpan, statistics, options)
+          policy,
+          nimble::EncodingType::Huffman,
+          valueSpan,
+          statistics,
+          /*nestedEncodingReadFactors=*/{},
+          options)
           .has_value());
 
   // With Huffman as the only candidate, selection must fall back rather than

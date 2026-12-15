@@ -253,9 +253,9 @@ std::string_view sliceSharedDictionaryTyped(
     std::string_view encoded,
     uint32_t offset,
     uint32_t length,
+    DataType dataType,
     Buffer& buffer,
-    const Encoding::Options& options,
-    DataType dataType) {
+    const Encoding::Options& options) {
   if constexpr (isSharedDictionaryType<T>()) {
     return SharedDictionaryEncoding<T>::slice(
         encoded, offset, length, buffer, options);
@@ -277,7 +277,7 @@ std::string_view sliceSharedDictionary(
       dataType,
       T,
       sliceSharedDictionaryTyped<T>(
-          encoded, offset, length, buffer, options, dataType));
+          encoded, offset, length, dataType, buffer, options));
 }
 
 std::string_view sliceFixedBitWidth(

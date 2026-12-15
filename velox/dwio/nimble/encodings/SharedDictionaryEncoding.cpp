@@ -54,9 +54,9 @@ VELOX_DEFINE_ENUM_NAME(SharedDictionaryScope, sharedDictionaryScopeNames)
 
 SharedDictionaryAlphabet::SharedDictionaryAlphabet(
     std::string_view encoded,
-    const Encoding::Options& options,
     velox::BufferPtr encodedAlphabetBuffer,
     std::shared_ptr<const void> encodedAlphabetOwner,
+    const Encoding::Options& options,
     velox::memory::MemoryPool* pool)
     : encodedAlphabetOwner_{std::move(encodedAlphabetOwner)},
       encodedAlphabetBuffer_{std::move(encodedAlphabetBuffer)},
@@ -118,9 +118,9 @@ SharedDictionaryAlphabet::create(
   auto alphabet =
       std::shared_ptr<SharedDictionaryAlphabet>{new SharedDictionaryAlphabet{
           encodedAlphabet,
-          options,
           std::move(inputStringBuffer),
           std::move(encodedAlphabetOwner),
+          options,
           pool}};
   NIMBLE_CHECK_GT(
       alphabet->entryCount(), 0, "Shared dictionary alphabet has no entries.");

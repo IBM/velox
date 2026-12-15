@@ -74,8 +74,8 @@ std::unique_ptr<Encoding> createSharedDictionaryEncoding(
     velox::memory::MemoryPool& pool,
     std::string_view data,
     const std::function<void*(uint32_t)>& stringBufferFactory,
-    const Encoding::Options& options,
-    DataType dataType) {
+    DataType dataType,
+    const Encoding::Options& options) {
   if constexpr (isSharedDictionaryType<T>()) {
     return std::make_unique<SharedDictionaryEncoding<T>>(
         pool, data, std::move(stringBufferFactory), options);
@@ -115,7 +115,7 @@ FOLLY_ALWAYS_INLINE std::unique_ptr<Encoding> createEncoding(
           dataType,
           T,
           createSharedDictionaryEncoding<T>(
-              pool, data, stringBufferFactory, options, dataType));
+              pool, data, stringBufferFactory, dataType, options));
     }
     case EncodingType::FixedBitWidth: {
       RETURN_ENCODING_BY_NUMERIC_TYPE(FixedBitWidthEncoding, dataType);

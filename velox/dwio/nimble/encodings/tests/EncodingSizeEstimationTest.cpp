@@ -109,7 +109,11 @@ class EncodingSizeEstimationTest : public ::testing::Test {
       const uint32_t numValues = static_cast<uint32_t>(data.size());
 
       auto estimated = Est::estimateSize(
-          EncodingType::SimdForBitpack, numValues, stats, defaultOptions_);
+          EncodingType::SimdForBitpack,
+          numValues,
+          stats,
+          /*nestedEncodingReadFactors=*/{},
+          defaultOptions_);
       ASSERT_TRUE(estimated.has_value());
 
       nimble::Buffer buffer{*pool_};
@@ -182,7 +186,11 @@ class EncodingSizeEstimationTest : public ::testing::Test {
 
     EXPECT_FALSE(
         Est::estimateSize(
-            EncodingType::ALP, data.size(), stats, defaultOptions_)
+            EncodingType::ALP,
+            data.size(),
+            stats,
+            /*nestedEncodingReadFactors=*/{},
+            defaultOptions_)
             .has_value());
 
     auto policy = std::make_unique<ManualEncodingSelectionPolicy<T>>(
@@ -192,7 +200,12 @@ class EncodingSizeEstimationTest : public ::testing::Test {
         std::nullopt,
         std::nullopt);
     const auto estimated = Est::estimateSize(
-        *policy, EncodingType::ALP, physicalValues, stats, defaultOptions_);
+        *policy,
+        EncodingType::ALP,
+        physicalValues,
+        stats,
+        /*nestedEncodingReadFactors=*/{},
+        defaultOptions_);
     ASSERT_TRUE(estimated.has_value());
 
     EncodingSelection<physicalType> selection{
@@ -295,7 +308,12 @@ TEST_F(EncodingSizeEstimationTest, ordinaryEncodingsKeepSizeBasedScores) {
         ManualEncodingSelectionPolicy<T> policy{
             {{encodingType, readFactor}}, std::nullopt, std::nullopt};
         const auto estimatedSize = Est::estimateSize(
-            policy, encodingType, values, statistics, defaultOptions_);
+            policy,
+            encodingType,
+            values,
+            statistics,
+            /*nestedEncodingReadFactors=*/{},
+            defaultOptions_);
         ASSERT_TRUE(estimatedSize.has_value());
         const auto selected =
             policy.select(values, statistics, defaultOptions_);
@@ -344,7 +362,12 @@ TEST_F(EncodingSizeEstimationTest, numericConstant) {
   ManualEncodingSelectionPolicy<uint32_t> policy{
       {{EncodingType::Constant, 1}}, std::nullopt, std::nullopt};
   auto size = Est::estimateSize(
-      policy, EncodingType::Constant, data, stats, defaultOptions_);
+      policy,
+      EncodingType::Constant,
+      data,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_GT(size.value(), 0);
   EXPECT_LT(size.value(), 100 * sizeof(uint32_t));
@@ -356,8 +379,12 @@ TEST_F(EncodingSizeEstimationTest, numericConstantNonConstantData) {
   std::vector<uint32_t> data = {1, 2, 3};
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto size =
-      Est::estimateSize(EncodingType::Constant, 3, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::Constant,
+      3,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   EXPECT_FALSE(size.has_value());
 }
 
@@ -375,7 +402,11 @@ TEST_F(EncodingSizeEstimationTest, constantProjectionUsesTargetRowPrefix) {
           {{EncodingType::Constant, kCostFactor}}, std::nullopt, std::nullopt};
       const auto countSize =
           detail::EncodingSizeEstimation<uint32_t>::estimateSize(
-              EncodingType::Constant, numValues, statistics, options);
+              EncodingType::Constant,
+              numValues,
+              statistics,
+              /*nestedEncodingReadFactors=*/{},
+              options);
       ASSERT_TRUE(countSize.has_value());
       const uint64_t expectedSize =
           EncodingPrefix::serializedSize(numValues, useVarintRowCount) +
@@ -415,8 +446,12 @@ TEST_F(EncodingSizeEstimationTest, numericTrivial) {
   std::vector<uint32_t> data = {1, 2, 3, 4, 5};
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto size =
-      Est::estimateSize(EncodingType::Trivial, 5, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::Trivial,
+      5,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_GE(size.value(), 5 * sizeof(uint32_t));
 }
@@ -427,8 +462,12 @@ TEST_F(EncodingSizeEstimationTest, numericFixedBitWidth) {
   std::vector<uint32_t> data = {100, 101, 102, 103, 104};
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto size =
-      Est::estimateSize(EncodingType::FixedBitWidth, 5, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::FixedBitWidth,
+      5,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_LT(size.value(), 5 * sizeof(uint32_t));
 }
@@ -448,11 +487,23 @@ TEST_F(EncodingSizeEstimationTest, mainlyConstantOverPricedForDenseData) {
 
   const size_t uncommonCount = 700;
   const auto mc = Est::estimateSize(
-      EncodingType::MainlyConstant, data.size(), stats, defaultOptions_);
+      EncodingType::MainlyConstant,
+      data.size(),
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   const auto fixedBitWidth = Est::estimateSize(
-      EncodingType::FixedBitWidth, uncommonCount, stats, defaultOptions_);
+      EncodingType::FixedBitWidth,
+      uncommonCount,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   const auto trivial = Est::estimateSize(
-      EncodingType::Trivial, uncommonCount, stats, defaultOptions_);
+      EncodingType::Trivial,
+      uncommonCount,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
 
   ASSERT_TRUE(mc.has_value());
   ASSERT_TRUE(fixedBitWidth.has_value());
@@ -471,7 +522,11 @@ TEST_F(EncodingSizeEstimationTest, fixedBitWidthEstimateUsesExactBits) {
   options.fixedBitWidthUseExactBits = true;
 
   const auto size = Est::estimateSize(
-      EncodingType::FixedBitWidth, data.size(), stats, options);
+      EncodingType::FixedBitWidth,
+      data.size(),
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      options);
 
   ASSERT_TRUE(size.has_value());
   EXPECT_EQ(
@@ -513,6 +568,7 @@ TEST_F(EncodingSizeEstimationTest, floatingContainersUsePhysicalEstimates) {
               encodingType,
               physicalValues,
               stats,
+              /*nestedEncodingReadFactors=*/{},
               defaultOptions_);
       const auto physicalEstimate =
           detail::EncodingSizeEstimation<physicalType>::estimateSize(
@@ -520,6 +576,7 @@ TEST_F(EncodingSizeEstimationTest, floatingContainersUsePhysicalEstimates) {
               encodingType,
               physicalValues,
               stats,
+              /*nestedEncodingReadFactors=*/{},
               defaultOptions_);
       ASSERT_TRUE(logicalEstimate.has_value());
       EXPECT_EQ(logicalEstimate, physicalEstimate);
@@ -536,8 +593,12 @@ TEST_F(EncodingSizeEstimationTest, numericDictionary) {
   std::vector<uint32_t> data = {1, 2, 1, 2, 1, 2, 1, 2, 1, 2};
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto size =
-      Est::estimateSize(EncodingType::Dictionary, 10, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::Dictionary,
+      10,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_GT(size.value(), 0);
 }
@@ -585,7 +646,11 @@ TEST_F(EncodingSizeEstimationTest, numericMainlyConstant) {
   auto stats = Statistics<uint32_t>::create(data);
 
   auto size = Est::estimateSize(
-      EncodingType::MainlyConstant, 100, stats, defaultOptions_);
+      EncodingType::MainlyConstant,
+      100,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_LT(size.value(), 100 * sizeof(uint32_t));
 }
@@ -700,7 +765,12 @@ TEST_F(EncodingSizeEstimationTest, numericRle) {
   }
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto size = Est::estimateSize(EncodingType::RLE, 100, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::RLE,
+      100,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_LT(size.value(), 100 * sizeof(uint32_t));
 }
@@ -711,8 +781,12 @@ TEST_F(EncodingSizeEstimationTest, numericVarint32) {
   std::vector<uint32_t> data = {0, 1, 127, 128, 255, 256, 1000};
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto size =
-      Est::estimateSize(EncodingType::Varint, 7, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::Varint,
+      7,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_GT(size.value(), 0);
 }
@@ -723,8 +797,12 @@ TEST_F(EncodingSizeEstimationTest, numericVarint64) {
   std::vector<uint64_t> data = {0, 1, 127, 128, 16384, 1000000};
   auto stats = Statistics<uint64_t>::create(data);
 
-  auto size =
-      Est::estimateSize(EncodingType::Varint, 6, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::Varint,
+      6,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
   EXPECT_GT(size.value(), 0);
 }
@@ -735,8 +813,12 @@ TEST_F(EncodingSizeEstimationTest, numericUnsupportedEncoding) {
   std::vector<uint32_t> data = {1, 2, 3};
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto size =
-      Est::estimateSize(EncodingType::SparseBool, 3, stats, defaultOptions_);
+  auto size = Est::estimateSize(
+      EncodingType::SparseBool,
+      3,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   EXPECT_FALSE(size.has_value());
 }
 
@@ -747,7 +829,11 @@ TEST_F(EncodingSizeEstimationTest, numericEstimateSizeDispatches) {
   auto stats = Statistics<uint32_t>::create(data);
 
   auto size = Est::estimateSize(
-      EncodingType::Trivial, data.size(), stats, defaultOptions_);
+      EncodingType::Trivial,
+      data.size(),
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(size.has_value());
 
   ManualEncodingSelectionPolicy<uint32_t> policy{
@@ -757,6 +843,7 @@ TEST_F(EncodingSizeEstimationTest, numericEstimateSizeDispatches) {
       EncodingType::Trivial,
       std::span<const uint32_t>{data},
       stats,
+      /*nestedEncodingReadFactors=*/{},
       defaultOptions_);
   EXPECT_EQ(sizeFromValues, size);
 }
@@ -1026,10 +1113,18 @@ TEST_F(EncodingSizeEstimationTest, trivialSmallerThanDictionaryForUnique) {
   }
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto trivialSize =
-      Est::estimateSize(EncodingType::Trivial, 100, stats, defaultOptions_);
-  auto dictSize =
-      Est::estimateSize(EncodingType::Dictionary, 100, stats, defaultOptions_);
+  auto trivialSize = Est::estimateSize(
+      EncodingType::Trivial,
+      100,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
+  auto dictSize = Est::estimateSize(
+      EncodingType::Dictionary,
+      100,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
 
   ASSERT_TRUE(trivialSize.has_value());
   ASSERT_TRUE(dictSize.has_value());
@@ -1045,10 +1140,18 @@ TEST_F(EncodingSizeEstimationTest, dictionarySmallerForHighRepetition) {
   }
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto trivialSize =
-      Est::estimateSize(EncodingType::Trivial, 1000, stats, defaultOptions_);
-  auto dictSize =
-      Est::estimateSize(EncodingType::Dictionary, 1000, stats, defaultOptions_);
+  auto trivialSize = Est::estimateSize(
+      EncodingType::Trivial,
+      1000,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
+  auto dictSize = Est::estimateSize(
+      EncodingType::Dictionary,
+      1000,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
 
   ASSERT_TRUE(trivialSize.has_value());
   ASSERT_TRUE(dictSize.has_value());
@@ -1064,9 +1167,18 @@ TEST_F(EncodingSizeEstimationTest, constantSmallestForConstantData) {
   ManualEncodingSelectionPolicy<uint32_t> policy{
       {{EncodingType::Constant, 1}}, std::nullopt, std::nullopt};
   auto constantSize = Est::estimateSize(
-      policy, EncodingType::Constant, data, stats, defaultOptions_);
-  auto trivialSize =
-      Est::estimateSize(EncodingType::Trivial, 1000, stats, defaultOptions_);
+      policy,
+      EncodingType::Constant,
+      data,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
+  auto trivialSize = Est::estimateSize(
+      EncodingType::Trivial,
+      1000,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
 
   ASSERT_TRUE(constantSize.has_value());
   ASSERT_TRUE(trivialSize.has_value());
@@ -1085,10 +1197,18 @@ TEST_F(EncodingSizeEstimationTest, rleSmallForLongRuns) {
   }
   auto stats = Statistics<uint32_t>::create(data);
 
-  auto rleSize =
-      Est::estimateSize(EncodingType::RLE, 1000, stats, defaultOptions_);
-  auto trivialSize =
-      Est::estimateSize(EncodingType::Trivial, 1000, stats, defaultOptions_);
+  auto rleSize = Est::estimateSize(
+      EncodingType::RLE,
+      1000,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
+  auto trivialSize = Est::estimateSize(
+      EncodingType::Trivial,
+      1000,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
 
   ASSERT_TRUE(rleSize.has_value());
   ASSERT_TRUE(trivialSize.has_value());
@@ -1105,9 +1225,17 @@ TEST_F(EncodingSizeEstimationTest, fbwSmallForNarrowRange) {
   auto stats = Statistics<uint32_t>::create(data);
 
   auto fbwSize = Est::estimateSize(
-      EncodingType::FixedBitWidth, 1000, stats, defaultOptions_);
-  auto trivialSize =
-      Est::estimateSize(EncodingType::Trivial, 1000, stats, defaultOptions_);
+      EncodingType::FixedBitWidth,
+      1000,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
+  auto trivialSize = Est::estimateSize(
+      EncodingType::Trivial,
+      1000,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
 
   ASSERT_TRUE(fbwSize.has_value());
   ASSERT_TRUE(trivialSize.has_value());
@@ -1124,20 +1252,44 @@ TEST_F(EncodingSizeEstimationTest, uint64AllEncodings) {
   auto stats = Statistics<uint64_t>::create(data);
 
   ASSERT_TRUE(
-      Est::estimateSize(EncodingType::Trivial, 100, stats, defaultOptions_)
+      Est::estimateSize(
+          EncodingType::Trivial,
+          100,
+          stats,
+          /*nestedEncodingReadFactors=*/{},
+          defaultOptions_)
           .has_value());
   ASSERT_TRUE(
       Est::estimateSize(
-          EncodingType::FixedBitWidth, 100, stats, defaultOptions_)
+          EncodingType::FixedBitWidth,
+          100,
+          stats,
+          /*nestedEncodingReadFactors=*/{},
+          defaultOptions_)
           .has_value());
   ASSERT_TRUE(
-      Est::estimateSize(EncodingType::Dictionary, 100, stats, defaultOptions_)
+      Est::estimateSize(
+          EncodingType::Dictionary,
+          100,
+          stats,
+          /*nestedEncodingReadFactors=*/{},
+          defaultOptions_)
           .has_value());
   ASSERT_TRUE(
-      Est::estimateSize(EncodingType::RLE, 100, stats, defaultOptions_)
+      Est::estimateSize(
+          EncodingType::RLE,
+          100,
+          stats,
+          /*nestedEncodingReadFactors=*/{},
+          defaultOptions_)
           .has_value());
   ASSERT_TRUE(
-      Est::estimateSize(EncodingType::Varint, 100, stats, defaultOptions_)
+      Est::estimateSize(
+          EncodingType::Varint,
+          100,
+          stats,
+          /*nestedEncodingReadFactors=*/{},
+          defaultOptions_)
           .has_value());
 }
 
@@ -1155,8 +1307,12 @@ TEST_F(EncodingSizeEstimationTest, pforEstimateVsActualSize) {
   auto stats = Statistics<uint32_t>::create(data);
   const uint32_t numValues = static_cast<uint32_t>(data.size());
 
-  auto estimated =
-      Est::estimateSize(EncodingType::PFOR, numValues, stats, defaultOptions_);
+  auto estimated = Est::estimateSize(
+      EncodingType::PFOR,
+      numValues,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(estimated.has_value());
 
   // Actually encode and measure real size.
@@ -1187,6 +1343,7 @@ TEST_F(EncodingSizeEstimationTest, pforEstimateWithoutExceptions) {
         EncodingType::PFOR,
         static_cast<uint32_t>(data.size()),
         stats,
+        /*nestedEncodingReadFactors=*/{},
         Encoding::Options{});
     ASSERT_TRUE(estimated.has_value());
 
@@ -1405,7 +1562,11 @@ TEST_F(
   auto stats = Statistics<uint32_t>::create(data);
 
   auto estimate = Est::estimateSize(
-      EncodingType::BlockBitPacking, 2048, stats, defaultOptions_);
+      EncodingType::BlockBitPacking,
+      2048,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(estimate.has_value());
   EXPECT_GT(estimate.value(), 0);
 
@@ -1418,8 +1579,12 @@ TEST_F(
   // Verify options.blockBitPackingBlockSize is threaded through.
   Encoding::Options options;
   options.blockBitPackingBlockSize = 512;
-  auto estimateSmallBlock =
-      Est::estimateSize(EncodingType::BlockBitPacking, 2048, stats, options);
+  auto estimateSmallBlock = Est::estimateSize(
+      EncodingType::BlockBitPacking,
+      2048,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      options);
   ASSERT_TRUE(estimateSmallBlock.has_value());
   EXPECT_NE(estimateSmallBlock.value(), estimate.value());
 }
@@ -1437,7 +1602,11 @@ TEST_F(
   auto stats = Statistics<uint32_t>::create(data);
 
   const auto estimate = Est::estimateSize(
-      EncodingType::BlockBitPackingV2, 2048, stats, defaultOptions_);
+      EncodingType::BlockBitPackingV2,
+      2048,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      defaultOptions_);
   ASSERT_TRUE(estimate.has_value());
   EXPECT_EQ(
       estimate.value(),
@@ -1445,8 +1614,12 @@ TEST_F(
 
   Encoding::Options options;
   options.blockBitPackingBlockSize = 512;
-  const auto estimateSmallBlock =
-      Est::estimateSize(EncodingType::BlockBitPackingV2, 2048, stats, options);
+  const auto estimateSmallBlock = Est::estimateSize(
+      EncodingType::BlockBitPackingV2,
+      2048,
+      stats,
+      /*nestedEncodingReadFactors=*/{},
+      options);
   ASSERT_TRUE(estimateSmallBlock.has_value());
   EXPECT_EQ(
       estimateSmallBlock.value(),
@@ -1508,6 +1681,7 @@ TEST_F(
           EncodingType::BlockBitPacking,
           static_cast<size_t>(overLimit.size()),
           overLimitStats,
+          /*nestedEncodingReadFactors=*/{},
           options)
           .has_value());
 }

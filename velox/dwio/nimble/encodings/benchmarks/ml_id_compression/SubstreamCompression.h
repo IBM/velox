@@ -180,8 +180,8 @@ std::string_view encodeWithCompression(
     nimble::Buffer& buffer,
     const nimble::Vector<T>& values,
     CompressionType compressionType,
-    const nimble::Encoding::Options& options,
-    bool realNestedSelection) {
+    bool realNestedSelection,
+    const nimble::Encoding::Options& options) {
   using physicalType = typename nimble::TypeTraits<T>::physicalType;
 
   auto physicalValues = std::span<const physicalType>(

@@ -313,16 +313,16 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
           encodingType,
           numValues,
           statistics,
-          options,
-          nestedEncodingReadFactors);
+          nestedEncodingReadFactors,
+          options);
     } else {
       estimatedSize = Estimator::estimateSize(
           *this,
           encodingType,
           sampledValues,
           statistics,
-          options,
-          nestedEncodingReadFactors);
+          nestedEncodingReadFactors,
+          options);
     }
     // Unsupported encodings, unsuitable data, or encoding limits can prevent
     // a size estimate. Skip the candidate when no estimate is available.

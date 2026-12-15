@@ -282,6 +282,7 @@ class SharedDictionaryAlphabet {
               selection.encodingType,
               physicalValues,
               statistics,
+              /*nestedEncodingReadFactors=*/{},
               options);
     NIMBLE_USER_CHECK(
         estimate.has_value(),
@@ -377,9 +378,9 @@ class SharedDictionaryAlphabet {
  private:
   SharedDictionaryAlphabet(
       std::string_view encoded,
-      const Encoding::Options& options,
       velox::BufferPtr encodedAlphabetBuffer,
       std::shared_ptr<const void> encodedAlphabetOwner,
+      const Encoding::Options& options,
       velox::memory::MemoryPool* pool);
 
   void decodeEntries(Encoding& encoding, velox::memory::MemoryPool* pool) {

@@ -574,10 +574,10 @@ TEST(FsstViewFuzzerTest, corruptedDecodedLengths) {
       FLAGS_view_fuzzer_seed,
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      options,
       [&](std::string_view encoded, uint32_t numRows) {
         return readViewTwice(*pool, encoded, numRows, options);
-      });
+      },
+      options);
 }
 
 TEST(FsstViewFuzzerTest, corruptedCompressedLengths) {
@@ -590,10 +590,10 @@ TEST(FsstViewFuzzerTest, corruptedCompressedLengths) {
       FLAGS_view_fuzzer_seed,
       FLAGS_view_fuzzer_iterations,
       FLAGS_view_fuzzer_max_rows,
-      options,
       [&](std::string_view encoded, uint32_t numRows) {
         return readViewTwice(*pool, encoded, numRows, options);
-      });
+      },
+      options);
 }
 
 using TrivialViewTypes = ::testing::Types<

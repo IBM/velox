@@ -118,7 +118,7 @@ class DictionaryEncoding
     //   indices: one dictionary index per row, estimated as FixedBitWidth.
     const uint64_t uniqueCount = statistics.uniqueCounts().value().size();
     return kOuterEncodingSize +
-        estimateAlphabetSize(statistics, options, alphabetEncodingReadFactors) +
+        estimateAlphabetSize(statistics, alphabetEncodingReadFactors, options) +
         estimateIndicesSize(rowCount, uniqueCount, options);
   }
 
@@ -176,9 +176,9 @@ class DictionaryEncoding
   // Uses unique-value statistics so repeated input values do not skew sampling.
   static uint64_t estimateAlphabetSize(
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
       std::span<const std::pair<EncodingType, float>>
-          alphabetEncodingReadFactors) {
+          alphabetEncodingReadFactors,
+      const Encoding::Options& options) {
     const auto& uniqueCounts = statistics.uniqueCounts().value();
     const uint64_t uniqueCount = uniqueCounts.size();
     if constexpr (isStringType<physicalType>()) {

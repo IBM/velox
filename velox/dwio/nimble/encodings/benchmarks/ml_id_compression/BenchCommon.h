@@ -89,8 +89,8 @@ class NimbleBenchTarget {
   // Encode data.  Destroys any previously encoded state.
   void encode(
       const Vector<T>& data,
-      const Encoding::Options& options = {},
-      bool realNestedSelection = false) {
+      bool realNestedSelection,
+      const Encoding::Options& options) {
     Buffer buf{*pool_};
     // Not test::Encoder::encode: its policy silently redirects any compressor
     // other than Zstd, and leaves nested sub-streams on the default one. See
@@ -100,8 +100,8 @@ class NimbleBenchTarget {
             buf,
             data,
             parseCompressionType(FLAGS_mlidc_substream_compression),
-            options,
-            realNestedSelection));
+            realNestedSelection,
+            options));
     // Construct the Encoding directly from the encoded bytes rather than
     // re-encoding via createEncoding(), which would silently drop
     // realNestedSelection and produce different encoded data.
@@ -198,7 +198,7 @@ struct NimbleBenchTargetImpl
   NimbleBenchTarget<EncodingT> target;
 
   void encode(const Vector<T>& data, const Encoding::Options& opts) override {
-    target.encode(data, opts);
+    target.encode(data, /*realNestedSelection=*/false, opts);
   }
   void materializeAll(T* dst, uint32_t n) override {
     target.materializeAll(dst, n);
@@ -836,7 +836,7 @@ std::vector<EncoderEntry<T>> buildDefaultEncoders() {
           NimbleBenchTargetImpl<FrequencyPartitionEncoding<T>>>();
       Encoding::Options o = opts;
       o.frequencyPartitionIndex = static_cast<uint8_t>(idx);
-      impl->target.encode(data, o);
+      impl->target.encode(data, /*realNestedSelection=*/false, o);
       return std::unique_ptr<NimbleBenchTargetBase<T>>(std::move(impl));
     };
     encoders.push_back(std::move(entry));
@@ -853,7 +853,7 @@ std::vector<EncoderEntry<T>> buildDefaultEncoders() {
     entry.factory = [](const Vector<T>& data, const Encoding::Options& opts) {
       auto impl =
           std::make_unique<NimbleBenchTargetImpl<SubIntSplitEncoding<T>>>();
-      impl->target.encode(data, opts, /*realNestedSelection=*/true);
+      impl->target.encode(data, /*realNestedSelection=*/true, opts);
       return std::unique_ptr<NimbleBenchTargetBase<T>>(std::move(impl));
     };
     encoders.push_back(std::move(entry));

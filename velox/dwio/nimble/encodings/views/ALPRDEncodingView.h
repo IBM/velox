@@ -39,7 +39,7 @@ class ALPRDEncodingView final : public TypedEncodingView<T>,
       std::string_view data,
       velox::memory::MemoryPool* pool,
       const Encoding::Options& options)
-      : ALPRDEncodingView(data, pool, options, readMetadata(data, options)) {}
+      : ALPRDEncodingView(data, pool, readMetadata(data, options), options) {}
 
  private:
   // Requires views for the main children. Exception children use decoders so
@@ -47,8 +47,8 @@ class ALPRDEncodingView final : public TypedEncodingView<T>,
   ALPRDEncodingView(
       std::string_view data,
       velox::memory::MemoryPool* pool,
-      const Encoding::Options& options,
-      const Metadata& metadata)
+      const Metadata& metadata,
+      const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options},
         parameters_{metadata.parameters},
         exceptionPositions_{0, pool, options.bufferPool},

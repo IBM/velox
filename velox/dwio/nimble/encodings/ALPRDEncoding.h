@@ -257,7 +257,7 @@ class ALPRDEncoding final
       std::string_view data,
       std::function<void*(uint32_t)> /* stringBufferFactory */,
       const Encoding::Options& options = {})
-      : ALPRDEncoding(pool, data, options, readMetadata(data, options)) {}
+      : ALPRDEncoding(pool, data, readMetadata(data, options), options) {}
 
   void reset() final {
     codes_->reset();
@@ -607,8 +607,8 @@ class ALPRDEncoding final
   ALPRDEncoding(
       velox::memory::MemoryPool& pool,
       std::string_view data,
-      const Encoding::Options& options,
-      const Metadata& metadata)
+      const Metadata& metadata,
+      const Encoding::Options& options)
       : TypedEncoding<T, physicalType>(pool, data, options),
         metadata_(metadata),
         exceptionPositions_(&pool),

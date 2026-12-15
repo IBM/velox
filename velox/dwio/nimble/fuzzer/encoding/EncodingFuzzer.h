@@ -579,11 +579,11 @@ class EncodingFuzzer {
       uint32_t maxRows,
       uint32_t seed,
       bool testCompression,
-      const Encoding::Options& options = {},
       uint32_t minDistinctValues = 1,
       uint32_t maxDistinctValues = std::numeric_limits<uint32_t>::max(),
       uint32_t largeInputRows = 0,
-      bool realNestedSelection = false)
+      bool realNestedSelection = false,
+      const Encoding::Options& options = {})
       : iterations_{iterations},
         maxRows_{maxRows},
         seed_{seed},

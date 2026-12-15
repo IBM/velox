@@ -70,16 +70,15 @@ struct EncodingSizeEstimation {
       const EncodingType encodingType,
       const size_t entryCount,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
-      std::span<const std::pair<EncodingType, float>>
-          nestedEncodingReadFactors = {}) {
+      std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+      const Encoding::Options& options) {
     if constexpr (isNumericType<physicalType>()) {
       return estimateNumericSize(
           encodingType,
           entryCount,
           statistics,
-          options,
-          nestedEncodingReadFactors);
+          nestedEncodingReadFactors,
+          options);
     } else if constexpr (isBoolType<physicalType>()) {
       return estimateBoolSize(encodingType, entryCount, statistics, options);
     } else if constexpr (isStringType<physicalType>()) {
@@ -96,17 +95,16 @@ struct EncodingSizeEstimation {
       const EncodingType encodingType,
       std::span<const physicalType> values,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
-      std::span<const std::pair<EncodingType, float>>
-          nestedEncodingReadFactors = {}) {
+      std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+      const Encoding::Options& options) {
     if constexpr (isNumericType<physicalType>()) {
       return estimateNumericSize(
           selectionPolicy,
           encodingType,
           values,
           statistics,
-          options,
-          nestedEncodingReadFactors);
+          nestedEncodingReadFactors,
+          options);
     } else if constexpr (isBoolType<physicalType>()) {
       return estimateBoolSize(encodingType, values, statistics, options);
     } else if constexpr (isStringType<physicalType>()) {
@@ -122,9 +120,8 @@ struct EncodingSizeEstimation {
       const EncodingType encodingType,
       const uint64_t entryCount,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
-      std::span<const std::pair<EncodingType, float>>
-          nestedEncodingReadFactors) {
+      std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+      const Encoding::Options& options) {
     switch (encodingType) {
       case EncodingType::Constant: {
         return ConstantEncoding<T>::estimateSize(
@@ -203,9 +200,8 @@ struct EncodingSizeEstimation {
       const EncodingType encodingType,
       std::span<const physicalType> values,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
-      std::span<const std::pair<EncodingType, float>>
-          nestedEncodingReadFactors) {
+      std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+      const Encoding::Options& options) {
     switch (encodingType) {
       case EncodingType::Constant: {
         return ConstantEncoding<T>::estimateSize(values, statistics, options);
@@ -271,7 +267,7 @@ struct EncodingSizeEstimation {
       case EncodingType::Reversed: {
         if constexpr (isIntegralType<T>()) {
           return ReversedEncoding<T>::estimateSize(
-              values, statistics, options, nestedEncodingReadFactors);
+              values, statistics, nestedEncodingReadFactors, options);
         } else {
           return std::nullopt;
         }
@@ -281,8 +277,8 @@ struct EncodingSizeEstimation {
             encodingType,
             values.size(),
             statistics,
-            options,
-            nestedEncodingReadFactors);
+            nestedEncodingReadFactors,
+            options);
       }
     }
   }

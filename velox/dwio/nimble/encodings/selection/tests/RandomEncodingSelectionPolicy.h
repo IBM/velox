@@ -190,13 +190,22 @@ class RandomEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
     using Estimator = detail::EncodingSizeEstimation<T>;
     if (values.size() == numValues) {
       return Estimator::estimateSize(
-          *this, encodingType, values, statistics, options);
+          *this,
+          encodingType,
+          values,
+          statistics,
+          /*nestedEncodingReadFactors=*/{},
+          options);
     }
     if (!detail::canProjectSizeEstimation<physicalType>(encodingType)) {
       return std::nullopt;
     }
     return Estimator::estimateSize(
-        encodingType, numValues, statistics, options);
+        encodingType,
+        numValues,
+        statistics,
+        /*nestedEncodingReadFactors=*/{},
+        options);
   }
 
   const uint64_t seed_;

@@ -859,6 +859,7 @@ TEST_F(SharedDictionaryEncodingTest, alphabetEstimateUsesSelectionEstimate) {
           EncodingType::FixedBitWidth,
           physicalValues,
           statistics,
+          /*nestedEncodingReadFactors=*/{},
           options);
 
   ASSERT_TRUE(expectedEstimate.has_value());
@@ -881,7 +882,12 @@ TEST_F(
       values, std::array{EncodingType::ALP}, options);
   const auto expectedEstimate =
       detail::EncodingSizeEstimation<int32_t>::estimateSize(
-          policy, EncodingType::Trivial, physicalValues, statistics, options);
+          policy,
+          EncodingType::Trivial,
+          physicalValues,
+          statistics,
+          /*nestedEncodingReadFactors=*/{},
+          options);
 
   ASSERT_TRUE(expectedEstimate.has_value());
   EXPECT_EQ(estimate, expectedEstimate.value());

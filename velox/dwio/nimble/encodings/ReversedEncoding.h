@@ -129,9 +129,8 @@ class ReversedEncoding final
   static std::optional<uint64_t> estimateSize(
       std::span<const physicalType> values,
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
-      std::span<const std::pair<EncodingType, float>>
-          nestedEncodingReadFactors);
+      std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+      const Encoding::Options& options);
 
   /// Keeps rows [offset, offset + length) by slicing the nested encoding.
   static std::string_view slice(
@@ -309,8 +308,8 @@ template <typename T>
 std::optional<uint64_t> ReversedEncoding<T>::estimateSize(
     std::span<const physicalType> values,
     const Statistics<physicalType>& statistics,
-    const Encoding::Options& options,
-    std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors) {
+    std::span<const std::pair<EncodingType, float>> nestedEncodingReadFactors,
+    const Encoding::Options& options) {
   if (values.empty()) {
     return std::nullopt;
   }

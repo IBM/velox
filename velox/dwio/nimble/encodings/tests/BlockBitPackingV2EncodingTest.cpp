@@ -102,9 +102,9 @@ class BlockBitPackingV2EncodingTest : public ::testing::Test {
   template <typename T>
   std::string_view encode(
       const std::vector<T>& values,
-      const nimble::Encoding::Options& options = {},
       nimble::CompressionType compressionType =
-          nimble::CompressionType::Uncompressed) {
+          nimble::CompressionType::Uncompressed,
+      const nimble::Encoding::Options& options = {}) {
     return nimble::test::Encoder<nimble::BlockBitPackingV2Encoding<T>>::encode(
         *buffer_, toVector(values), compressionType, options);
   }
@@ -170,7 +170,8 @@ TEST_F(BlockBitPackingV2EncodingTest, roundTripsIntegerWidths) {
       values[i] = static_cast<T>((i / 100) * 50 + i % 13);
     }
 
-    auto encoding = create(encode(values, options));
+    auto encoding =
+        create(encode(values, nimble::CompressionType::Uncompressed, options));
     EXPECT_EQ(materializeAll<T>(*encoding), values);
   };
   expectRoundTrip(uint8_t{});
@@ -202,7 +203,7 @@ TEST_F(BlockBitPackingV2EncodingTest, roundTripsBlockModes) {
   for (const auto compressionType :
        {nimble::CompressionType::Uncompressed, nimble::CompressionType::Zstd}) {
     SCOPED_TRACE(nimble::toString(compressionType));
-    auto encoding = create(encode(values, options, compressionType));
+    auto encoding = create(encode(values, compressionType, options));
     EXPECT_EQ(materializeAll<uint32_t>(*encoding), values);
   }
 }
@@ -213,7 +214,10 @@ TEST_F(BlockBitPackingV2EncodingTest, skipsAcrossBlocks) {
   for (uint32_t i = 0; i < values.size(); ++i) {
     values[i] = (i / 8) * 100 + i;
   }
-  auto encoding = create(encode(values, {.blockBitPackingBlockSize = 8}));
+  auto encoding = create(encode(
+      values,
+      nimble::CompressionType::Uncompressed,
+      {.blockBitPackingBlockSize = 8}));
 
   // Rows [5, 17) end block 0, cover block 1 and start block 2.
   encoding->skip(5);
@@ -257,7 +261,12 @@ TEST_F(BlockBitPackingV2EncodingTest, writesDocumentedLayout) {
       trivialStream<uint8_t>({kBitWidth, kBitWidth}),
       trivialStream<uint32_t>({0, static_cast<uint32_t>(firstBlock.size())}),
       firstBlock + secondBlock);
-  EXPECT_EQ(encode(values, {.blockBitPackingBlockSize = 4}), expected);
+  EXPECT_EQ(
+      encode(
+          values,
+          nimble::CompressionType::Uncompressed,
+          {.blockBitPackingBlockSize = 4}),
+      expected);
 }
 
 TEST_F(BlockBitPackingV2EncodingTest, rejectsEmptyStream) {
@@ -271,7 +280,10 @@ TEST_F(BlockBitPackingV2EncodingTest, createsFromEncodingFactory) {
   for (uint32_t i = 0; i < values.size(); ++i) {
     values[i] = 500 + i % 9;
   }
-  const auto encoded = encode(values, {.blockBitPackingBlockSize = 32});
+  const auto encoded = encode(
+      values,
+      nimble::CompressionType::Uncompressed,
+      {.blockBitPackingBlockSize = 32});
 
   auto encoding = nimble::EncodingFactory{}.create(*pool_, encoded, nullptr);
   EXPECT_EQ(encoding->encodingType(), nimble::EncodingType::BlockBitPackingV2);
@@ -335,7 +347,10 @@ TEST_F(BlockBitPackingV2EncodingTest, sliceKeepsTouchedBlocksWhole) {
     values[i] = 500 + i;
   }
   const auto sliced = slice(
-      encode(values, {.blockBitPackingBlockSize = 8}),
+      encode(
+          values,
+          nimble::CompressionType::Uncompressed,
+          {.blockBitPackingBlockSize = 8}),
       /*offset=*/3,
       /*length=*/10);
   ASSERT_EQ(
@@ -367,7 +382,10 @@ TEST_F(BlockBitPackingV2EncodingTest, slicesEveryRange) {
   for (uint32_t i = 0; i < 6; ++i) {
     values.push_back(2000 + i);
   }
-  const auto encoded = encode(values, {.blockBitPackingBlockSize = 8});
+  const auto encoded = encode(
+      values,
+      nimble::CompressionType::Uncompressed,
+      {.blockBitPackingBlockSize = 8});
 
   for (uint32_t offset = 0; offset < values.size(); ++offset) {
     for (uint32_t length = 1; offset + length <= values.size(); ++length) {
@@ -386,7 +404,7 @@ TEST_F(BlockBitPackingV2EncodingTest, sliceDecompressesSource) {
   for (uint32_t i = 0; i < values.size(); ++i) {
     values[i] = 7000 + i % 32;
   }
-  const auto encoded = encode(values, {}, nimble::CompressionType::Zstd);
+  const auto encoded = encode(values, nimble::CompressionType::Zstd);
   const auto compressionType = [](std::string_view stream) {
     return static_cast<nimble::CompressionType>(
         stream[nimble::EncodingPrefix::prefixSize(

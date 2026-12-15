@@ -251,8 +251,8 @@ inline void fuzzFsstDecodedLengths(
     uint32_t seed,
     uint32_t iterations,
     uint32_t maxRows,
-    const Encoding::Options& options,
-    const FsstDecodedLengthsReader& read) {
+    const FsstDecodedLengthsReader& read,
+    const Encoding::Options& options) {
   using detail::DecodedLengthsMutation;
   if (seed == 0) {
     seed = folly::Random::rand32();
@@ -360,8 +360,8 @@ inline void fuzzFsstCompressedLengths(
     uint32_t seed,
     uint32_t iterations,
     uint32_t maxRows,
-    const Encoding::Options& options,
-    const FsstDecodedLengthsReader& read) {
+    const FsstDecodedLengthsReader& read,
+    const Encoding::Options& options) {
   using detail::DecodedLengthsMutation;
   if (seed == 0) {
     seed = folly::Random::rand32();

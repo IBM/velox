@@ -47,8 +47,8 @@ class SentinelEncodingViewTest : public EncodingViewTest {
   std::string encode(
       const std::vector<std::optional<T>>& rows,
       T sentinel,
-      const Encoding::Options& options,
-      CompressionType compression = CompressionType::Uncompressed) {
+      CompressionType compression,
+      const Encoding::Options& options) {
     Vector<T> values{pool_.get()};
     uint32_t numNulls{0};
     for (const auto& row : rows) {
@@ -95,7 +95,7 @@ class SentinelEncodingViewTest : public EncodingViewTest {
            {CompressionType::Uncompressed, CompressionType::Zstd}) {
         SCOPED_TRACE(fmt::format("compression={}", compression));
         const Encoding::Options options{.useVarintRowCount = useVarint};
-        const auto encoded = encode(rows, sentinel, options, compression);
+        const auto encoded = encode(rows, sentinel, compression, options);
         auto view = createEncodingView(encoded, pool_.get(), options);
         ASSERT_EQ(view->encodingType(), EncodingType::Sentinel);
         ASSERT_EQ(view->dataType(), TypeTraits<T>::dataType);
@@ -275,7 +275,7 @@ TEST_P(SentinelEncodingViewTest, readsPassBuffersThatHoldTheirStrings) {
                 holdsInput,
                 readsIndices));
         const auto encoded =
-            encode<std::string_view>(rows, "<null>", {}, compression);
+            encode<std::string_view>(rows, "<null>", compression, {});
         ASSERT_EQ(
             encoded.find(first) == std::string::npos,
             compression != CompressionType::Uncompressed);
@@ -356,7 +356,8 @@ TEST_P(SentinelEncodingViewTest, validatesPayloadBounds) {
   for (const bool useVarint : {false, true}) {
     SCOPED_TRACE(useVarint);
     const Encoding::Options options{.useVarintRowCount = useVarint};
-    const auto encoded = encode<int64_t>(rows, -1, options);
+    const auto encoded =
+        encode<int64_t>(rows, -1, CompressionType::Uncompressed, options);
     const auto prefixSize = EncodingPrefix::serializedSize(3, useVarint);
     const auto truncated = encoded.substr(0, prefixSize + sizeof(uint32_t));
     NIMBLE_ASSERT_THROW(
@@ -387,7 +388,8 @@ TEST_P(SentinelEncodingViewTest, validatesPayloadBounds) {
 TEST_P(SentinelEncodingViewTest, validatesStringSentinelBounds) {
   const std::vector<std::optional<std::string_view>> rows{
       "alpha", std::nullopt, "beta"};
-  auto encoded = encode<std::string_view>(rows, "<null>", {});
+  auto encoded = encode<std::string_view>(
+      rows, "<null>", CompressionType::Uncompressed, {});
   char* position = encoded.data() + encoded.size() - sizeof(uint32_t) - 6;
   encoding::writeUint32(std::numeric_limits<uint32_t>::max(), position);
   NIMBLE_ASSERT_THROW(
@@ -406,7 +408,8 @@ TEST_P(SentinelEncodingViewTest, concurrentReads) {
   }
   Encoding::Options options;
   options.cacheEncodingView = cacheEncodingView();
-  const auto encoded = encode(rows, kSentinel, options);
+  const auto encoded =
+      encode(rows, kSentinel, CompressionType::Uncompressed, options);
   const auto view = createEncodingView(encoded, pool_.get(), options);
 
   expectConcurrent([&](int threadIndex) {

@@ -299,8 +299,8 @@ TEST_F(ReversedEncodingTest, estimatesOnlyMostlyDescendingValues) {
     return nimble::ReversedEncoding<uint32_t>::estimateSize(
         input,
         nimble::Statistics<uint32_t>::create(input),
-        /*options=*/{},
-        readFactors);
+        readFactors,
+        /*options=*/{});
   };
   const ReadFactors eliasFano{{nimble::EncodingType::EliasFano, 1.0}};
 
@@ -345,8 +345,8 @@ TEST_F(ReversedEncodingTest, estimatesOnlyMostlyDescendingValues) {
     return nimble::ReversedEncoding<uint32_t>::estimateSize(
         runs,
         nimble::Statistics<uint32_t>::create(runs),
-        {.reversedMinDescendingRatio = minDescendingRatio},
-        partitionedEliasFano);
+        partitionedEliasFano,
+        {.reversedMinDescendingRatio = minDescendingRatio});
   };
   const auto order = nimble::Statistics<uint32_t>::create(runs)
                          .template adjacentOrder<uint32_t>();

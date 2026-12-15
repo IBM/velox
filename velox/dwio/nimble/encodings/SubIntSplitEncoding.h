@@ -113,10 +113,9 @@ class SubIntSplitEncoding
       EncodingSelection<physicalType>& selection,
       std::span<const physicalType> values,
       Buffer& buffer,
-      const Encoding::Options& options,
       uint8_t flags,
-      const subintsplit::TuningConfig& tuning =
-          subintsplit::kDefaultTuningConfig);
+      const subintsplit::TuningConfig& tuning,
+      const Encoding::Options& options);
 
   std::string debugString(int offset) const final;
 
@@ -540,9 +539,9 @@ std::string_view SubIntSplitEncoding<T>::encodeImpl(
     EncodingSelection<physicalType>& selection,
     std::span<const physicalType> values,
     Buffer& buffer,
-    const Encoding::Options& options,
     uint8_t flags,
-    const subintsplit::TuningConfig& tuning) {
+    const subintsplit::TuningConfig& tuning,
+    const Encoding::Options& options) {
   if (values.empty()) {
     NIMBLE_INCOMPATIBLE_ENCODING("SubIntSplitEncoding cannot be empty.");
   }
@@ -600,9 +599,9 @@ std::string_view SubIntSplitEncoding<T>::encode(
         selection,
         values,
         buffer,
-        options,
         /*flags=*/0,
-        tuning);
+        tuning,
+        options);
   }
 
   // Encode both forms and keep the smaller, so the pre-transform can never
@@ -612,9 +611,9 @@ std::string_view SubIntSplitEncoding<T>::encode(
       selection,
       values,
       buffer,
-      options,
       /*flags=*/0,
-      tuning);
+      tuning,
+      options);
 
   Vector<physicalType> residuals{&buffer.getMemoryPool(), values.size()};
   subintsplit::encodeDeltas<physicalType>(
@@ -624,9 +623,9 @@ std::string_view SubIntSplitEncoding<T>::encode(
       selection,
       std::span<const physicalType>(residuals.data(), residuals.size()),
       buffer,
-      options,
       subintsplit::kFlagDelta,
-      tuning);
+      tuning,
+      options);
 
   return delta.size() < plain.size() ? delta : plain;
 }
