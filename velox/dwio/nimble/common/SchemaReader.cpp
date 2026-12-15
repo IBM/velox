@@ -612,8 +612,8 @@ NamedType getType(
       for (auto i = 0; i < childrenCount; ++i) {
         auto namedType = getType(index, nodes, pool);
         NIMBLE_CHECK(namedType.name.has_value(), "Row fields must have names.");
-        children[i] = namedType.type;
-        names[i] = namedType.name.value();
+        children[i] = std::move(namedType.type);
+        names[i] = std::move(namedType.name.value());
       }
       return {
           .type = std::make_shared<RowType>(
@@ -644,7 +644,7 @@ NamedType getType(
         names[i] = inMapNode.name().value();
         inMapDescriptors[i] = std::make_unique<StreamDescriptor>(
             inMapNode.offset(), inMapNode.scalarKind());
-        children[i] = field.type;
+        children[i] = std::move(field.type);
       }
       return {
           .type = std::make_shared<FlatMapType>(
