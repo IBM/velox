@@ -91,7 +91,7 @@ SignatureMapType filterSignatures(
     folly::split(',', onlyFunctions, nameList);
     std::unordered_set<std::string> nameSet;
     for (const auto& it : nameList) {
-      auto str = folly::trimWhitespace(it).toString();
+      auto str = std::string(folly::trimWhitespace(it));
       folly::toLowerAscii(str);
       nameSet.insert(str);
     }
