@@ -1,0 +1,99 @@
+/*
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#pragma once
+
+#include "velox/common/base/CompareFlags.h"
+#include "velox/common/base/PrefixSortConfig.h"
+#include "velox/core/PlanNode.h"
+#include "velox/type/Type.h"
+#include "velox/vector/ComplexVector.h"
+
+namespace facebook::velox::exec {
+
+/// How many distinct values each key column takes.
+enum class SortKeyCardinality {
+  /// Uniform over the type's domain, so almost all keys are distinct.
+  kDistinct,
+  /// 'numDistinctValues' values, all equally likely.
+  kUniform,
+};
+
+/// Describes one sort benchmark: the input, how it is encoded, and how the
+/// sort runs. The defaults are the baseline that benchmark sections vary one
+/// dimension at a time.
+struct SortBenchmarkCase {
+  /// Name of the case within its section.
+  std::string name;
+
+  /// Types of the sort keys, which are the first input columns.
+  std::vector<TypePtr> keyTypes{BIGINT()};
+
+  /// Sort order of each key.
+  std::vector<core::SortOrder> sortOrders{core::kAscNullsLast};
+
+  /// Types of the columns carried along with the keys.
+  std::vector<TypePtr> payloadTypes;
+
+  /// Bytes of the sort's working set: the prefix sort entries plus a row
+  /// pointer per row. Sets the number of rows unless 'numRows' is set. Row
+  /// counts follow from the default prefix sort config, so that cases that
+  /// differ only in config sort the same rows.
+  uint64_t workingSetBytes{1 << 20};
+
+  /// Number of rows. Overrides 'workingSetBytes'.
+  std::optional<vector_size_t> numRows;
+
+  /// How many distinct values each key column takes.
+  SortKeyCardinality cardinality{SortKeyCardinality::kDistinct};
+
+  /// Number of distinct key values of kUniform.
+  vector_size_t numDistinctValues{1'000};
+
+  /// Length of generated strings, in characters. The maximum length if
+  /// 'variableStringLength'.
+  size_t stringLength{40};
+
+  /// Whether string lengths vary from 0 to 'stringLength'.
+  bool variableStringLength{true};
+
+  /// Fraction of null values in each column.
+  double nullRatio{0.05};
+
+  /// Rows per input batch.
+  vector_size_t batchSize{1'024};
+
+  common::PrefixSortConfig prefixSortConfig;
+
+  int32_t numKeys() const {
+    return static_cast<int32_t>(keyTypes.size());
+  }
+
+  /// Returns the type of the input: the keys, then the payload, named c0, c1,
+  /// and so on.
+  RowTypePtr rowType() const;
+
+  /// Returns how to compare each key.
+  std::vector<CompareFlags> compareFlags() const;
+
+  /// Returns 'numRows' if set, or else the number of rows whose working set
+  /// fits 'workingSetBytes'.
+  vector_size_t resolveNumRows() const;
+
+  /// Builds the input as batches of 'batchSize' rows. A case always builds the
+  /// same input.
+  std::vector<RowVectorPtr> makeInput(memory::MemoryPool* pool) const;
+};
+} // namespace facebook::velox::exec
