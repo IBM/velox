@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -158,6 +159,18 @@ class ChunkStatsWriterImpl final : public ChunkStatsWriter {
     NIMBLE_CHECK_LT(streamIndex, groupIndex_->back().size());
 
     auto& index = groupIndex_->back()[streamIndex];
+    // Chunk row totals are stored as uint32, so a stream with more rows than
+    // that in one stripe (e.g. a nested child stream) would wrap and readers
+    // would mis-seek. It gets no chunk stats instead; readers then decode it
+    // without an index.
+    uint64_t totalRows{0};
+    for (const auto& chunk : chunks) {
+      totalRows += chunk.rowCount;
+    }
+    if (totalRows > std::numeric_limits<uint32_t>::max()) {
+      return;
+    }
+
     uint32_t accumulatedRows{0};
     uint32_t accumulatedOffset{0};
     for (const auto& chunk : chunks) {

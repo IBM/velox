@@ -2364,6 +2364,58 @@ TEST_P(ChunkStatsReaderVersionTest, minAvgChunksPerStream) {
   }
 }
 
+// Chunk row totals are stored as uint32. A stream with more rows than that in
+// one stripe, e.g. a nested child stream of 4.4B values (T304613580), gets no
+// index rather than a wrapped one. Other streams, a stream at exactly the
+// maximum, and the same stream in other stripes keep their indexes.
+TEST_P(ChunkStatsReaderVersionTest, skipsStreamWhoseRowsOverflowUint32) {
+  constexpr uint32_t kMaxRows = std::numeric_limits<uint32_t>::max();
+  auto& writer = createWriter(GetParam(), /*minAvgChunksPerStream=*/0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  writer.newStripe(3);
+  writer.addStream(0, createChunks(buffer, {{10, 4}, {20, 6}}));
+  writer.addStream(1, createChunks(buffer, {{kMaxRows, 8}, {1, 2}}));
+  writer.addStream(2, createChunks(buffer, {{kMaxRows - 1, 8}, {1, 2}}));
+  writer.newStripe(3);
+  writer.addStream(1, createChunks(buffer, {{10, 2}, {20, 3}}));
+
+  writer.writeGroup(
+      /*streamCount=*/3,
+      /*stripeCount=*/2,
+      createMetadataSectionCallback(fileIndex));
+  ASSERT_EQ(fileIndex.groupMetadataSections.size(), 1);
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      GetParam(),
+      /*firstStripe=*/0,
+      /*stripeCount=*/2,
+      copyMetadata(fileIndex.groupMetadataSections.front()),
+      *pool_);
+
+  EXPECT_EQ(
+      chunkStats->createStreamIndex(
+          /*stripe=*/0, /*streamId=*/1, /*streamSize=*/10),
+      nullptr);
+
+  auto smallStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/0, /*streamSize=*/10);
+  ASSERT_NE(smallStream, nullptr);
+  EXPECT_EQ(smallStream->rowCount(), 30);
+
+  auto maxStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/2, /*streamSize=*/10);
+  ASSERT_NE(maxStream, nullptr);
+  EXPECT_EQ(maxStream->rowCount(), kMaxRows);
+  EXPECT_EQ(maxStream->lookupChunk(kMaxRows - 1).rowOffset, kMaxRows - 1);
+
+  auto nextStripe = chunkStats->createStreamIndex(
+      /*stripe=*/1, /*streamId=*/1, /*streamSize=*/5);
+  ASSERT_NE(nextStripe, nullptr);
+  EXPECT_EQ(nextStripe->rowCount(), 30);
+}
+
 TEST_P(ChunkStatsReaderVersionTest, groupWithoutStreams) {
   // A stripe writes no streams when, e.g., every column is a scalar that is
   // null in every row. A group of such stripes has a stream count of 0.
