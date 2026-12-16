@@ -1101,10 +1101,8 @@ bool GroupingSet::getOutputWithSpill(
     const RowVectorPtr& result) {
   if (outputSpillPartition_ == -1) {
     VELOX_CHECK_NULL(mergeRows_);
-    VELOX_CHECK(mergeArgs_.empty());
 
     if (!isDistinct()) {
-      mergeArgs_.resize(1);
       std::vector<TypePtr> keyTypes;
       for (auto& hasher : table_->hashers()) {
         keyTypes.push_back(hasher->type());
@@ -1460,9 +1458,11 @@ void GroupingSet::updateRow(SpillMergeStream& input, char* row) {
     if (!aggregates_[i].sortingKeys.empty()) {
       continue;
     }
-    mergeArgs_[0] = input.current()->childAt(i + keyChannels_.size());
     aggregates_[i].function->addSingleGroupIntermediateResults(
-        row, mergeSelection_, mergeArgs_, false);
+        row,
+        mergeSelection_,
+        input.childAsArgs(static_cast<column_index_t>(i + keyChannels_.size())),
+        false);
   }
   mergeSelection_.setValid(input.currentIndex(), false);
 
