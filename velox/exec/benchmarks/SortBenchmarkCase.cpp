@@ -16,13 +16,22 @@
 #include "velox/exec/benchmarks/SortBenchmarkCase.h"
 
 #include <limits>
+#include <numeric>
 #include <random>
 
 #include "velox/exec/PrefixSort.h"
+#include "velox/vector/FlatVector.h"
+#include "velox/vector/SelectivityVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 namespace facebook::velox::exec {
 namespace {
+
+// Number of runs of SortInputOrder::kSortedRuns.
+constexpr size_t kNumSortedRuns{16};
+
+// Pairs of rows that SortInputOrder::kNearlySorted swaps, per row.
+constexpr double kNearlySortedSwapsPerRow{0.01};
 
 // Returns a fuzzer of 'size' rows for one column. Sets every option the
 // generated values depend on, so that a change to the fuzzer's defaults does
@@ -52,6 +61,28 @@ VectorFuzzer makeFuzzer(
   return VectorFuzzer(options, pool, seed);
 }
 
+// Returns 'column' with a prefix of 'length' bytes added to each string.
+VectorPtr addSharedPrefix(
+    const VectorPtr& column,
+    size_t length,
+    memory::MemoryPool* pool) {
+  const auto* strings = column->asFlatVector<StringView>();
+  VELOX_CHECK_NOT_NULL(strings);
+  auto result = BaseVector::create<FlatVector<StringView>>(
+      column->type(), column->size(), pool);
+  std::string value(length, 'p');
+  for (vector_size_t row = 0; row < column->size(); ++row) {
+    if (strings->isNullAt(row)) {
+      result->setNull(row, true);
+      continue;
+    }
+    value.resize(length);
+    value.append(strings->valueAt(row));
+    result->set(row, StringView(value));
+  }
+  return result;
+}
+
 // Returns 'size' indices into the case's distinct values.
 BufferPtr makeValueIndices(
     const SortBenchmarkCase& testCase,
@@ -62,6 +93,25 @@ BufferPtr makeValueIndices(
   auto* rawIndices = indices->asMutable<vector_size_t>();
   std::mt19937_64 rng{seed};
   const auto numValues = testCase.numDistinctValues;
+  VELOX_CHECK_GT(
+      numValues, 0, "Sort benchmark needs distinct values: {}", testCase.name);
+
+  // Zipf with exponent 1: value i has weight 1 / (i + 1), so the most common
+  // value appears about twice as often as the second.
+  if (testCase.cardinality == SortKeyCardinality::kZipf) {
+    std::vector<double> weights(numValues);
+    for (size_t i = 0; i < weights.size(); ++i) {
+      weights[i] = 1.0 / static_cast<double>(i + 1);
+    }
+    std::discrete_distribution<vector_size_t> zipf(
+        weights.begin(), weights.end());
+    for (vector_size_t row = 0; row < size; ++row) {
+      rawIndices[row] = zipf(rng);
+    }
+    return indices;
+  }
+
+  // Uniform: all values equally likely.
   for (vector_size_t row = 0; row < size; ++row) {
     rawIndices[row] = static_cast<vector_size_t>(rng() % numValues);
   }
@@ -85,6 +135,12 @@ VectorPtr makeColumn(
       ? fuzzer.fuzzFlatNotNull(type, testCase.numDistinctValues)
       : fuzzer.fuzzFlat(type, size);
 
+  // String keys start with the shared prefix.
+  if (isKey && testCase.sharedStringPrefixLength > 0 &&
+      (type->isVarchar() || type->isVarbinary())) {
+    column = addSharedPrefix(column, testCase.sharedStringPrefixLength, pool);
+  }
+
   // Repeated values: gather them by index, with nulls, into a flat column.
   if (repeated) {
     column = BaseVector::wrapInDictionary(
@@ -95,6 +151,68 @@ VectorPtr makeColumn(
     BaseVector::flattenVector(column);
   }
   return column;
+}
+
+// Returns 'input' with its rows arranged in the case's order.
+RowVectorPtr arrangeRows(
+    const RowVectorPtr& input,
+    const SortBenchmarkCase& testCase,
+    memory::MemoryPool* pool) {
+  if (testCase.order == SortInputOrder::kRandom) {
+    return input;
+  }
+
+  // Compares rows on the keys in the case's sort order.
+  const auto flags = testCase.compareFlags();
+  auto lessThan = [&](vector_size_t leftRow, vector_size_t rightRow) {
+    return testCase.compareRows(flags, *input, leftRow, *input, rightRow) < 0;
+  };
+
+  // Sorted runs: sort each run of consecutive rows on its own.
+  std::vector<vector_size_t> rowOrder(input->size());
+  std::iota(rowOrder.begin(), rowOrder.end(), 0);
+  if (testCase.order == SortInputOrder::kSortedRuns) {
+    const auto numRows = static_cast<std::ptrdiff_t>(rowOrder.size());
+    const auto runSize = static_cast<std::ptrdiff_t>(
+        (rowOrder.size() + kNumSortedRuns - 1) / kNumSortedRuns);
+    for (std::ptrdiff_t start = 0; start < numRows; start += runSize) {
+      const auto end = std::min(start + runSize, numRows);
+      std::sort(rowOrder.begin() + start, rowOrder.begin() + end, lessThan);
+    }
+  } else {
+    std::sort(rowOrder.begin(), rowOrder.end(), lessThan);
+  }
+
+  // Disturb the sorted order.
+  std::mt19937_64 rng{static_cast<uint64_t>(input->size())};
+  switch (testCase.order) {
+    case SortInputOrder::kReverseSorted:
+      std::reverse(rowOrder.begin(), rowOrder.end());
+      break;
+    case SortInputOrder::kNearlySorted: {
+      const auto numSwaps = static_cast<size_t>(
+          static_cast<double>(rowOrder.size()) * kNearlySortedSwapsPerRow);
+      for (size_t i = 0; i < numSwaps; ++i) {
+        std::swap(
+            rowOrder[rng() % rowOrder.size()],
+            rowOrder[rng() % rowOrder.size()]);
+      }
+      break;
+    }
+    case SortInputOrder::kSortedExceptLast:
+      std::rotate(rowOrder.begin(), rowOrder.begin() + 1, rowOrder.end());
+      break;
+    case SortInputOrder::kRandom:
+    case SortInputOrder::kSorted:
+    case SortInputOrder::kSortedRuns:
+      break;
+  }
+
+  // Copy the rows into a new flat vector in that order.
+  auto result =
+      BaseVector::create<RowVector>(input->type(), input->size(), pool);
+  result->copy(input.get(), SelectivityVector(input->size()), rowOrder.data());
+  return result;
 }
 
 } // namespace
@@ -121,6 +239,23 @@ std::vector<CompareFlags> SortBenchmarkCase::compareFlags() const {
   return flags;
 }
 
+int32_t SortBenchmarkCase::compareRows(
+    const std::vector<CompareFlags>& flags,
+    const RowVector& left,
+    vector_size_t leftRow,
+    const RowVector& right,
+    vector_size_t rightRow) const {
+  for (int32_t i = 0; i < numKeys(); ++i) {
+    const auto result = left.childAt(i)->compare(
+        right.childAt(i).get(), leftRow, rightRow, flags[i]);
+    VELOX_CHECK(result.has_value());
+    if (result.value() != 0) {
+      return result.value();
+    }
+  }
+  return 0;
+}
+
 vector_size_t SortBenchmarkCase::resolveNumRows() const {
   if (numRows.has_value()) {
     return numRows.value();
@@ -134,7 +269,7 @@ vector_size_t SortBenchmarkCase::resolveNumRows() const {
   for (const auto& type : keyTypes) {
     maxStringLengths.push_back(
         type->isVarchar() || type->isVarbinary()
-            ? std::optional<uint32_t>(stringLength)
+            ? std::optional<uint32_t>(sharedStringPrefixLength + stringLength)
             : std::nullopt);
   }
   const auto layout = PrefixSortLayout::generate(
@@ -169,8 +304,11 @@ std::vector<RowVectorPtr> SortBenchmarkCase::makeInput(
     columns.push_back(makeColumn(
         type->childAt(i), size, *this, i < numKeys(), 2 * i + 1, pool));
   }
-  const auto input = std::make_shared<RowVector>(
-      pool, type, nullptr, size, std::move(columns));
+  auto input = arrangeRows(
+      std::make_shared<RowVector>(
+          pool, type, nullptr, size, std::move(columns)),
+      *this,
+      pool);
 
   // Split into batches.
   const auto rowsPerBatch = std::min<vector_size_t>(batchSize, size);

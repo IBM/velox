@@ -27,6 +27,9 @@
 // working-set bytes relative to the machine's caches. The first case of each
 // group is the reference that the group's other cases are shown relative to.
 //
+// The cardinality section sorts a fixed number of rows instead, so that a
+// count of distinct values gives the same repeats per value on every machine.
+//
 // Columns of the output:
 //   time/iter   Wall time per sorted row: loading, sorting and output.
 //   iters/s     Sorted rows per second.
@@ -54,6 +57,9 @@
 
 namespace facebook::velox::exec::sort_benchmark {
 namespace {
+
+// Rows of the cardinality section.
+constexpr vector_size_t kCardinalityRows{500'000};
 
 // Section 1: one key of each type, including types prefix sort cannot
 // normalize.
@@ -273,6 +279,117 @@ void addNullsSection() {
           nulls("100%", 1),
       }});
 }
+
+// Section 7: how many distinct values the key takes.
+void addCardinalitySection() {
+  auto cardinality =
+      [](std::string name, SortKeyCardinality kind, vector_size_t numDistinct) {
+        return variant(std::move(name), [&](auto& testCase) {
+          testCase.numRows = kCardinalityRows;
+          testCase.cardinality = kind;
+          testCase.numDistinctValues = numDistinct;
+        });
+      };
+  addSection(
+      "7. Key cardinality: distinct values of the key",
+      "cardinality",
+      {{
+          cardinality("all-distinct", SortKeyCardinality::kDistinct, 0),
+          cardinality("100K-values", SortKeyCardinality::kUniform, 100'000),
+          cardinality("1K-values", SortKeyCardinality::kUniform, 1'000),
+          cardinality("10-values", SortKeyCardinality::kUniform, 10),
+          cardinality("1-value", SortKeyCardinality::kUniform, 1),
+          cardinality("zipf-100K-values", SortKeyCardinality::kZipf, 100'000),
+      }});
+}
+
+// Section 8: how sorted the input already is.
+void addPresortednessSection() {
+  auto order = [](std::string name, SortInputOrder inputOrder) {
+    return variant(
+        std::move(name), [&](auto& testCase) { testCase.order = inputOrder; });
+  };
+  addSection(
+      "8. Presortedness: how sorted the input already is",
+      "presorted",
+      {{
+          order("random", SortInputOrder::kRandom),
+          order("sorted", SortInputOrder::kSorted),
+          order("reverse-sorted", SortInputOrder::kReverseSorted),
+          order(
+              "nearly-sorted-1-swap-per-100-rows",
+              SortInputOrder::kNearlySorted),
+          order("16-sorted-runs", SortInputOrder::kSortedRuns),
+          order("sorted-except-last-row", SortInputOrder::kSortedExceptLast),
+      }});
+}
+
+// Section 9: where string keys first differ, against the 16-byte string
+// prefix of prefix sort. Keys that tie on the whole prefix are compared again
+// from the rows, from the first byte.
+void addFirstDifferenceSection() {
+  // One key of 72-byte strings that differ first at byte 'shared'. The length
+  // stays the same, so that the entry layout does too.
+  auto sharedPrefix = [](size_t shared) {
+    return variant(
+        fmt::format("varchar-72-bytes-shared-{}", shared), [&](auto& testCase) {
+          testCase.keyTypes = {VARCHAR()};
+          testCase.sharedStringPrefixLength = shared;
+          testCase.stringLength = 72 - shared;
+          testCase.variableStringLength = false;
+        });
+  };
+
+  // A key of 24-byte strings that differ first at byte 'shared', then a BIGINT
+  // key that decides between equal strings.
+  auto stringThenBigint = [](std::string name, size_t shared) {
+    return variant(std::move(name), [&](auto& testCase) {
+      testCase.keyTypes = {VARCHAR(), BIGINT()};
+      testCase.sortOrders.assign(2, core::kAscNullsLast);
+      testCase.sharedStringPrefixLength = shared;
+      testCase.stringLength = 24 - shared;
+      testCase.variableStringLength = false;
+    });
+  };
+  addSection(
+      "9. Where keys first differ, against the 16-byte string prefix",
+      "difference",
+      {
+          {
+              sharedPrefix(0),
+              sharedPrefix(8),
+              sharedPrefix(15),
+              sharedPrefix(16),
+              sharedPrefix(24),
+              sharedPrefix(64),
+          },
+          {
+              stringThenBigint("varchar-differs-in-prefix,bigint", 0),
+              stringThenBigint("varchar-differs-past-prefix,bigint", 16),
+              stringThenBigint("varchar-ties,bigint-decides", 24),
+          },
+      });
+}
+
+// Section 10: string key lengths: inline (up to 12 bytes), up to the
+// 16-byte prefix, and longer. Random strings longer than the prefix almost
+// never tie on it, so the longer cases differ in loading and output rather
+// than in comparisons.
+void addStringLengthSection() {
+  SortCaseGroup group;
+  for (const size_t length : {4, 12, 16, 32, 128, 1'024}) {
+    group.push_back(
+        variant(fmt::format("varchar-{}-bytes", length), [&](auto& testCase) {
+          testCase.keyTypes = {VARCHAR()};
+          testCase.stringLength = length;
+          testCase.variableStringLength = false;
+        }));
+  }
+  addSection(
+      "10. String lengths: inline, within the prefix, longer",
+      "strings",
+      {group});
+}
 } // namespace
 } // namespace facebook::velox::exec::sort_benchmark
 
@@ -293,6 +410,10 @@ int main(int argc, char** argv) {
   addPayloadSection();
   addSizeSection();
   addNullsSection();
+  addCardinalitySection();
+  addPresortednessSection();
+  addFirstDifferenceSection();
+  addStringLengthSection();
   folly::runBenchmarks();
   releaseInputs();
   return 0;

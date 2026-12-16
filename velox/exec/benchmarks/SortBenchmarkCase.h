@@ -29,6 +29,26 @@ enum class SortKeyCardinality {
   kDistinct,
   /// 'numDistinctValues' values, all equally likely.
   kUniform,
+  /// 'numDistinctValues' values with a Zipf distribution: the most common
+  /// values make up most rows.
+  kZipf,
+};
+
+/// How the input rows are arranged relative to the sort order.
+enum class SortInputOrder {
+  /// In the order the generator made them.
+  kRandom,
+  /// In the sort order.
+  kSorted,
+  /// In the opposite of the sort order.
+  kReverseSorted,
+  /// Sorted, then one pair of random rows swapped per 100 rows.
+  kNearlySorted,
+  /// 16 runs of consecutive rows, each sorted on its own.
+  kSortedRuns,
+  /// Sorted, except that the smallest row comes last. A check for sorted
+  /// input must scan all rows to find out.
+  kSortedExceptLast,
 };
 
 /// Describes one sort benchmark: the input, how it is encoded, and how the
@@ -59,15 +79,21 @@ struct SortBenchmarkCase {
   /// How many distinct values each key column takes.
   SortKeyCardinality cardinality{SortKeyCardinality::kDistinct};
 
-  /// Number of distinct key values of kUniform.
+  /// Number of distinct key values of kUniform and kZipf.
   vector_size_t numDistinctValues{1'000};
 
-  /// Length of generated strings, in characters. The maximum length if
-  /// 'variableStringLength'.
+  /// How the rows are arranged relative to the sort order.
+  SortInputOrder order{SortInputOrder::kRandom};
+
+  /// Length of generated strings, in characters, not counting the shared
+  /// prefix. The maximum length if 'variableStringLength'.
   size_t stringLength{40};
 
   /// Whether string lengths vary from 0 to 'stringLength'.
   bool variableStringLength{true};
+
+  /// Length of a prefix that all string keys share.
+  size_t sharedStringPrefixLength{0};
 
   /// Fraction of null values in each column.
   double nullRatio{0.05};
@@ -87,6 +113,16 @@ struct SortBenchmarkCase {
 
   /// Returns how to compare each key.
   std::vector<CompareFlags> compareFlags() const;
+
+  /// Returns <0, 0 or >0 as row 'leftRow' of 'left' sorts before, ties with,
+  /// or sorts after row 'rightRow' of 'right'. Compares the keys with 'flags',
+  /// from compareFlags().
+  int32_t compareRows(
+      const std::vector<CompareFlags>& flags,
+      const RowVector& left,
+      vector_size_t leftRow,
+      const RowVector& right,
+      vector_size_t rightRow) const;
 
   /// Returns 'numRows' if set, or else the number of rows whose working set
   /// fits 'workingSetBytes'.

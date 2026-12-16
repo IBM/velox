@@ -179,26 +179,6 @@ PhaseNanos sortOnce(
   return nanos;
 }
 
-// Returns <0, 0 or >0 as row 'leftRow' of 'left' sorts before, ties with, or
-// sorts after row 'rightRow' of 'right'.
-int32_t compareRows(
-    const SortBenchmarkCase& testCase,
-    const std::vector<CompareFlags>& flags,
-    const RowVector& left,
-    vector_size_t leftRow,
-    const RowVector& right,
-    vector_size_t rightRow) {
-  for (int32_t i = 0; i < testCase.numKeys(); ++i) {
-    const auto result = left.childAt(i)->compare(
-        right.childAt(i).get(), leftRow, rightRow, flags[i]);
-    VELOX_CHECK(result.has_value());
-    if (result.value() != 0) {
-      return result.value();
-    }
-  }
-  return 0;
-}
-
 // How the sorts of a case ran.
 struct SortPath {
   // Rows that a sort found already in order and left as they were.
@@ -240,9 +220,9 @@ SortPath checkSorted(
     for (vector_size_t row = 0; row < output.size(); ++row) {
       const auto order = row == 0
           ? (previousRow
-                 ? compareRows(testCase, flags, *previousRow, 0, output, 0)
+                 ? testCase.compareRows(flags, *previousRow, 0, output, 0)
                  : 0)
-          : compareRows(testCase, flags, output, row - 1, output, row);
+          : testCase.compareRows(flags, output, row - 1, output, row);
       VELOX_CHECK_LE(order, 0, "Sort benchmark output is out of order");
     }
     numOutputRows += output.size();
