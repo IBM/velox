@@ -979,34 +979,6 @@ def _result_values(
     ]
 
 
-def _call_row(
-    function: Function, row_arguments: list[Any], with_traceback: bool
-) -> tuple[Any, str | None, bool]:
-    """Calls 'function' on one row. Returns its converted result, its error or
-    None, and whether it raised; 'with_traceback' adds the traceback to a
-    raised error."""
-    failed = next(
-        (argument for argument in row_arguments if isinstance(argument, Unconvertible)),
-        None,
-    )
-    if failed is not None:
-        return None, _utf8(f"{function.name} {failed.reason}"), False
-    try:
-        value = function.callable(*row_arguments)
-        if value is None:
-            return None, None, False
-        return function.convert_result(value), None, False
-    except ResultError as e:
-        return None, _utf8(f"{function.name} result {e}"), False
-    # User code can raise anything, sys.exit's SystemExit included; it fails
-    # the row.
-    except BaseException as e:  # noqa: B036
-        message = f"{function.name} raised {_describe(e)}"
-        if with_traceback:
-            message += "\n" + traceback.format_exc()
-        return None, _utf8(message), True
-
-
 def _describe(e: BaseException) -> str:
     """Returns the exception's type and message. The message is user code,
     which can itself raise."""
@@ -1031,12 +1003,35 @@ def _call_function(
     raises carries the traceback."""
     converted: list[Any] = [None] * num_rows
     errors: list[str | None] = [None] * num_rows
+    call, convert, name = function.callable, function.convert_result, function.name
+    rows = list(zip(*arguments)) if arguments else [()] * num_rows
+    # Rows are checked for an Unconvertible argument only when the batch has
+    # one, so the common case pays no per-row check.
+    check_rows = any(
+        isinstance(value, Unconvertible) for values in arguments for value in values
+    )
     traced = False
-    for row in range(num_rows):
-        converted[row], errors[row], raised = _call_row(
-            function, [values[row] for values in arguments], not traced
-        )
-        traced = traced or raised
+    for row, row_arguments in enumerate(rows):
+        if check_rows:
+            failed = next(
+                (a for a in row_arguments if isinstance(a, Unconvertible)), None
+            )
+            if failed is not None:
+                errors[row] = _utf8(f"{name} {failed.reason}")
+                continue
+        try:
+            value = call(*row_arguments)
+            converted[row] = None if value is None else convert(value)
+        except ResultError as e:
+            errors[row] = _utf8(f"{name} result {e}")
+        # User code can raise anything, sys.exit's SystemExit included; it fails
+        # the row.
+        except BaseException as e:  # noqa: B036
+            message = f"{name} raised {_describe(e)}"
+            if not traced:
+                message += "\n" + traceback.format_exc()
+                traced = True
+            errors[row] = _utf8(message)
     return _build_array(converted, errors, function), errors
 
 
