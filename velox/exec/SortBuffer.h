@@ -23,6 +23,7 @@
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/PrefixSort.h"
 #include "velox/exec/RowContainer.h"
+#include "velox/exec/Sorter.h"
 #include "velox/vector/BaseVector.h"
 
 namespace facebook::velox::exec {
@@ -30,7 +31,8 @@ class SortInputSpiller;
 class SortOutputSpiller;
 
 /// A utility class to accumulate data inside and output the sorted result.
-/// Spilling would be triggered if spilling is enabled and memory usage exceeds
+/// Sorts in memory with a Sorter, and adds memory reservation and spilling:
+/// spilling would be triggered if spilling is enabled and memory usage exceeds
 /// limit.
 class SortBuffer {
  public:
@@ -48,12 +50,13 @@ class SortBuffer {
 
   /// The runtime stat with the number of rows that noMoreInput() found
   /// already in sort order, and so output without sorting.
-  static constexpr std::string_view kNumPresortedRows{"numPresortedRows"};
+  static constexpr std::string_view kNumPresortedRows{
+      Sorter::kNumPresortedRows};
 
   void addInput(const VectorPtr& input);
 
   /// Indicates no more input and triggers either of:
-  ///  - In-memory sorting on rows stored in 'data_' if spilling is not enabled.
+  ///  - In-memory sorting of the rows in 'sorter_' if spilling is not enabled.
   ///    Skips the sort if the rows are already in sort order, and then outputs
   ///    rows that tie on the sort columns in input order.
   ///  - Finish spilling and setup the sort merge reader for the un-spilling
@@ -68,7 +71,7 @@ class SortBuffer {
     return spillConfig_ != nullptr;
   }
 
-  /// Invoked to spill all the rows from 'data_'.
+  /// Invoked to spill all the rows from 'sorter_'.
   void spill();
 
   memory::MemoryPool* pool() const {
@@ -81,12 +84,12 @@ class SortBuffer {
   /// for testing the RowContainer's construction (e.g. that the non-spillable
   /// row-pointer index is not enabled).
   const RowContainer* testingData() const {
-    return data_.get();
+    return sorter_.testingRowContainer();
   }
 
  private:
   // Ensures there is sufficient memory reserved to process 'input'.
-  void ensureInputFits(const VectorPtr& input);
+  void ensureInputFits(const RowVector& input);
 
   // Reserves memory for output processing. If reservation cannot be increased,
   // spills enough to make output fit.
@@ -109,12 +112,6 @@ class SortBuffer {
 
   void getOutputWithSpill();
 
-  // Frees the accumulated rows once all of them have been returned as output. A
-  // driver closes its operators only after the last one finishes, so a sort
-  // that feeds another blocking operator in the same pipeline would otherwise
-  // hold its rows until the whole task completes.
-  void releaseRows();
-
   // Spill during input stage.
   void spillInput();
 
@@ -132,8 +129,6 @@ class SortBuffer {
 
   const RowTypePtr input_;
 
-  const std::vector<CompareFlags> sortCompareFlags_;
-
   velox::memory::MemoryPool* const pool_;
 
   // The flag is passed from the associated operator such as OrderBy or
@@ -141,16 +136,9 @@ class SortBuffer {
   // execution section or not.
   tsan_atomic<bool>* const nonReclaimableSection_;
 
-  // Configuration settings for prefix-sort.
-  const common::PrefixSortConfig prefixSortConfig_;
-
   const common::SpillConfig* const spillConfig_;
 
   exec::SpillStats* const spillStats_;
-
-  // The column projection map between 'input_' and 'spillerStoreType_' as sort
-  // buffer stores the sort columns first in 'data_'.
-  std::vector<IdentityProjection> columnMap_;
 
   // Indicates no more input. Once it is set, addInput() can't be called on this
   // sort buffer object.
@@ -159,14 +147,9 @@ class SortBuffer {
   // The number of received input rows.
   uint64_t numInputRows_ = 0;
 
-  // Used to store the input data in row format.
-  std::unique_ptr<RowContainer> data_;
-
-  std::vector<char*, memory::StlAllocator<char*>> sortedRows_;
-
-  // The data type of the rows stored in 'data_' and spilled on disk. The
-  // sort key columns are stored first then the non-sorted data columns.
-  RowTypePtr spillerStoreType_;
+  // Sorts the rows that have not been spilled. Spilled rows have the type of
+  // its row container, with the sort columns first.
+  Sorter sorter_;
 
   std::unique_ptr<SortInputSpiller> inputSpiller_;
 
@@ -186,7 +169,7 @@ class SortBuffer {
   RowVectorPtr output_;
 
   // Estimated size of a single output row by using the max
-  // 'data_->estimateRowSize()' across all accumulated data set.
+  // row container's estimateRowSize() across all accumulated data set.
   std::optional<uint64_t> estimatedOutputRowSize_{};
 
   // The number of rows that has been returned.

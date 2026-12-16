@@ -103,6 +103,7 @@ velox_add_library(
   ScaledScanController.cpp
   SortBuffer.cpp
   SortedAggregations.cpp
+  Sorter.cpp
   SpatialJoinBuild.cpp
   SpatialJoinProbe.cpp
   Spill.cpp
@@ -239,6 +240,7 @@ velox_add_library(
   SimpleAggregateAdapter.h
   SortBuffer.h
   SortedAggregations.h
+  Sorter.h
   SpatialIndex.h
   SpatialJoinBuild.h
   SpatialJoinProbe.h

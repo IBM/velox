@@ -777,6 +777,61 @@ TEST_P(SortBufferTest, spill) {
   }
 }
 
+// Spills after some sorted rows have been returned, so that the other rows come
+// from the spilled run.
+TEST_P(SortBufferTest, spillAfterPartialOutput) {
+  constexpr vector_size_t kBatchRows{1'000};
+  constexpr int kNumInputs{3};
+  VectorFuzzer fuzzer({.vectorSize = kBatchRows}, fuzzerPool_.get());
+  std::vector<RowVectorPtr> inputs;
+  inputs.reserve(kNumInputs);
+  for (int i = 0; i < kNumInputs; ++i) {
+    inputs.push_back(fuzzer.fuzzRow(inputType_));
+  }
+
+  // Sorts 'inputs' and returns the output batches. With a spill config, spills
+  // after the first batch.
+  auto sort = [&](const common::SpillConfig* spillConfig,
+                  exec::SpillStats* spillStats) {
+    SortBuffer sortBuffer(
+        inputType_,
+        sortColumnIndices_,
+        sortCompareFlags_,
+        pool_.get(),
+        &nonReclaimableSection_,
+        prefixSortConfig_,
+        spillConfig,
+        spillStats);
+    for (const auto& input : inputs) {
+      sortBuffer.addInput(input);
+    }
+    sortBuffer.noMoreInput();
+    std::vector<RowVectorPtr> outputs;
+    while (auto output = sortBuffer.getOutput(kBatchRows)) {
+      outputs.push_back(output);
+      if (spillConfig != nullptr && outputs.size() == 1) {
+        sortBuffer.spill();
+      }
+    }
+    return outputs;
+  };
+
+  // Sort without spilling, then with a spill after the first batch.
+  const auto expected = sort(nullptr, nullptr);
+  const auto spillDirectory = TempDirectoryPath::create();
+  const auto spillConfig = getSpillConfig(spillDirectory->getPath());
+  exec::SpillStats spillStats;
+  const auto actual = sort(&spillConfig, &spillStats);
+
+  // The rows after the first batch are spilled, and come back in the same
+  // order.
+  ASSERT_EQ(spillStats.spilledRows, (kNumInputs - 1) * kBatchRows);
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    facebook::velox::test::assertEqualVectors(expected[i], actual[i]);
+  }
+}
+
 // Regression test for an addInput OOM. Enabling 'useListRowIndex' on
 // SortBuffer's RowContainer (Velox #15698) makes RowContainer::newRow() push
 // each row pointer into a pool-backed 'rowPointers_' vector as input is
