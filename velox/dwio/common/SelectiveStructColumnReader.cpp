@@ -418,7 +418,7 @@ void SelectiveStructColumnReaderBase::next(
           BaseVector::wrapInConstant(numValues, 0, childSpec->constantValue());
       if (childSpec->deltaUpdate()) {
         VELOX_CHECK(!childSpec->hasFilter());
-        childSpec->deltaUpdate()->update(rows, childField);
+        childSpec->deltaUpdate()->update(outputRows(), childField);
       }
     } else if (
         childSpec->columnType() ==
