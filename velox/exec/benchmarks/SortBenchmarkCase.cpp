@@ -435,6 +435,10 @@ vector_size_t SortBenchmarkCase::resolveNumRows() const {
 
 std::vector<RowVectorPtr> SortBenchmarkCase::makeInput(
     memory::MemoryPool* pool) const {
+  if (customInput) {
+    return customInput(*this, pool);
+  }
+
   // Generate each column from its own fixed seed, so that a case always
   // builds the same input.
   const auto type = rowType();
@@ -452,7 +456,8 @@ std::vector<RowVectorPtr> SortBenchmarkCase::makeInput(
       pool);
 
   // Split into batches.
-  const auto rowsPerBatch = std::min<vector_size_t>(batchSize, size);
+  const auto rowsPerBatch =
+      std::min<vector_size_t>(rowsPerSort.value_or(batchSize), size);
   std::mt19937_64 encodingRng{type->size()};
   std::vector<RowVectorPtr> batches;
   for (vector_size_t offset = 0; offset < size; offset += rowsPerBatch) {

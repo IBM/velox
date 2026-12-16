@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <thread>
 
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
 #include "velox/common/base/SuccinctPrinter.h"
@@ -49,6 +50,9 @@ namespace {
 
 // Rows per output batch.
 constexpr vector_size_t kOutputBatchRows{1'024};
+
+// Bytes of cold input copies, as a multiple of the L3 cache.
+constexpr uint64_t kColdInputL3Multiple{4};
 
 // Parses a sysfs cache size such as "32K" or "28160K".
 uint64_t parseCacheSize(const std::string& text) {
@@ -187,6 +191,12 @@ struct SortPath {
   // Keys normalized into the prefix sort buffer. 0 when the rows were sorted
   // with std::sort.
   int64_t numNormalizedKeys{0};
+
+  SortPath& operator+=(const SortPath& other) {
+    numPresortedRows += other.numPresortedRows;
+    numNormalizedKeys = std::max(numNormalizedKeys, other.numNormalizedKeys);
+    return *this;
+  }
 };
 
 // Returns the sum of the hashes of all rows of 'batch'. Sums of two sets of
@@ -271,15 +281,20 @@ class SortCaseRunner {
       prepare();
     }
 
-    // Sort.
+    // Sort on one thread, or on each thread its own input.
     PhaseNanos nanos;
     int64_t peakBytes{0};
-    for (unsigned i = 0; i < times; ++i) {
-      nanos += sortOnce(testCase_, input_, nullptr, peakBytes);
+    if (testCase_.numThreads == 1) {
+      for (unsigned i = 0; i < times; ++i) {
+        nanos += sortInput(nextInput(), peakBytes);
+      }
+    } else {
+      nanos = runThreads(times, peakBytes);
     }
 
     // Report phase times per row.
-    const uint64_t numSortedRows = static_cast<uint64_t>(times) * numRows_;
+    const uint64_t numSortedRows =
+        static_cast<uint64_t>(times) * numRows_ * testCase_.numThreads;
     VELOX_CHECK_LE(numSortedRows, std::numeric_limits<unsigned>::max());
     const auto perRow = [&](uint64_t phaseNanos) {
       return folly::UserMetric(
@@ -291,7 +306,8 @@ class SortCaseRunner {
     counters["2-sort"] = perRow(nanos.sort);
     counters["3-output"] = perRow(nanos.output);
     counters["rows"] = folly::UserMetric(
-        static_cast<int64_t>(numRows_), folly::UserMetric::Type::METRIC);
+        static_cast<int64_t>(testCase_.rowsPerSort.value_or(numRows_)),
+        folly::UserMetric::Type::METRIC);
     counters["peakMem"] =
         folly::UserMetric(peakBytes, folly::UserMetric::Type::METRIC);
 
@@ -306,7 +322,7 @@ class SortCaseRunner {
 
   // Frees the input.
   void releaseInput() {
-    input_.clear();
+    inputs_.clear();
   }
 
  private:
@@ -314,7 +330,7 @@ class SortCaseRunner {
   // runs the benchmarks one after another, frees the input of the case that
   // ran before; when it interleaves them, keeps every input.
   void prepare() {
-    if (!input_.empty()) {
+    if (!inputs_.empty()) {
       return;
     }
     if (lastPrepared_ != nullptr && !interleavesBenchmarks()) {
@@ -328,8 +344,92 @@ class SortCaseRunner {
     for (const auto& batch : input) {
       numRows_ += batch->size();
     }
-    sortPath_ = checkSorted(testCase_, input);
-    input_ = std::move(input);
+    sortPath_ = {};
+    if (testCase_.rowsPerSort.has_value()) {
+      for (const auto& batch : input) {
+        sortPath_ += checkSorted(testCase_, std::span(&batch, 1));
+      }
+    } else {
+      sortPath_ = checkSorted(testCase_, input);
+    }
+
+    // Copies: one per thread, or enough to exceed the L3 cache.
+    const auto numCopies = numInputCopies(input);
+    inputs_.push_back(std::move(input));
+    for (size_t i = 1; i < numCopies; ++i) {
+      std::vector<RowVectorPtr> copy;
+      for (const auto& batch : inputs_[0]) {
+        copy.push_back(
+            std::static_pointer_cast<RowVector>(
+                BaseVector::copy(*batch, &inputPool())));
+      }
+      inputs_.push_back(std::move(copy));
+    }
+  }
+
+  // Returns how many copies of 'input' the case sorts.
+  size_t numInputCopies(const std::vector<RowVectorPtr>& input) const {
+    if (testCase_.numThreads > 1) {
+      return testCase_.numThreads;
+    }
+    if (!testCase_.coldInput) {
+      return 1;
+    }
+    uint64_t inputBytes{0};
+    for (const auto& batch : input) {
+      inputBytes += batch->estimateFlatSize();
+    }
+    const auto coldBytes = kColdInputL3Multiple * cacheSizes().l3;
+    return std::max<uint64_t>(2, (coldBytes + inputBytes - 1) / inputBytes);
+  }
+
+  // Returns the input of the next sort on one thread. Cold inputs cycle
+  // through all copies, continuing where the previous call stopped.
+  const std::vector<RowVectorPtr>& nextInput() {
+    const auto& input = inputs_.at(nextInput_);
+    nextInput_ = (nextInput_ + 1) % inputs_.size();
+    return input;
+  }
+
+  // Sorts 'input' as one sort, or as one sort per batch with 'rowsPerSort'.
+  PhaseNanos sortInput(
+      const std::vector<RowVectorPtr>& input,
+      int64_t& peakBytes) const {
+    if (!testCase_.rowsPerSort.has_value()) {
+      return sortOnce(testCase_, input, nullptr, peakBytes);
+    }
+    PhaseNanos nanos;
+    for (const auto& batch : input) {
+      nanos += sortOnce(testCase_, std::span(&batch, 1), nullptr, peakBytes);
+    }
+    return nanos;
+  }
+
+  // Sorts 'times' times on each thread, each thread its own input copy.
+  PhaseNanos runThreads(unsigned times, int64_t& peakBytes) {
+    std::vector<PhaseNanos> threadNanos(testCase_.numThreads);
+    std::vector<int64_t> threadPeakBytes(testCase_.numThreads, 0);
+    std::vector<std::thread> threads;
+    threads.reserve(testCase_.numThreads);
+    for (int32_t thread = 0; thread < testCase_.numThreads; ++thread) {
+      threads.emplace_back([&, thread]() {
+        for (unsigned i = 0; i < times; ++i) {
+          threadNanos[thread] +=
+              sortInput(inputs_[thread], threadPeakBytes[thread]);
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+
+    // Sum the phases; take the largest peak.
+    PhaseNanos nanos;
+    for (int32_t thread = 0; thread < testCase_.numThreads; ++thread) {
+      nanos += threadNanos[thread];
+      peakBytes = std::max(peakBytes, threadPeakBytes[thread]);
+    }
+    return nanos;
   }
 
   // The case that built its input last.
@@ -337,13 +437,17 @@ class SortCaseRunner {
 
   const SortBenchmarkCase testCase_;
 
-  std::vector<RowVectorPtr> input_;
+  // The input, then its copies.
+  std::vector<std::vector<RowVectorPtr>> inputs_;
 
   // Rows of one input.
   uint64_t numRows_{0};
 
   // How the check of the input sorted it.
   SortPath sortPath_;
+
+  // Index in 'inputs_' of the next input to sort on one thread.
+  size_t nextInput_{0};
 };
 
 // The runners of all registered cases.

@@ -220,7 +220,7 @@ target_link_libraries(velox_sort_benchmark_lib velox_exec velox_vector_fuzzer Fo
 
 add_executable(velox_sort_suite_benchmark SortBenchmark.cpp)
 
-target_link_libraries(velox_sort_suite_benchmark velox_sort_benchmark_lib)
+target_link_libraries(velox_sort_suite_benchmark velox_sort_benchmark_lib velox_tpch_gen)
 
 add_executable(velox_window_prefixsort_benchmark WindowPrefixSortBenchmark.cpp)
 
