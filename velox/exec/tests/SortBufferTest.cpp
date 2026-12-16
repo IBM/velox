@@ -832,6 +832,75 @@ TEST_P(SortBufferTest, spillAfterPartialOutput) {
   }
 }
 
+TEST_P(SortBufferTest, spillPrefixSortScratchCap) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Applies only when spill prefix-sort is enabled.";
+  }
+
+  for (uint64_t scratchCapBytes :
+       {uint64_t{0}, uint64_t{64}, uint64_t{128} << 10}) {
+    SCOPED_TRACE(fmt::format("scratchCapBytes {}", scratchCapBytes));
+    statWriter_.clear();
+    auto spillDirectory = TempDirectoryPath::create();
+    auto spillConfig = getSpillConfig(spillDirectory->getPath(), true);
+    spillConfig.prefixSortMaxBytes = scratchCapBytes;
+    exec::SpillStats spillStats;
+    auto sortBuffer = std::make_unique<SortBuffer>(
+        inputType_,
+        sortColumnIndices_,
+        sortCompareFlags_,
+        pool_.get(),
+        &nonReclaimableSection_,
+        prefixSortConfig_,
+        &spillConfig,
+        &spillStats);
+
+    VectorFuzzer fuzzer({.vectorSize = 1'024}, fuzzerPool_.get());
+    std::vector<RowVectorPtr> inputs;
+    constexpr int kNumInputs{10};
+    for (int i{0}; i < kNumInputs; ++i) {
+      inputs.push_back(fuzzer.fuzzRow(inputType_));
+      sortBuffer->addInput(inputs.back());
+    }
+    sortBuffer->spill();
+    sortBuffer->noMoreInput();
+
+    const auto stats = statWriter_.runtimeStats();
+    if (scratchCapBytes == 0) {
+      // Zero disables the byte cap, spilling all 10,240 rows in a single run.
+      ASSERT_EQ(spillStats.spillRuns, 1);
+      ASSERT_GT(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+    } else if (scratchCapBytes == 64) {
+      // Cap is smaller than 'minNumRows', so Spiller avoids splitting into tiny
+      // runs and falls back cleanly to timsort in a single run.
+      ASSERT_EQ(spillStats.spillRuns, 1);
+      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+    } else {
+      // Cap fits >= 'minNumRows' and splits into multiple bounded PrefixSort
+      // runs without falling back to timsort.
+      ASSERT_GT(spillStats.spillRuns, 1);
+      ASSERT_GT(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+    }
+
+    RowVectorPtr output = sortBuffer->getOutput(kNumInputs * 1'024);
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->size(), kNumInputs * 1'024);
+    for (vector_size_t row{1}; row < output->size(); ++row) {
+      int32_t cmp{0};
+      for (size_t k{0}; k < sortColumnIndices_.size() && cmp == 0; ++k) {
+        cmp = output->childAt(sortColumnIndices_[k])
+                  ->compare(
+                      output->childAt(sortColumnIndices_[k]).get(),
+                      row - 1,
+                      row,
+                      sortCompareFlags_[k])
+                  .value();
+      }
+      ASSERT_LE(cmp, 0);
+    }
+  }
+}
+
 // Regression test for an addInput OOM. Enabling 'useListRowIndex' on
 // SortBuffer's RowContainer (Velox #15698) makes RowContainer::newRow() push
 // each row pointer into a pool-backed 'rowPointers_' vector as input is

@@ -227,7 +227,8 @@ std::optional<common::SpillConfig> DriverCtx::makeSpillConfig(
           ? std::optional<common::PrefixSortConfig>(prefixSortConfig())
           : std::nullopt,
       fileCreateConfig,
-      queryConfig.windowSpillMinReadBatchRows());
+      queryConfig.windowSpillMinReadBatchRows(),
+      queryConfig.spillPrefixSortMaxBytes());
 }
 
 std::atomic_uint64_t BlockingState::numBlockedDrivers_{0};
