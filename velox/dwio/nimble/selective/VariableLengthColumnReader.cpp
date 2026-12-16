@@ -325,39 +325,73 @@ ListColumnReader::ListColumnReader(
   children_ = {child_.get()};
 }
 
+namespace {
+
+// Returns the 'numLengths' lengths that readNulls() decoded with the nulls of
+// the lists or maps that 'formatData' reads.
+const int32_t* preloadedLengths(
+    velox::dwio::common::FormatData& formatData,
+    uint64_t numLengths) {
+  const auto& lengths = formatData.as<NimbleData>().getPreloadedValues();
+  NIMBLE_CHECK_LE(numLengths * sizeof(int32_t), lengths->capacity());
+  return lengths->as<int32_t>();
+}
+
+// Skips 'numValues' rows of the lists or maps whose nulls and lengths
+// 'formatData' decodes, and moves each of 'children' past the elements of
+// those rows. Returns the number of non-null rows.
+uint64_t skipListOrMapRows(
+    uint64_t numValues,
+    velox::dwio::common::FormatData& formatData,
+    const std::vector<velox::dwio::common::SelectiveColumnReader*>& children,
+    velox::memory::MemoryPool* pool,
+    int64_t& childTargetReadOffset) {
+  const auto numRows = static_cast<velox::vector_size_t>(numValues);
+  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
+      velox::bits::nwords(numRows), pool);
+  formatData.readNulls(numRows, /*incomingNulls=*/nullptr, nullsBuffer);
+  const auto* rawNulls = nullsBuffer->as<uint64_t>();
+  if (children.empty()) {
+    return velox::bits::countNonNulls(rawNulls, /*begin=*/0, numRows);
+  }
+
+  nimble::Vector<int32_t> lengths{pool, numValues};
+  std::memcpy(
+      lengths.data(),
+      preloadedLengths(formatData, numRows),
+      numRows * sizeof(int32_t));
+  const auto* rawLengths = lengths.data();
+  int64_t childElements{0};
+  for (velox::vector_size_t i = 0; i < numRows; ++i) {
+    if (velox::bits::isBitSet(rawNulls, i)) {
+      childElements += rawLengths[i];
+    }
+  }
+  for (auto* child : children) {
+    child->seekTo(
+        child->readOffset() + childElements, /*readsNullsOnly=*/false);
+  }
+  childTargetReadOffset += childElements;
+  return velox::bits::countNonNulls(rawNulls, /*begin=*/0, numRows);
+}
+
+} // namespace
+
 void ListColumnReader::readLengths(
     int32_t* lengths,
     int32_t numLengths,
     const uint64_t* nulls) {
   // Relies on the strong assumption about readNulls are called with exactly the
   // same row count.
-  VELOX_CHECK_LE(
-      numLengths * sizeof(int32_t),
-      formatData().as<NimbleData>().getPreloadedValues()->capacity());
   std::memcpy(
       lengths,
-      formatData().as<NimbleData>().getPreloadedValues()->as<int32_t>(),
+      preloadedLengths(formatData(), numLengths),
       numLengths * sizeof(int32_t));
 }
 
 uint64_t ListColumnReader::skip(uint64_t numValues) {
-  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
-      velox::bits::nwords(numValues), pool_);
-  auto nulls = nullsBuffer->as<uint64_t>();
-  formatData_->readNulls(numValues, nullptr, nullsBuffer);
-  if (child_) {
-    nimble::Vector<int32_t> buffer{pool_, numValues};
-    uint64_t childElements = 0;
-    readLengths(buffer.data(), numValues, nullptr);
-    for (size_t i = 0; i < numValues; ++i) {
-      if (velox::bits::isBitSet(nulls, i)) {
-        childElements += static_cast<size_t>(buffer[i]);
-      }
-    }
-    child_->seekTo(child_->readOffset() + childElements, false);
-    childTargetReadOffset_ += childElements;
-  }
-  return velox::bits::countNonNulls(nulls, 0, numValues);
+  return skipListOrMapRows(
+      numValues, *formatData_, children_, pool_, childTargetReadOffset_);
 }
 
 bool ListColumnReader::estimateMaterializedSize(
@@ -455,41 +489,6 @@ void makeMapChildrenReaders(
   }
 }
 
-template <typename ReadLengths>
-uint64_t skipMapChildren(
-    uint64_t numValues,
-    velox::memory::MemoryPool* memoryPool,
-    velox::dwio::common::FormatData& formatData,
-    velox::dwio::common::SelectiveColumnReader* keyReader,
-    velox::dwio::common::SelectiveColumnReader* elementReader,
-    int64_t& childTargetReadOffset,
-    ReadLengths&& readLengths) {
-  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
-      velox::bits::nwords(numValues), memoryPool);
-  auto nulls = nullsBuffer->as<uint64_t>();
-  formatData.readNulls(numValues, nullptr, nullsBuffer);
-  if (!keyReader && !elementReader) {
-    return velox::bits::countNonNulls(
-        nulls, 0, static_cast<uint32_t>(numValues));
-  }
-  nimble::Vector<int32_t> buffer{memoryPool, numValues};
-  uint64_t childElements = 0;
-  readLengths(buffer.data(), numValues, nullptr);
-  for (size_t i = 0; i < numValues; ++i) {
-    if (!velox::bits::isBitNull(nulls, i)) {
-      childElements += buffer[i];
-    }
-  }
-  if (keyReader) {
-    keyReader->seekTo(keyReader->readOffset() + childElements, false);
-  }
-  if (elementReader) {
-    elementReader->seekTo(elementReader->readOffset() + childElements, false);
-  }
-  childTargetReadOffset += childElements;
-  return velox::bits::countNonNulls(nulls, 0, numValues);
-}
-
 } // namespace
 
 MapColumnReader::MapColumnReader(
@@ -521,26 +520,15 @@ void MapColumnReader::readLengths(
     const uint64_t* nulls) {
   // Relies on the strong assumption about readNulls are called with exactly the
   // same row count.
-  VELOX_CHECK_LE(
-      numLengths * sizeof(int32_t),
-      formatData().as<NimbleData>().getPreloadedValues()->capacity());
   std::memcpy(
       lengths,
-      formatData().as<NimbleData>().getPreloadedValues()->as<int32_t>(),
+      preloadedLengths(formatData(), numLengths),
       numLengths * sizeof(int32_t));
 }
 
 uint64_t MapColumnReader::skip(uint64_t numValues) {
-  return skipMapChildren(
-      numValues,
-      pool_,
-      *formatData_,
-      keyReader_.get(),
-      elementReader_.get(),
-      childTargetReadOffset_,
-      [this](int32_t* lengths, int32_t numLengths, const uint64_t* nulls) {
-        readLengths(lengths, numLengths, nulls);
-      });
+  return skipListOrMapRows(
+      numValues, *formatData_, children_, pool_, childTargetReadOffset_);
 }
 
 bool MapColumnReader::estimateMaterializedSize(
@@ -580,26 +568,15 @@ void MapAsStructColumnReader::readLengths(
     const uint64_t* nulls) {
   // Relies on the strong assumption about readNulls are called with exactly the
   // same row count.
-  NIMBLE_CHECK_LE(
-      numLengths * sizeof(int32_t),
-      formatData().as<NimbleData>().getPreloadedValues()->capacity());
   std::memcpy(
       lengths,
-      formatData().as<NimbleData>().getPreloadedValues()->as<int32_t>(),
+      preloadedLengths(formatData(), numLengths),
       numLengths * sizeof(int32_t));
 }
 
 uint64_t MapAsStructColumnReader::skip(uint64_t numValues) {
-  return skipMapChildren(
-      numValues,
-      pool_,
-      *formatData_,
-      keyReader_.get(),
-      elementReader_.get(),
-      childTargetReadOffset_,
-      [this](int32_t* lengths, int32_t numLengths, const uint64_t* nulls) {
-        readLengths(lengths, numLengths, nulls);
-      });
+  return skipListOrMapRows(
+      numValues, *formatData_, children_, pool_, childTargetReadOffset_);
 }
 
 DeduplicatedReadHelper::DeduplicatedReadHelper(
