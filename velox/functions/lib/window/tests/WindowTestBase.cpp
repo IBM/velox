@@ -199,8 +199,12 @@ void WindowTestBase::rangeFrameTestImpl(
     const std::string& function,
     const RangeFrameBound& startBound,
     const RangeFrameBound& endBound,
-    bool unorderedColumns) {
-  auto size = 25;
+    bool unorderedColumns,
+    vector_size_t rowsPerKey) {
+  // ORDER BY keys are 0 to 24, each on 'rowsPerKey' rows. Partitions hold the
+  // keys that are equal modulo 5.
+  const auto size = 25 * rowsPerKey;
+  const auto key = [rowsPerKey](auto row) { return row / rowsPerKey; };
   // For frames with k RANGE PRECEDING/FOLLOWING, Velox requires the application
   // to add columns with the range frame boundary value computed according
   // to the frame type.
@@ -225,10 +229,10 @@ void WindowTestBase::rangeFrameTestImpl(
   // Compute frame boundary columns for asc/desc ORDER BY.
   auto offset = computeOffset(startBound);
   auto startColumn = makeFlatVector<int64_t>(
-      size, [offset](auto row) { return row + offset; });
+      size, [&key, offset](auto row) { return key(row) + offset; });
   offset = computeOffset(endBound);
   auto endColumn = makeFlatVector<int64_t>(
-      size, [offset](auto row) { return row + offset; });
+      size, [&key, offset](auto row) { return key(row) + offset; });
 
   RowVectorPtr vectors;
   // Velox frames require the column bounds.
@@ -248,16 +252,18 @@ void WindowTestBase::rangeFrameTestImpl(
     vectors = makeRowVector({
         endColumn,
         startColumn,
-        makeFlatVector<int64_t>(size, [](auto row) { return row; }),
-        makeFlatVector<int32_t>(size, [](auto row) { return row % 5; }),
+        makeFlatVector<int64_t>(size, key),
+        makeFlatVector<int32_t>(
+            size, [&key](auto row) { return key(row) % 5; }),
     });
     veloxFrame = "range between " + veloxFrameBound(startBound, "c1") +
         " and " + veloxFrameBound(endBound, "c0");
     overClause = "partition by c3 order by c2";
   } else {
     vectors = makeRowVector({
-        makeFlatVector<int32_t>(size, [](auto row) { return row % 5; }),
-        makeFlatVector<int64_t>(size, [](auto row) { return row; }),
+        makeFlatVector<int32_t>(
+            size, [&key](auto row) { return key(row) % 5; }),
+        makeFlatVector<int64_t>(size, key),
         startColumn,
         endColumn,
     });
@@ -298,7 +304,7 @@ void WindowTestBase::rangeFrameTestImpl(
   std::string columnsString = folly::join(", ", rowType->names());
   std::string querySql =
       fmt::format("SELECT {}, {} FROM tmp", columnsString, duckFunction);
-  SCOPED_TRACE(veloxFunction);
+  SCOPED_TRACE(fmt::format("{}, rows per key: {}", veloxFunction, rowsPerKey));
   assertQuery(op, querySql);
 }
 
@@ -307,8 +313,13 @@ void WindowTestBase::rangeFrameTest(
     const std::string& function,
     const RangeFrameBound& startBound,
     const RangeFrameBound& endBound) {
-  rangeFrameTestImpl(ascending, function, startBound, endBound, false);
-  rangeFrameTestImpl(ascending, function, startBound, endBound, true);
+  // With 3 rows per key, frame bounds fall on peer groups.
+  for (const vector_size_t rowsPerKey : {1, 3}) {
+    rangeFrameTestImpl(
+        ascending, function, startBound, endBound, false, rowsPerKey);
+    rangeFrameTestImpl(
+        ascending, function, startBound, endBound, true, rowsPerKey);
+  }
 }
 
 void WindowTestBase::testKRangeFrames(const std::string& function) {
@@ -317,6 +328,13 @@ void WindowTestBase::testKRangeFrames(const std::string& function) {
       true, function, {4, BoundType::kPreceding}, {2, BoundType::kFollowing});
   rangeFrameTest(
       false, function, {4, BoundType::kPreceding}, {2, BoundType::kFollowing});
+
+  // RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING. Keys in a partition are 5
+  // apart, so the bounds fall exactly on the previous and next keys.
+  rangeFrameTest(
+      true, function, {5, BoundType::kPreceding}, {5, BoundType::kFollowing});
+  rangeFrameTest(
+      false, function, {5, BoundType::kPreceding}, {5, BoundType::kFollowing});
 
   // RANGE BETWEEN 4 PRECEDING AND CURRENT ROW.
   rangeFrameTest(

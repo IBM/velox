@@ -1228,7 +1228,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameNanBounds) {
   SelectivityVector validFrames(numRows, true);
   partition->computeKRangeFrameBounds(
       true,
-      true,
       1,
       startRow,
       numRows,
@@ -1278,14 +1277,7 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFramePeerBounds) {
   std::vector<vector_size_t> frameBounds(numRows);
   SelectivityVector validFrames(numRows, true);
   partition->computeKRangeFrameBounds(
-      true,
-      false,
-      1,
-      0,
-      numRows,
-      peerStarts.data(),
-      frameBounds.data(),
-      validFrames);
+      true, 1, 0, numRows, peerStarts.data(), frameBounds.data(), validFrames);
 
   EXPECT_EQ(frameBounds[0], 0);
   EXPECT_EQ(frameBounds[1], 0);
@@ -1393,7 +1385,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameSearchBounds) {
     SelectivityVector validFrames(numRows, true);
     partition->computeKRangeFrameBounds(
         true,
-        true,
         1,
         startRow,
         numRows,
@@ -1404,7 +1395,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameSearchBounds) {
 
     validFrames.resizeFill(numRows, true);
     partition->computeKRangeFrameBounds(
-        false,
         false,
         2,
         startRow,
@@ -1883,6 +1873,42 @@ TEST_F(WindowTest, frameBoundOnOtherSide) {
   assertFrame(
       "RANGE BETWEEN minus_two PRECEDING AND minus_one FOLLOWING",
       {std::nullopt, 1, 3, 5, 7});
+}
+
+// Bound columns whose values go backward, on keys with several peers. The
+// frame of a row is the rows whose keys are in [off0, off1].
+TEST_F(WindowTest, kRangeFrameBoundsOutOfKeyOrder) {
+  auto input = makeRowVector(
+      {"c", "s", "off0", "off1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 7, 8}),
+          makeFlatVector<int64_t>({1, 1, 1, 2, 2, 3, 3, 3}),
+          makeFlatVector<int64_t>({0, 2, 1, 3, -1, 2, 1, 3}),
+          makeFlatVector<int64_t>({3, 1, 2, 1, 4, 3, 2, 9}),
+      });
+  auto plan =
+      PlanBuilder()
+          .values({input})
+          .window(
+              {"sum(c) OVER (ORDER BY s RANGE BETWEEN off0 PRECEDING AND off1 FOLLOWING)"})
+          .project({"w0"})
+          .planNode();
+
+  auto expected = makeRowVector({makeNullableFlatVector<int64_t>({
+      36, // Keys in [0, 3]: all rows.
+      std::nullopt, // Keys in [2, 1]: none.
+      15, // Keys in [1, 2]: rows 0 to 4.
+      std::nullopt, // Keys in [3, 1]: none.
+      36, // Keys in [-1, 4]: all rows.
+      30, // Keys in [2, 3]: rows 3 to 7.
+      15, // Keys in [1, 2]: rows 0 to 4.
+      21, // Keys in [3, 9]: rows 5 to 7.
+  })});
+  // Output batches of 3 rows compute the bounds in 3 calls.
+  AssertQueryBuilder(plan)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 3)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 3)
+      .assertResults(expected);
 }
 
 DEBUG_ONLY_TEST_F(WindowTest, reserveMemorySort) {

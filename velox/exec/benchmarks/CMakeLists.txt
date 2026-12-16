@@ -250,15 +250,39 @@ target_link_libraries(
   Folly::follybenchmark
 )
 
+add_library(velox_window_benchmark_base WindowBenchmarkBase.cpp)
+velox_add_test_headers(velox_window_benchmark_base WindowBenchmarkBase.h)
+
+target_link_libraries(
+  velox_window_benchmark_base
+  velox_aggregates
+  velox_exec
+  velox_exec_test_lib
+  velox_functions_prestosql
+  velox_vector_test_lib
+  velox_window
+  Folly::follybenchmark
+)
+
 add_executable(velox_rows_streaming_window_benchmark RowsStreamingWindowBenchmark.cpp)
 
 target_link_libraries(
   velox_rows_streaming_window_benchmark
-  velox_aggregates
   velox_exec
   velox_exec_test_lib
   velox_vector_test_lib
-  velox_window
+  velox_window_benchmark_base
+  Folly::follybenchmark
+)
+
+add_executable(velox_k_range_window_benchmark KRangeWindowBenchmark.cpp)
+
+target_link_libraries(
+  velox_k_range_window_benchmark
+  velox_exec
+  velox_exec_test_lib
+  velox_vector_test_lib
+  velox_window_benchmark_base
   Folly::follybenchmark
 )
 

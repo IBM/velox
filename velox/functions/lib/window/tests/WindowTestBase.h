@@ -217,6 +217,7 @@ class WindowTestBase : public exec::test::OperatorTestBase {
       const std::string& function,
       const RangeFrameBound& startBound,
       const RangeFrameBound& endBound,
-      bool unorderedColumns);
+      bool unorderedColumns,
+      vector_size_t rowsPerKey);
 };
 } // namespace facebook::velox::window::test

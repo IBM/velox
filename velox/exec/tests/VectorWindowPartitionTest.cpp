@@ -251,7 +251,7 @@ TEST_F(
   std::vector<vector_size_t> frameBounds(3);
   SelectivityVector validFrames(3, true);
   partition.computeKRangeFrameBounds(
-      true, true, 1, 2, 3, peerStarts.data(), frameBounds.data(), validFrames);
+      true, 1, 2, 3, peerStarts.data(), frameBounds.data(), validFrames);
 
   EXPECT_THAT(peerStarts, ::testing::ElementsAre(2, 3, 4));
   EXPECT_THAT(peerEnds, ::testing::ElementsAre(2, 3, 4));
@@ -288,7 +288,7 @@ TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsForNullOrderValues) {
   std::vector<vector_size_t> frameBounds(4);
   SelectivityVector validFrames(4, true);
   partition.computeKRangeFrameBounds(
-      true, true, 1, 0, 4, peerStarts.data(), frameBounds.data(), validFrames);
+      true, 1, 0, 4, peerStarts.data(), frameBounds.data(), validFrames);
 
   EXPECT_THAT(peerStarts, ::testing::ElementsAre(0, 0, 2, 3));
   EXPECT_THAT(peerEnds, ::testing::ElementsAre(1, 1, 2, 3));
@@ -296,34 +296,79 @@ TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsForNullOrderValues) {
   EXPECT_TRUE(validFrames.isAllSelected());
 }
 
+// Keys with several peers spread across blocks, and a bound column whose
+// values go backward and fall on either side of the current row:
+//
+//   Row          0  1  2  3  4  5  6  7  8  9 10 11
+//   Key          1  1  1  1  2  2  2  4  4  4  5  5
+//   Bound        0  3  1  5  4  0  2  6  1  3  9 -1
+//   Start bound  0  7  0 10  7  0  4 13  0  7 13  0
+//   End bound   -1  6  3 13  9 -1  6 13  3  6 13 -1
+//
+// A start bound is the first row whose key is at or after the bound value, and
+// an end bound is the last row whose key is at or before it. -1 and 13
+// (partition end + 1) mean the bound value is before or after every key.
 TEST_F(VectorWindowPartitionTest, computesKRangeFrameBoundsAcrossBlocks) {
   auto firstBlock = makeRowVector(
       {"s", "bound"},
       {
-          makeFlatVector<int32_t>({1, 1}),
-          makeFlatVector<int32_t>({1, 1}),
+          makeFlatVector<int64_t>({1, 1, 1, 1, 2}),
+          makeFlatVector<int64_t>({0, 3, 1, 5, 4}),
       });
   auto secondBlock = makeRowVector(
       {"s", "bound"},
       {
-          makeFlatVector<int32_t>({2, 3}),
-          makeFlatVector<int32_t>({2, 3}),
+          makeFlatVector<int64_t>({2, 2, 4, 4}),
+          makeFlatVector<int64_t>({0, 2, 6, 1}),
+      });
+  auto thirdBlock = makeRowVector(
+      {"s", "bound"},
+      {
+          makeFlatVector<int64_t>({4, 5, 5}),
+          makeFlatVector<int64_t>({3, 9, -1}),
       });
 
   auto partition = makePartition({0, 1}, {{0, core::SortOrder{true, true}}});
   partition.addRows(firstBlock, 0, firstBlock->size());
   partition.addRows(secondBlock, 0, secondBlock->size());
+  partition.addRows(thirdBlock, 0, thirdBlock->size());
 
-  std::vector<vector_size_t> peerStarts(4);
-  std::vector<vector_size_t> peerEnds(4);
-  partition.computePeerBuffers(0, 4, 0, 0, peerStarts.data(), peerEnds.data());
+  constexpr vector_size_t kNumRows = 12;
+  constexpr vector_size_t kPastEnd = kNumRows + 1;
+  std::vector<vector_size_t> peerStarts(kNumRows);
+  std::vector<vector_size_t> peerEnds(kNumRows);
+  partition.computePeerBuffers(
+      0, kNumRows, 0, 0, peerStarts.data(), peerEnds.data());
 
-  std::vector<vector_size_t> frameBounds(4);
-  SelectivityVector validFrames(4, true);
-  partition.computeKRangeFrameBounds(
-      true, false, 1, 0, 4, peerStarts.data(), frameBounds.data(), validFrames);
+  // Computes the bounds of rows [0, 5), [5, 8) and [8, 12) in turn, as for
+  // output batches, so that each call starts its search at its first row.
+  const std::vector<vector_size_t> batchStarts{0, 5, 8, kNumRows};
+  SelectivityVector validFrames(kNumRows, true);
+  const auto computeFrameBounds = [&](bool isStartBound) {
+    const auto& peerBounds = isStartBound ? peerStarts : peerEnds;
+    std::vector<vector_size_t> frameBounds(kNumRows);
+    for (size_t i = 0; i + 1 < batchStarts.size(); ++i) {
+      const auto start = batchStarts[i];
+      partition.computeKRangeFrameBounds(
+          isStartBound,
+          1,
+          start,
+          batchStarts[i + 1] - start,
+          peerBounds.data() + start,
+          frameBounds.data() + start,
+          validFrames);
+    }
+    return frameBounds;
+  };
 
-  EXPECT_THAT(frameBounds, ::testing::ElementsAre(0, 0, 2, 3));
+  EXPECT_THAT(
+      computeFrameBounds(true),
+      ::testing::ElementsAre(
+          0, 7, 0, 10, 7, 0, 4, kPastEnd, 0, 7, kPastEnd, 0));
+  EXPECT_THAT(
+      computeFrameBounds(false),
+      ::testing::ElementsAre(
+          -1, 6, 3, kPastEnd, 9, -1, 6, kPastEnd, 3, 6, kPastEnd, -1));
   EXPECT_TRUE(validFrames.isAllSelected());
 }
 

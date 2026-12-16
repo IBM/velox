@@ -19,23 +19,18 @@
 
 #include "velox/common/memory/Memory.h"
 #include "velox/core/QueryConfig.h"
-#include "velox/exec/Cursor.h"
-#include "velox/exec/OperatorType.h"
+#include "velox/exec/benchmarks/WindowBenchmarkBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
-#include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
-#include "velox/functions/prestosql/window/WindowFunctionsRegistration.h"
-#include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace facebook::velox;
-using namespace facebook::velox::exec;
-using namespace facebook::velox::test;
+using namespace facebook::velox::exec::test;
 
 namespace {
 
 constexpr int32_t kRowsPerVector = 10'000;
 constexpr int32_t kOutputBatchRows = 1'000;
 
-class RowsStreamingWindowBenchmark : public VectorTestBase {
+class RowsStreamingWindowBenchmark : public WindowBenchmarkBase {
  public:
   void addBenchmarks() {
     addBenchmarksForSize("10K", 1, 10'000);
@@ -44,13 +39,6 @@ class RowsStreamingWindowBenchmark : public VectorTestBase {
   }
 
  private:
-  struct TestCase {
-    std::string name;
-    std::vector<RowVectorPtr> data;
-    core::PlanNodePtr plan;
-    int64_t numRows;
-  };
-
   std::vector<RowVectorPtr> makeData(
       int32_t numVectors,
       int32_t rowsPerPartition) {
@@ -85,20 +73,20 @@ class RowsStreamingWindowBenchmark : public VectorTestBase {
       int32_t numVectors,
       int32_t rowsPerPartition) {
     auto data = makeData(numVectors, rowsPerPartition);
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowRank_" + sizeName,
         data,
         {"rank() over (partition by p order by s)"});
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowSum_" + sizeName,
         data,
         {"sum(v) over (partition by p order by s)"});
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowRankAndSum_" + sizeName,
         data,
         {"rank() over (partition by p order by s)",
          "sum(v) over (partition by p order by s)"});
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowSevenFunctions_" + sizeName,
         data,
         {"rank() over (partition by p order by s)",
@@ -111,19 +99,19 @@ class RowsStreamingWindowBenchmark : public VectorTestBase {
 
     // The cases above omit the frame clause, which parses to RANGE. Only a
     // ROWS frame reaches the retained-byte throttle, so these measure it.
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowRankRowsFrame_" + sizeName,
         data,
         {rowsFrame("rank()")});
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowSumRowsFrame_" + sizeName,
         data,
         {rowsFrame("sum(v)")});
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowRankAndSumRowsFrame_" + sizeName,
         data,
         {rowsFrame("rank()"), rowsFrame("sum(v)")});
-    addBenchmark(
+    addStreamingBenchmark(
         "rowsStreamingWindowSevenFunctionsRowsFrame_" + sizeName,
         data,
         {rowsFrame("rank()"),
@@ -141,92 +129,28 @@ class RowsStreamingWindowBenchmark : public VectorTestBase {
         "and current row)";
   }
 
-  void addBenchmark(
+  // Registers a benchmark of 'windowFunctions' in a streaming Window over
+  // 'data'.
+  void addStreamingBenchmark(
       const std::string& name,
       const std::vector<RowVectorPtr>& data,
       const std::vector<std::string>& windowFunctions) {
-    auto testCase = std::make_unique<TestCase>();
-    testCase->name = name;
-    testCase->data = data;
-    testCase->numRows = data.size() * kRowsPerVector;
-    testCase->plan = exec::test::PlanBuilder()
-                         .values(testCase->data)
-                         .streamingWindow(windowFunctions)
-                         .planNode();
-
-    const auto* test = testCase.get();
-    folly::addBenchmark(
-        __FILE__,
+    addBenchmark(
         name,
-        [this, test](folly::UserCounters& counters, unsigned iterations) {
-          CpuWallTiming windowTiming;
-          uint64_t numResultRows = 0;
-          for (auto i = 0; i < iterations; ++i) {
-            numResultRows += runOnce(*test, windowTiming);
-          }
-
-          BENCHMARK_SUSPEND {
-            counters["rows"] = folly::UserMetric(
-                static_cast<int64_t>(test->numRows),
-                folly::UserMetric::Type::METRIC);
-            counters["windowCpu"] = folly::UserMetric(
-                static_cast<double>(windowTiming.cpuNanos) / iterations / 1e9,
-                folly::UserMetric::Type::TIME);
-            counters["windowWall"] = folly::UserMetric(
-                static_cast<double>(windowTiming.wallNanos) / iterations / 1e9,
-                folly::UserMetric::Type::TIME);
-            folly::doNotOptimizeAway(numResultRows);
-          }
-          return iterations;
-        });
-
-    cases_.push_back(std::move(testCase));
+        PlanBuilder().values(data).streamingWindow(windowFunctions).planNode(),
+        data.size() * kRowsPerVector,
+        {{core::QueryConfig::kPreferredOutputBatchRows,
+          std::to_string(kOutputBatchRows)}});
   }
-
-  uint64_t runOnce(const TestCase& test, CpuWallTiming& windowTiming) const {
-    std::unique_ptr<TaskCursor> cursor;
-    BENCHMARK_SUSPEND {
-      CursorParameters params;
-      params.planNode = test.plan;
-      params.serialExecution = true;
-      params.queryConfigs = {
-          {core::QueryConfig::kPreferredOutputBatchRows,
-           std::to_string(kOutputBatchRows)}};
-      cursor = TaskCursor::create(params);
-    }
-
-    const auto numResultRows = cursor->countRows();
-
-    BENCHMARK_SUSPEND {
-      VELOX_CHECK_EQ(numResultRows, test.numRows);
-      const auto stats = cursor->task()->taskStats();
-      for (const auto& pipeline : stats.pipelineStats) {
-        for (const auto& op : pipeline.operatorStats) {
-          if (op.operatorType == OperatorType::kWindow) {
-            windowTiming.add(op.addInputTiming);
-            windowTiming.add(op.getOutputTiming);
-          }
-        }
-      }
-    }
-    return numResultRows;
-  }
-
-  std::vector<std::unique_ptr<TestCase>> cases_;
 };
-
-std::unique_ptr<RowsStreamingWindowBenchmark> benchmark;
 
 } // namespace
 
 int main(int argc, char** argv) {
   folly::Init init(&argc, &argv);
   memory::MemoryManager::initialize(memory::MemoryManager::Options{});
-  aggregate::prestosql::registerAllAggregateFunctions();
-  window::prestosql::registerAllWindowFunctions();
-  benchmark = std::make_unique<RowsStreamingWindowBenchmark>();
-  benchmark->addBenchmarks();
+  RowsStreamingWindowBenchmark benchmark;
+  benchmark.addBenchmarks();
   folly::runBenchmarks();
-  benchmark.reset();
   return 0;
 }
