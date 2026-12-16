@@ -325,7 +325,13 @@ class StreamReader {
   // view of a chunk of an earlier binding of the stream, rebound to the
   // encoding when it rebinds, or else a new view. The reader keeps the buffer
   // until the binding ends.
+  // Builds per-stream Encoding::Options for lazy EncodingView creation/rebind.
+  Encoding::Options makeEncodingOptions(
+      size_t streamIndex,
+      velox::Buffer* inputStringBuffer) const;
+
   std::unique_ptr<EncodingView> makeEncodingView(
+      size_t streamIndex,
       std::string_view encoding,
       velox::Buffer* inputStringBuffer,
       std::unique_ptr<EncodingView> view);
@@ -388,6 +394,14 @@ class StreamReader {
   // The indices of the streams whose entry of decodedStringBuffers_ is set, so
   // that reset() clears those without visiting every stream.
   std::vector<size_t> stringBufferStreams_;
+
+  // Per-stream shared dictionary alphabet for the current binding only, indexed
+  // in the layout of co_read() (empty when no alphabets were supplied). Never
+  // cached across batches: reset() clears this on every setStreams() /
+  // co_read(), matching the single-binding lifetime of streamBufferHolders_ and
+  // options_. Populated sequentially in bindStream() and read by lazy
+  // makeEncodingView() calls under parallel decoding.
+  std::vector<std::shared_ptr<const SharedDictionaryAlphabet>> streamAlphabets_;
 
   // Whether the stream at each index, in the layout of co_read(), holds
   // strings, from the scalar kind of its descriptor in type_. Bindings of a

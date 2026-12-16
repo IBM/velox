@@ -326,6 +326,7 @@ FieldReaderParams toReaderParams(
 struct StreamReader::CachedReader {
   // Decoders for present streams, keyed by stream id.
   folly::F14FastMap<uint32_t, std::unique_ptr<Decoder>> decodersByStreamId;
+  folly::F14FastMap<uint32_t, size_t> streamIndicesByStreamId;
 
   // Decoders of streams absent from the current stripe, keyed by stream id.
   // rebuildReader() moves a decoder here when its stream leaves and back when
@@ -495,18 +496,31 @@ StreamReader::CachedReader& StreamReader::reader() const {
   return *cachedReader_;
 }
 
+Encoding::Options StreamReader::makeEncodingOptions(
+    size_t streamIndex,
+    velox::Buffer* inputStringBuffer) const {
+  auto opts = options_;
+  opts.inputStringBuffer = inputStringBuffer;
+  if (stringStreams_[streamIndex]) {
+    opts.decodedStringBuffers = decodedStringBuffers_[streamIndex].get();
+  }
+  if (streamIndex < streamAlphabets_.size() &&
+      streamAlphabets_[streamIndex] != nullptr) {
+    opts.sharedDictionaryAlphabet = streamAlphabets_[streamIndex];
+  }
+  return opts;
+}
+
 std::unique_ptr<EncodingView> StreamReader::makeEncodingView(
+    size_t streamIndex,
     std::string_view encoding,
     velox::Buffer* inputStringBuffer,
     std::unique_ptr<EncodingView> view) {
-  // Points options_ to the chunk's buffer only while the view is created or
-  // rebound, which is safe because the streams bind one at a time, and spares
-  // a copy of the options for each chunk.
-  options_.inputStringBuffer = inputStringBuffer;
-  SCOPE_EXIT {
-    options_.inputStringBuffer = nullptr;
-  };
-  return rebindEncodingView(std::move(view), encoding, pool_, options_);
+  return rebindEncodingView(
+      std::move(view),
+      encoding,
+      pool_,
+      makeEncodingOptions(streamIndex, inputStringBuffer));
 }
 
 DecodedStringBuffers* StreamReader::ensureDecodedStringBuffers(
@@ -539,6 +553,7 @@ void StreamReader::reset() {
   decompressedChunks_.clear();
   loadedChunkBufferHolders_.clear();
   streamBufferHolders_.clear();
+  streamAlphabets_.clear();
 
   // Keeps the decoded string buffers, so that the strings of the next stripe
   // go on after those of this one, which its outputs may hold.
@@ -611,66 +626,65 @@ void StreamReader::bindStream(
     const std::function<void()>& bindDecoder) {
   loadChunks(stream, streamIndex);
 
-  // Gives the views of the stream's chunks buffers to decode strings into
-  // that only they share, so that a read of the stream holds a few buffers
-  // instead of at least one for each chunk. The decoder creates the
-  // views before it returns, and they keep a pointer to the buffers, which
-  // the reader owns, so options_ points to them only meanwhile.
-  options_.decodedStringBuffers = stringStreams_[streamIndex]
-      ? ensureDecodedStringBuffers(streamIndex)
-      : nullptr;
-  SCOPE_EXIT {
-    options_.decodedStringBuffers = nullptr;
-  };
-  const auto it = alphabets.find(static_cast<uint32_t>(streamIndex));
-  if (it == alphabets.end()) {
-    bindDecoder();
-    return;
+  // Pre-allocate the per-stream decoded string buffers sequentially while
+  // binding so lazy makeEncodingView() calls remain read-only and thread-safe
+  // under parallel decoding.
+  if (stringStreams_[streamIndex]) {
+    ensureDecodedStringBuffers(streamIndex);
   }
-
-  // setStreams() takes alphabets from the map or the options, not both. The
-  // decoder creates the views of the chunks before it returns, so options_
-  // carries the stream's alphabet only meanwhile.
-  NIMBLE_CHECK_NULL(options_.sharedDictionaryAlphabet);
-  options_.sharedDictionaryAlphabet = it->second;
-  SCOPE_EXIT {
-    options_.sharedDictionaryAlphabet.reset();
-  };
+  const auto it = alphabets.find(static_cast<uint32_t>(streamIndex));
+  if (it != alphabets.end()) {
+    // setStreams() takes alphabets from the map or the options, not both.
+    NIMBLE_CHECK_NULL(options_.sharedDictionaryAlphabet);
+    if (streamAlphabets_.size() <= streamIndex) {
+      streamAlphabets_.resize(stringStreams_.size());
+    }
+    streamAlphabets_[streamIndex] = it->second;
+  }
   bindDecoder();
 }
 
 void StreamReader::rebuildReader(
     std::span<const std::string_view> streams,
     const SharedDictionaryAlphabets& alphabets) {
-  const EncodingViewDecoder::EncodingViewFactory encodingViewFactory =
-      [this](
-          std::string_view encoding,
-          velox::Buffer* inputStringBuffer,
-          std::unique_ptr<EncodingView> view) {
-        return makeEncodingView(encoding, inputStringBuffer, std::move(view));
-      };
   auto& cachedReader = *cachedReader_;
   cachedReader.streamDecoders.assign(streams.size(), nullptr);
   cachedReader.decodersByStreamId.reserve(streams.size());
+  cachedReader.streamIndicesByStreamId.clear();
+  cachedReader.streamIndicesByStreamId.reserve(streams.size());
   for (size_t i{0}; i < streams.size(); ++i) {
     const auto streamId = inputOffsets_[i];
     if (streams[i].empty()) {
       cachedReader.keepDecoder(streamId);
       continue;
     }
+    cachedReader.streamIndicesByStreamId[streamId] = i;
 
     if (auto* decoder = cachedReader.findDecoder(streamId);
         decoder != nullptr) {
       bindStream(streams[i], i, alphabets, [&] {
         // @lint-ignore NULLSAFECLANG nullable-dereference
         decoder->rebind(
-            loadedChunks_, loadedChunkBufferHolders_, options_.bufferPool);
+            loadedChunks_,
+            loadedChunkBufferHolders_,
+            options_.bufferPool,
+            options_.useVarintRowCount);
       });
       cachedReader.streamDecoders[i] = decoder;
       continue;
     }
 
     // TODO: Support encodings without an EncodingView.
+    const EncodingViewDecoder::EncodingViewFactory encodingViewFactory =
+        [this, streamId](
+            std::string_view encoding,
+            velox::Buffer* inputStringBuffer,
+            std::unique_ptr<EncodingView> view) {
+          const auto streamIndex =
+              cachedReader_->streamIndicesByStreamId.at(streamId);
+          return makeEncodingView(
+              streamIndex, encoding, inputStringBuffer, std::move(view));
+        };
     std::unique_ptr<EncodingViewDecoder> decoder;
     bindStream(streams[i], i, alphabets, [&] {
       decoder = std::make_unique<EncodingViewDecoder>(
@@ -678,7 +692,8 @@ void StreamReader::rebuildReader(
           loadedChunkBufferHolders_,
           pool_,
           options_.bufferPool,
-          encodingViewFactory);
+          encodingViewFactory,
+          options_.useVarintRowCount);
     });
     cachedReader.streamDecoders[i] = decoder.get();
     cachedReader.decodersByStreamId.emplace(streamId, std::move(decoder));
@@ -717,7 +732,10 @@ void StreamReader::prepareRead(
       if (!streams[i].empty()) {
         bindStream(streams[i], i, alphabets, [&] {
           cachedReader_->streamDecoders[i]->rebind(
-              loadedChunks_, loadedChunkBufferHolders_, options_.bufferPool);
+              loadedChunks_,
+              loadedChunkBufferHolders_,
+              options_.bufferPool,
+              options_.useVarintRowCount);
         });
       }
     }

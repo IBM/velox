@@ -305,66 +305,6 @@ std::unique_ptr<EncodingView> takeViewToRebind(
   return releasedView;
 }
 
-// Gets the view of each of 'chunks' from 'encodingViewFactory', which it
-// passes the chunk, the buffer that holds it (the chunk's entry of
-// 'chunkBufferHolders', or null when that is empty) and the view to rebind,
-// if any: the entry of 'releasedViews' at the index of the chunk, or the entry
-// of 'spareViews' there when the released view has another encoding
-// (takeViewToRebind()). Appends each view, with the stream row where its chunk
-// ends, to 'boundChunks', which must be empty, and drops the released views
-// and spare views that no chunk took.
-void bindChunks(
-    std::span<const std::string_view> chunks,
-    std::span<const velox::BufferPtr> chunkBufferHolders,
-    const EncodingViewDecoder::EncodingViewFactory& encodingViewFactory,
-    std::vector<std::unique_ptr<EncodingView>>& releasedViews,
-    std::vector<std::unique_ptr<EncodingView>>& spareViews,
-    std::vector<detail::BoundChunk>& boundChunks) {
-  NIMBLE_CHECK(boundChunks.empty(), "Chunks must be bound to an empty list");
-  if (!chunkBufferHolders.empty()) {
-    NIMBLE_USER_CHECK_EQ(
-        chunkBufferHolders.size(),
-        chunks.size(),
-        "Chunk buffer holders must align with the chunks");
-  }
-  SCOPE_EXIT {
-    releasedViews.clear();
-  };
-  spareViews.resize(chunks.size());
-  boundChunks.reserve(chunks.size());
-  uint32_t endRow{0};
-  for (size_t i{0}; i < chunks.size(); ++i) {
-    const auto chunk = chunks[i];
-    auto* bufferHolder =
-        chunkBufferHolders.empty() ? nullptr : chunkBufferHolders[i].get();
-    if (bufferHolder != nullptr) {
-      checkHoldsChunk(*bufferHolder, chunk);
-    }
-    auto encodingView = encodingViewFactory(
-        chunk,
-        bufferHolder,
-        takeViewToRebind(
-            chunk,
-            i < releasedViews.size() ? std::move(releasedViews[i]) : nullptr,
-            spareViews[i]));
-    NIMBLE_CHECK_NOT_NULL(encodingView);
-    // @lint-ignore NULLSAFECLANG nullable-dereference
-    const auto& view = *encodingView;
-    if (!boundChunks.empty()) {
-      NIMBLE_CHECK_FILE_EQ(
-          view.dataType(),
-          boundChunks.front().view->dataType(),
-          "Encoding chunks of a stream must store the same data type");
-    }
-    NIMBLE_CHECK_FILE_LE(
-        view.rowCount(),
-        std::numeric_limits<uint32_t>::max() - endRow,
-        "Stream rows must fit in uint32_t");
-    endRow += view.rowCount();
-    boundChunks.push_back({std::move(encodingView), endRow});
-  }
-}
-
 } // namespace
 
 EncodingViewDecoder::EncodingViewDecoder(
@@ -372,13 +312,14 @@ EncodingViewDecoder::EncodingViewDecoder(
     std::span<const velox::BufferPtr> chunkBufferHolders,
     velox::memory::MemoryPool* pool,
     velox::BufferPool* bufferPool,
-    const EncodingViewFactory& encodingViewFactory)
+    const EncodingViewFactory& encodingViewFactory,
+    bool useVarintRowCount)
     : pool_{velox::checkedNotNull(pool)},
       encodingViewFactory_{encodingViewFactory} {
   NIMBLE_CHECK_NOT_NULL(
       encodingViewFactory_,
       "EncodingViewDecoder requires an EncodingView factory");
-  rebind(chunks, chunkBufferHolders, bufferPool);
+  rebind(chunks, chunkBufferHolders, bufferPool, useVarintRowCount);
 }
 
 EncodingViewDecoder::~EncodingViewDecoder() = default;
@@ -386,7 +327,8 @@ EncodingViewDecoder::~EncodingViewDecoder() = default;
 void EncodingViewDecoder::rebind(
     std::span<const std::string_view> chunks,
     std::span<const velox::BufferPtr> chunkBufferHolders,
-    velox::BufferPool* bufferPool) {
+    velox::BufferPool* bufferPool,
+    bool useVarintRowCount) {
   release();
 
   // A view that failed to rebind can be unusable, so a failed call keeps no
@@ -395,17 +337,58 @@ void EncodingViewDecoder::rebind(
     chunks_.clear();
     releasedViews_.clear();
     spareViews_.clear();
+    dataType_ = DataType::Undefined;
   };
   bufferPool_ = bufferPool;
   NIMBLE_CHECK(
       !chunks.empty(), "EncodingViewDecoder requires at least one chunk");
-  bindChunks(
-      chunks,
-      chunkBufferHolders,
-      encodingViewFactory_,
-      releasedViews_,
-      spareViews_,
-      chunks_);
+  bindChunks(chunks, chunkBufferHolders, useVarintRowCount);
+}
+
+void EncodingViewDecoder::bindChunks(
+    std::span<const std::string_view> chunks,
+    std::span<const velox::BufferPtr> chunkBufferHolders,
+    bool useVarintRowCount) {
+  NIMBLE_USER_CHECK(
+      chunkBufferHolders.empty() || chunkBufferHolders.size() == chunks.size(),
+      "Chunk buffer holders must align with the chunks");
+  if (releasedViews_.size() > chunks.size()) {
+    releasedViews_.resize(chunks.size());
+  }
+  spareViews_.resize(chunks.size());
+  chunks_.reserve(chunks.size());
+  uint32_t endRow{0};
+  for (size_t i{0}; i < chunks.size(); ++i) {
+    const auto chunk = chunks[i];
+    auto* const bufferHolder =
+        chunkBufferHolders.empty() ? nullptr : chunkBufferHolders[i].get();
+    if (bufferHolder != nullptr) {
+      checkHoldsChunk(*bufferHolder, chunk);
+    }
+    auto remaining = chunk;
+    const auto prefix = EncodingPrefix::consume(remaining, useVarintRowCount);
+    const auto chunkDataType = EncodingPrefix::readDataType(prefix);
+    const auto rowCount =
+        EncodingPrefix::readRowCount(prefix, useVarintRowCount);
+    if (i == 0) {
+      dataType_ = chunkDataType;
+    } else {
+      NIMBLE_CHECK_FILE_EQ(
+          chunkDataType,
+          dataType_,
+          "Encoding chunks of a stream must store the same data type");
+    }
+    NIMBLE_CHECK_FILE_LE(
+        rowCount,
+        std::numeric_limits<uint32_t>::max() - endRow,
+        "Stream rows must fit in uint32_t");
+    endRow += rowCount;
+    chunks_.push_back(
+        {.view = nullptr,
+         .chunk = chunk,
+         .bufferHolder = bufferHolder,
+         .endRow = endRow});
+  }
 }
 
 void EncodingViewDecoder::release() {
@@ -413,13 +396,45 @@ void EncodingViewDecoder::release() {
   if (chunks_.empty()) {
     return;
   }
-  NIMBLE_CHECK(
-      releasedViews_.empty(), "Bound chunks must have no released views");
-  releasedViews_.reserve(chunks_.size());
-  for (auto& chunk : chunks_) {
-    releasedViews_.emplace_back(std::move(chunk.view));
+  if (releasedViews_.size() < chunks_.size()) {
+    releasedViews_.resize(chunks_.size());
+  }
+  for (size_t i{0}; i < chunks_.size(); ++i) {
+    if (chunks_[i].view != nullptr) {
+      releasedViews_[i] = std::move(chunks_[i].view);
+    }
   }
   chunks_.clear();
+}
+
+EncodingView& EncodingViewDecoder::ensureChunkView(size_t chunkIndex) {
+  auto& bound = chunks_[chunkIndex];
+  if (bound.view != nullptr) {
+    return *bound.view;
+  }
+  if (spareViews_.size() <= chunkIndex) {
+    spareViews_.resize(chunks_.size());
+  }
+  std::unique_ptr<EncodingView> previous;
+  if (chunkIndex < releasedViews_.size()) {
+    previous = std::move(releasedViews_[chunkIndex]);
+  }
+  auto view = encodingViewFactory_(
+      bound.chunk,
+      bound.bufferHolder,
+      takeViewToRebind(
+          bound.chunk, std::move(previous), spareViews_[chunkIndex]));
+  NIMBLE_CHECK_NOT_NULL(view);
+  NIMBLE_CHECK_FILE_EQ(
+      view->dataType(),
+      dataType_,
+      "Encoding chunks of a stream must store the same data type");
+  NIMBLE_CHECK_FILE_EQ(
+      view->rowCount(),
+      bound.endRow - chunkStartRow(chunkIndex),
+      "Encoding chunk row count does not match prefix");
+  bound.view = std::move(view);
+  return *bound.view;
 }
 
 bool EncodingViewDecoder::holdsStringBuffers(
@@ -711,7 +726,7 @@ uint32_t EncodingViewDecoder::readRows(
     void* output) {
   // A single chunk starts at stream row zero, so its rows are the stream rows.
   if (chunks_.size() == 1) {
-    return chunks_.front().view->read(rows, setNull, addStringBuffer, output);
+    return ensureChunkView(0).read(rows, setNull, addStringBuffer, output);
   }
 
   const auto valueWidth = decodedValueWidth(dataType());
@@ -736,14 +751,15 @@ uint32_t EncodingViewDecoder::readRows(
       chunkRows.push_back(rows[rowIndex] - startRow);
       ++rowIndex;
     }
-    numNonNulls += chunks_[chunkIndex].view->read(
-        chunkRows,
-        [&setNull, outputOffset](uint32_t index) {
-          setNull(outputOffset + index);
-        },
-        addStringBuffer,
-        static_cast<char*>(output) +
-            static_cast<size_t>(outputOffset) * valueWidth);
+    numNonNulls += ensureChunkView(chunkIndex)
+                       .read(
+                           chunkRows,
+                           [&setNull, outputOffset](uint32_t index) {
+                             setNull(outputOffset + index);
+                           },
+                           addStringBuffer,
+                           static_cast<char*>(output) +
+                               static_cast<size_t>(outputOffset) * valueWidth);
   }
   return numNonNulls;
 }
@@ -755,7 +771,7 @@ uint32_t EncodingViewDecoder::readRanges(
     void* output) {
   // A single chunk starts at stream row zero, so its rows are the stream rows.
   if (chunks_.size() == 1) {
-    return chunks_.front().view->read(ranges, setNull, addStringBuffer, output);
+    return ensureChunkView(0).read(ranges, setNull, addStringBuffer, output);
   }
 
   const auto valueWidth = decodedValueWidth(dataType());
@@ -791,14 +807,16 @@ uint32_t EncodingViewDecoder::readRanges(
         nextRangeRow = ranges[rangeIndex].startRow;
       }
     }
-    numNonNulls += chunks_[chunkIndex].view->read(
-        chunkRanges,
-        [&setNull, chunkOutputOffset](uint32_t index) {
-          setNull(chunkOutputOffset + index);
-        },
-        addStringBuffer,
-        static_cast<char*>(output) +
-            static_cast<size_t>(chunkOutputOffset) * valueWidth);
+    numNonNulls +=
+        ensureChunkView(chunkIndex)
+            .read(
+                chunkRanges,
+                [&setNull, chunkOutputOffset](uint32_t index) {
+                  setNull(chunkOutputOffset + index);
+                },
+                addStringBuffer,
+                static_cast<char*>(output) +
+                    static_cast<size_t>(chunkOutputOffset) * valueWidth);
   }
   return numNonNulls;
 }

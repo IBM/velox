@@ -31,15 +31,22 @@ namespace facebook::nimble {
 namespace detail {
 class StringRetainer;
 
-// Holds the view of one chunk bound to an EncodingViewDecoder and where the
-// chunk ends in the stream.
+// Holds one lazily bound chunk of an EncodingViewDecoder and where the chunk
+// ends in the stream. `view` stays null until the chunk is first read and is
+// constructed on demand from `chunk` and `bufferHolder`, which must remain
+// alive until release() or rebind() clears `chunks_`.
 struct BoundChunk {
-  // Random-access view over the chunk's encoded values.
+  // Random-access view over the chunk's encoded values, or null until first
+  // read when lazily bound.
   std::unique_ptr<EncodingView> view;
+
+  // Raw encoding bytes and optional buffer holder for lazy view construction.
+  std::string_view chunk;
+  velox::Buffer* bufferHolder{nullptr};
 
   // First stream row after this chunk. The chunk starts at the previous
   // chunk's endRow, or at row zero.
-  uint32_t endRow;
+  uint32_t endRow{0};
 };
 } // namespace detail
 
@@ -86,7 +93,8 @@ class EncodingViewDecoder final : public Decoder {
       std::span<const velox::BufferPtr> chunkBufferHolders,
       velox::memory::MemoryPool* pool,
       velox::BufferPool* bufferPool,
-      const EncodingViewFactory& encodingViewFactory);
+      const EncodingViewFactory& encodingViewFactory,
+      bool useVarintRowCount);
 
   ~EncodingViewDecoder() override;
 
@@ -100,13 +108,17 @@ class EncodingViewDecoder final : public Decoder {
   /// spare before it goes to the factory when it has the encoding of the
   /// chunk, so that a stream whose chunks alternate between two encodings
   /// rebinds the views of both.
+  /// Only the uncompressed EncodingPrefix of each chunk is parsed up front to
+  /// compute row boundaries and validate data type; EncodingView construction
+  /// (and encoding-level decompression) is deferred until a chunk is read.
   /// The reads of `chunks` take scratch buffers from `bufferPool` when it is
   /// not null, until the next rebind() or release(). A failed call leaves the
   /// decoder released without views to rebind.
   void rebind(
       std::span<const std::string_view> chunks,
       std::span<const velox::BufferPtr> chunkBufferHolders,
-      velox::BufferPool* bufferPool);
+      velox::BufferPool* bufferPool,
+      bool useVarintRowCount);
 
   /// Unbinds the current chunks so their bytes can be freed. Keeps their views
   /// for the next rebind(): they read the bytes no more, but keep the buffers
@@ -216,9 +228,21 @@ class EncodingViewDecoder final : public Decoder {
       std::span<const RowRange> ranges,
       uint32_t numRows);
 
+  // Binds `chunks` lazily by parsing only each chunk's uncompressed
+  // EncodingPrefix for row boundaries and data type; EncodingView construction
+  // is deferred until ensureChunkView().
+  void bindChunks(
+      std::span<const std::string_view> chunks,
+      std::span<const velox::BufferPtr> chunkBufferHolders,
+      bool useVarintRowCount);
+
+  // Returns the view for `chunkIndex`, constructing it on demand when lazily
+  // bound.
+  EncodingView& ensureChunkView(size_t chunkIndex);
+
   // Returns the data type that every bound chunk stores.
   DataType dataType() const {
-    return chunks_.front().view->dataType();
+    return dataType_;
   }
 
   // Memory pool used to allocate retained string buffers.
@@ -230,6 +254,9 @@ class EncodingViewDecoder final : public Decoder {
   // Returns temporary decode storage to the caller-owned cache of the bound
   // chunks, which each rebind() sets.
   velox::BufferPool* bufferPool_{nullptr};
+
+  // Common data type stored by every bound chunk.
+  DataType dataType_{DataType::Undefined};
 
   // Bound chunks in stream order.
   std::vector<detail::BoundChunk> chunks_;

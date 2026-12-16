@@ -1275,12 +1275,18 @@ TEST_F(StreamReaderTest, rejectsAlphabetsFromBothMapAndOptions) {
   // The mapped stream binds first, so the unmapped stream checks that the
   // alphabet of the mapped stream does not stay in the options of the binding.
   {
+    auto output = velox::BaseVector::create(
+        velox::ROW({"mapped", "unmapped"}, {velox::BIGINT(), velox::BIGINT()}),
+        2,
+        pool_.get());
+    const std::array<RowRange, 1> ranges{{{0, 2}}};
+    reader.setStreams(
+        streams,
+        /*streamBufferHolders=*/{},
+        {{1, makeAlphabet<int64_t>({10, 20})}},
+        /*options=*/{});
     NIMBLE_ASSERT_USER_THROW(
-        reader.setStreams(
-            streams,
-            /*streamBufferHolders=*/{},
-            {{1, makeAlphabet<int64_t>({10, 20})}},
-            /*options=*/{}),
+        runRead(reader, ranges, /*outputOffset=*/0, output),
         "Shared dictionary encoding requires an alphabet.");
   }
 }
@@ -1540,6 +1546,7 @@ TEST_F(StreamReaderTest, rejectsUnsupportedEncodingViews) {
   expectUnsupported([&] {
     reader.setStreams(
         streams, /*streamBufferHolders=*/{}, /*alphabets=*/{}, /*options=*/{});
+    runRead(reader, ranges, /*outputOffset=*/0, output);
   });
 }
 
@@ -1549,22 +1556,23 @@ TEST_F(StreamReaderTest, rejectsSharedDictionaryStreamWithoutAlphabet) {
       StreamDescriptor{0, ScalarKind::Int64});
   StreamReader reader{type, pool_.get(), /*options=*/{}};
   const std::array<std::string_view, 1> streams{stream};
+  auto output = velox::BaseVector::create(velox::BIGINT(), 2, pool_.get());
+  const std::array<RowRange, 1> ranges{{{0, 2}}};
 
+  reader.setStreams(
+      streams, /*streamBufferHolders=*/{}, /*alphabets=*/{}, /*options=*/{});
   NIMBLE_ASSERT_USER_THROW(
-      reader.setStreams(
-          streams,
-          /*streamBufferHolders=*/{},
-          /*alphabets=*/{},
-          /*options=*/{}),
+      runRead(reader, ranges, /*outputOffset=*/0, output),
       "Shared dictionary encoding requires an alphabet.");
 
   // An alphabet keyed by another stream does not serve this one.
+  reader.setStreams(
+      streams,
+      /*streamBufferHolders=*/{},
+      {{1, makeAlphabet<int64_t>({10, 20})}},
+      /*options=*/{});
   NIMBLE_ASSERT_USER_THROW(
-      reader.setStreams(
-          streams,
-          /*streamBufferHolders=*/{},
-          {{1, makeAlphabet<int64_t>({10, 20})}},
-          /*options=*/{}),
+      runRead(reader, ranges, /*outputOffset=*/0, output),
       "Shared dictionary encoding requires an alphabet.");
 }
 
