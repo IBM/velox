@@ -57,6 +57,14 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-non-virtual-dtor")
 if("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 17.0.0)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-missing-template-arg-list-after-template-kw")
 endif()
+# GCC 13+ removed transitive <cstdint> includes; DuckDB 0.8.1 headers (e.g.
+# third_party/fsst/libfsst.hpp) use uint8_t..uint64_t without including it.
+if(
+  "${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU"
+  AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0.0
+)
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include cstdint")
+endif()
 
 FetchContent_MakeAvailable(duckdb)
 

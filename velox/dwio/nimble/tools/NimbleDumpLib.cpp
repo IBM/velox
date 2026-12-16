@@ -222,12 +222,16 @@ struct EncodingHistogramValue {
   size_t bytes;
 };
 
+using EncodingHistogramMap = std::unordered_map<
+    GroupingKey,
+    EncodingHistogramValue,
+    GroupingKeyHash,
+    GroupingKeyEqual>;
+
 struct HistogramRowCompare {
-  size_t operator()(
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& lhs,
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& rhs) const {
+  bool operator()(
+      const EncodingHistogramMap::const_iterator& lhs,
+      const EncodingHistogramMap::const_iterator& rhs) const {
     const auto lhsEncoding = lhs->first.encodingType;
     const auto rhsEncoding = rhs->first.encodingType;
     const auto lhsSize = lhs->second.bytes;
@@ -778,12 +782,7 @@ void NimbleDumpLib::emitHistogram(
   options.ioOptions.emplace(pool_.get())
       .setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
   auto tabletReader = TabletReader::create(file_, pool_.get(), options);
-  std::unordered_map<
-      GroupingKey,
-      EncodingHistogramValue,
-      GroupingKeyHash,
-      GroupingKeyEqual>
-      encodingHistogram;
+  EncodingHistogramMap encodingHistogram;
   const std::unordered_map<std::string, CompressionType> compressionMap{
       {toString(CompressionType::Uncompressed), CompressionType::Uncompressed},
       {toString(CompressionType::Zstd), CompressionType::Zstd},
@@ -838,9 +837,7 @@ void NimbleDumpLib::emitHistogram(
        {"Storage %", 10, Alignment::Right}},
       noHeader);
 
-  std::vector<
-      std::unordered_map<GroupingKey, EncodingHistogramValue>::const_iterator>
-      rows;
+  std::vector<EncodingHistogramMap::const_iterator> rows;
   for (auto it = encodingHistogram.begin(); it != encodingHistogram.end();
        ++it) {
     rows.emplace_back(it);

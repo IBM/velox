@@ -158,12 +158,16 @@ struct EncodingHistogramValue {
   size_t bytes;
 };
 
+using EncodingHistogramMap = std::unordered_map<
+    GroupingKey,
+    EncodingHistogramValue,
+    GroupingKeyHash,
+    GroupingKeyEqual>;
+
 struct HistogramRowCompare {
-  size_t operator()(
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& lhs,
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& rhs) const {
+  bool operator()(
+      const EncodingHistogramMap::const_iterator& lhs,
+      const EncodingHistogramMap::const_iterator& rhs) const {
     const auto lhsEncoding = lhs->first.encodingType;
     const auto rhsEncoding = rhs->first.encodingType;
     const auto lhsSize = lhs->second.bytes;
