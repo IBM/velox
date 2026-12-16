@@ -254,6 +254,11 @@ TEST_F(ScanSpecTest, testFilterOnConstant) {
 // say it holds 0 through 99.
 class StatisticsOnlyReader : public dwio::common::Reader {
  public:
+  StatisticsOnlyReader() = default;
+
+  StatisticsOnlyReader(uint64_t valueCount, std::optional<bool> hasNull)
+      : valueCount_{valueCount}, hasNull_{hasNull} {}
+
   std::optional<uint64_t> numberOfRows() const override {
     return 100;
   }
@@ -261,8 +266,8 @@ class StatisticsOnlyReader : public dwio::common::Reader {
   std::unique_ptr<dwio::common::ColumnStatistics> columnStatistics(
       uint32_t /*index*/) const override {
     return std::make_unique<dwio::common::IntegerColumnStatistics>(
-        /*valueCount=*/100,
-        /*hasNull=*/false,
+        valueCount_,
+        hasNull_,
         /*rawSize=*/std::nullopt,
         /*size=*/std::nullopt,
         /*min=*/0,
@@ -285,6 +290,8 @@ class StatisticsOnlyReader : public dwio::common::Reader {
   }
 
  private:
+  const uint64_t valueCount_{100};
+  const std::optional<bool> hasNull_{false};
   const RowTypePtr rowType_{ROW("c0", BIGINT())};
   const std::shared_ptr<const dwio::common::TypeWithId> typeWithId_{
       dwio::common::TypeWithId::create(rowType_)};
@@ -322,6 +329,24 @@ TEST_F(ScanSpecTest, testFilters) {
         std::make_shared<BigintRange>(100, 200, false));
     EXPECT_TRUE(testFilters(scanSpec, reader));
   }
+}
+
+// Some DWRF files have statistics counting more values than the file has rows,
+// e.g. 15 values and a has-null of true in a file of 8 rows. They do not show
+// that the column has no nulls, so IS NULL must not skip the file.
+TEST_F(ScanSpecTest, testFiltersIsNullWithInconsistentStatistics) {
+  auto isNullPasses = [](const StatisticsOnlyReader& reader) {
+    ScanSpec scanSpec("<root>");
+    scanSpec.addField("c0", 0)->setFilter(std::make_shared<IsNull>());
+    return testFilters(scanSpec, reader);
+  };
+
+  EXPECT_FALSE(isNullPasses(StatisticsOnlyReader{100, false}));
+  EXPECT_FALSE(isNullPasses(StatisticsOnlyReader{100, std::nullopt}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{99, false}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{150, true}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{150, std::nullopt}));
+  EXPECT_TRUE(isNullPasses(StatisticsOnlyReader{100, true}));
 }
 
 // A child added after a snapshot was taken appears at the end of the next one.

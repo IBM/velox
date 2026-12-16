@@ -390,13 +390,16 @@ bool testFilter(
   // Has-null statistics is often not set. Hence, we supplement it with
   // number-of-values statistic to detect no-null columns more often.
   // Number-of-values is the number of non-null values. When it is equal to
-  // total number of values, we know there are no nulls.
+  // total number of values, we know there are no nulls. Some files have
+  // statistics counting more values than the file has rows; they prove
+  // nothing about nulls, and neither overrides a has-null of true.
   if (stats->getNumberOfValues().has_value()) {
     if (stats->getNumberOfValues().value() == 0) {
       // Column is all null.
       return filter->testNull();
     }
-    mayHaveNull = stats->getNumberOfValues().value() < totalRows;
+    mayHaveNull = stats->getNumberOfValues().value() != totalRows ||
+        stats->hasNull().value_or(false);
   }
 
   if (!mayHaveNull && filter->kind() == common::FilterKind::kIsNull) {
