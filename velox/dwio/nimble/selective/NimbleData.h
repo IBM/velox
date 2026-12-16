@@ -209,6 +209,7 @@ class NimbleData : public velox::dwio::common::FormatData {
 
 class NimbleParams : public velox::dwio::common::FormatParams {
  public:
+  /// 'nimbleType' must outlive the params, as a type of the file schema does.
   NimbleParams(
       velox::memory::MemoryPool& pool,
       velox::dwio::common::SplitStats& stats,
@@ -238,10 +239,21 @@ class NimbleParams : public velox::dwio::common::FormatParams {
         generateLazyChildren_{generateLazyChildren},
         lazyColumnIo_(lazyColumnIo) {}
 
+  /// Rejects a temporary 'nimbleType', which the params would refer to after
+  /// it is destroyed.
+  template <typename... Args>
+  NimbleParams(
+      velox::memory::MemoryPool& pool,
+      velox::dwio::common::SplitStats& stats,
+      std::shared_ptr<const Type>&& nimbleType,
+      Args&&... args) = delete;
+
   std::unique_ptr<velox::dwio::common::FormatData> toFormatData(
       const std::shared_ptr<const velox::dwio::common::TypeWithId>& /*type*/,
       const velox::common::ScanSpec& /*scanSpec*/) override;
 
+  /// Returns the params of a child column of type 'type', which must outlive
+  /// them, as a type of the file schema does.
   NimbleParams makeChildParams(const std::shared_ptr<const Type>& type) {
     NimbleParams childParams(
         pool(),
@@ -260,6 +272,10 @@ class NimbleParams : public velox::dwio::common::FormatParams {
         generateLazyChildren_);
     return childParams;
   }
+
+  /// Rejects a temporary 'type', which the params would refer to after it is
+  /// destroyed.
+  NimbleParams makeChildParams(std::shared_ptr<const Type>&& type) = delete;
 
   const std::shared_ptr<const Type>& nimbleType() const {
     return nimbleType_;
@@ -327,7 +343,10 @@ class NimbleParams : public velox::dwio::common::FormatParams {
   }
 
  private:
-  const std::shared_ptr<const Type> nimbleType_;
+  // Refers to a type of the file schema, which outlives the params like
+  // 'streams_' and 'encodingFactory_' do. Holds no reference count, because
+  // the readers make and drop child params for each FlatMap key of each stripe.
+  const std::shared_ptr<const Type>& nimbleType_;
   StripeStreams* const streams_{nullptr};
   RowSizeTracker* const rowSizeTracker_{nullptr};
   const bool preserveFlatMapsInMemory_{false};
