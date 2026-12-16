@@ -51,6 +51,35 @@ enum class SortInputOrder {
   kSortedExceptLast,
 };
 
+/// Vector encoding of the encoded input columns.
+enum class SortInputEncoding {
+  kFlat,
+  /// Dictionary over the batch's values in shuffled order.
+  kDictionary,
+  /// Dictionary over a tenth as many values as the batch has rows, so values
+  /// repeat.
+  kDictionaryRepeated,
+  /// Dictionary that adds 5% nulls over values without nulls.
+  kDictionaryWithNulls,
+  /// One value for the whole batch.
+  kConstant,
+};
+
+/// Input columns that 'SortInputEncoding' applies to.
+enum class SortEncodedColumns {
+  kKeys,
+  kPayload,
+  kAll,
+};
+
+/// Characters of generated strings.
+enum class SortStringCharset {
+  /// Lowercase ASCII letters.
+  kAscii,
+  /// A mix of 1- to 4-byte UTF-8 characters.
+  kUtf8,
+};
+
 /// Describes one sort benchmark: the input, how it is encoded, and how the
 /// sort runs. The defaults are the baseline that benchmark sections vary one
 /// dimension at a time.
@@ -85,6 +114,12 @@ struct SortBenchmarkCase {
   /// How the rows are arranged relative to the sort order.
   SortInputOrder order{SortInputOrder::kRandom};
 
+  /// Fraction of key values that are edge cases: strings with 0x00 and 0xFF
+  /// bytes, and timestamps that differ only in nanoseconds. Any fraction above
+  /// zero also has REAL and DOUBLE keys include the fuzzer's NaN, infinities
+  /// and signed zeros, at the fuzzer's own rates.
+  double specialValueRatio{0};
+
   /// Length of generated strings, in characters, not counting the shared
   /// prefix. The maximum length if 'variableStringLength'.
   size_t stringLength{40};
@@ -95,8 +130,18 @@ struct SortBenchmarkCase {
   /// Length of a prefix that all string keys share.
   size_t sharedStringPrefixLength{0};
 
+  SortStringCharset stringCharset{SortStringCharset::kAscii};
+
   /// Fraction of null values in each column.
   double nullRatio{0.05};
+
+  SortInputEncoding encoding{SortInputEncoding::kFlat};
+
+  SortEncodedColumns encodedColumns{SortEncodedColumns::kKeys};
+
+  /// Flattens the encoded columns after encoding them: the same values as
+  /// 'encoding' gives, in flat vectors. The reference of an encoded case.
+  bool flattenEncoded{false};
 
   /// Rows per input batch.
   vector_size_t batchSize{1'024};

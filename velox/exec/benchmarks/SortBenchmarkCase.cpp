@@ -27,11 +27,30 @@
 namespace facebook::velox::exec {
 namespace {
 
+// Fraction of nulls that SortInputEncoding::kDictionaryWithNulls adds.
+constexpr double kDictionaryNullRatio{0.05};
+
 // Number of runs of SortInputOrder::kSortedRuns.
 constexpr size_t kNumSortedRuns{16};
 
 // Pairs of rows that SortInputOrder::kNearlySorted swaps, per row.
 constexpr double kNearlySortedSwapsPerRow{0.01};
+
+// Edge-case strings: empty, zero bytes that tie with zero padding, and 0xFF
+// bytes that sort after all other bytes.
+const std::vector<std::string>& specialStrings() {
+  static const std::vector<std::string> kStrings{
+      std::string(""),
+      std::string("\0", 1),
+      std::string("a"),
+      std::string("a\0", 2),
+      std::string("a\0\0", 3),
+      std::string("\xff"),
+      std::string("\xff\xff"),
+      std::string("a\xff"),
+  };
+  return kStrings;
+}
 
 // Returns a fuzzer of 'size' rows for one column. Sets every option the
 // generated values depend on, so that a change to the fuzzer's defaults does
@@ -39,6 +58,7 @@ constexpr double kNearlySortedSwapsPerRow{0.01};
 VectorFuzzer makeFuzzer(
     const SortBenchmarkCase& testCase,
     vector_size_t size,
+    bool isKey,
     uint64_t seed,
     memory::MemoryPool* pool) {
   VectorFuzzer::Options options;
@@ -47,11 +67,21 @@ VectorFuzzer makeFuzzer(
   options.useRandomNullPattern = false;
   options.stringLength = testCase.stringLength;
   options.stringVariableLength = testCase.variableStringLength;
-  options.charEncodings = {fuzzer::ASCII};
+  options.charEncodings = testCase.stringCharset == SortStringCharset::kAscii
+      ? std::vector<fuzzer::UTF8CharList>{fuzzer::ASCII}
+      : std::vector<fuzzer::UTF8CharList>{
+            fuzzer::ASCII,
+            fuzzer::UNICODE_CASE_SENSITIVE,
+            fuzzer::EXTENDED_UNICODE,
+            fuzzer::MATHEMATICAL_SYMBOLS,
+        };
   options.timestampPrecision = fuzzer::FuzzerTimestampPrecision::kNanoSeconds;
+  const bool specialFloats = isKey && testCase.specialValueRatio > 0;
   options.dataSpec = {
-      .includeNaN = false,
-      .includeInfinity = false,
+      .includeNaN = specialFloats,
+      .includeInfinity = specialFloats,
+      .includeNegativeInfinity = specialFloats,
+      .includeSignedZeros = specialFloats,
       .includeNegative = true,
   };
   options.allowLazyVector = false;
@@ -118,6 +148,28 @@ BufferPtr makeValueIndices(
   return indices;
 }
 
+// Replaces a 'ratio' fraction of the non-null values of 'column' with edge
+// cases that the fuzzer does not generate: strings with 0x00 and 0xFF bytes,
+// and timestamps of the same second that differ in nanoseconds.
+void addSpecialValues(const VectorPtr& column, double ratio, uint64_t seed) {
+  std::mt19937_64 rng{seed};
+  std::bernoulli_distribution isSpecial(ratio);
+  const auto kind = column->typeKind();
+  for (vector_size_t row = 0; row < column->size(); ++row) {
+    if (column->isNullAt(row) || !isSpecial(rng)) {
+      continue;
+    }
+    if (kind == TypeKind::VARCHAR || kind == TypeKind::VARBINARY) {
+      const auto& strings = specialStrings();
+      column->asFlatVector<StringView>()->set(
+          row, StringView(strings[rng() % strings.size()]));
+    } else if (kind == TypeKind::TIMESTAMP) {
+      column->asFlatVector<Timestamp>()->set(
+          row, Timestamp(0, rng() % 1'000'000'000));
+    }
+  }
+}
+
 // Returns a flat column of 'size' rows. Payload columns and keys of distinct
 // values hold random values. Keys of repeated values pick each row's value
 // among 'numDistinctValues' random values.
@@ -128,7 +180,7 @@ VectorPtr makeColumn(
     bool isKey,
     uint64_t seed,
     memory::MemoryPool* pool) {
-  auto fuzzer = makeFuzzer(testCase, size, seed, pool);
+  auto fuzzer = makeFuzzer(testCase, size, isKey, seed, pool);
   const bool repeated =
       isKey && testCase.cardinality != SortKeyCardinality::kDistinct;
   VectorPtr column = repeated
@@ -149,6 +201,11 @@ VectorPtr makeColumn(
         size,
         column);
     BaseVector::flattenVector(column);
+  }
+
+  // Edge-case values the fuzzer does not generate.
+  if (isKey && testCase.specialValueRatio > 0) {
+    addSpecialValues(column, testCase.specialValueRatio, seed + 2);
   }
   return column;
 }
@@ -215,6 +272,89 @@ RowVectorPtr arrangeRows(
   return result;
 }
 
+// Returns 'column' in the case's encoding.
+VectorPtr encodeColumn(
+    const VectorPtr& column,
+    SortInputEncoding encoding,
+    std::mt19937_64& rng,
+    memory::MemoryPool* pool) {
+  const auto size = column->size();
+  switch (encoding) {
+    case SortInputEncoding::kFlat:
+      return column;
+
+    // Shuffled indices over all the values.
+    case SortInputEncoding::kDictionary: {
+      auto indices = allocateIndices(size, pool);
+      auto* rawIndices = indices->asMutable<vector_size_t>();
+      std::iota(rawIndices, rawIndices + size, 0);
+      std::shuffle(rawIndices, rawIndices + size, rng);
+      return BaseVector::wrapInDictionary(nullptr, indices, size, column);
+    }
+
+    // Random indices over the first tenth of the values.
+    case SortInputEncoding::kDictionaryRepeated: {
+      const auto baseSize = std::max<vector_size_t>(1, size / 10);
+      auto indices = allocateIndices(size, pool);
+      auto* rawIndices = indices->asMutable<vector_size_t>();
+      for (vector_size_t i = 0; i < size; ++i) {
+        rawIndices[i] = static_cast<vector_size_t>(rng() % baseSize);
+      }
+      return BaseVector::wrapInDictionary(
+          nullptr, indices, size, column->slice(0, baseSize));
+    }
+
+    // Identity indices, with nulls added by the dictionary.
+    case SortInputEncoding::kDictionaryWithNulls: {
+      auto indices = allocateIndices(size, pool);
+      auto* rawIndices = indices->asMutable<vector_size_t>();
+      std::iota(rawIndices, rawIndices + size, 0);
+      auto nulls = allocateNulls(size, pool);
+      auto* rawNulls = nulls->asMutable<uint64_t>();
+      std::bernoulli_distribution isNull(kDictionaryNullRatio);
+      for (vector_size_t i = 0; i < size; ++i) {
+        bits::setNull(rawNulls, i, isNull(rng));
+      }
+      return BaseVector::wrapInDictionary(nulls, indices, size, column);
+    }
+
+    // The batch's first value for every row.
+    case SortInputEncoding::kConstant:
+      return BaseVector::wrapInConstant(size, 0, column);
+  }
+  VELOX_UNREACHABLE();
+}
+
+// Returns 'batch' with the case's encoding applied to its encoded columns.
+RowVectorPtr encodeBatch(
+    const RowVectorPtr& batch,
+    const SortBenchmarkCase& testCase,
+    std::mt19937_64& rng,
+    memory::MemoryPool* pool) {
+  if (testCase.encoding == SortInputEncoding::kFlat) {
+    return batch;
+  }
+  std::vector<VectorPtr> columns;
+  for (column_index_t i = 0; i < batch->childrenSize(); ++i) {
+    const bool isKey = i < testCase.numKeys();
+    const bool encode = testCase.encodedColumns == SortEncodedColumns::kAll ||
+        (isKey && testCase.encodedColumns == SortEncodedColumns::kKeys) ||
+        (!isKey && testCase.encodedColumns == SortEncodedColumns::kPayload);
+    if (!encode) {
+      columns.push_back(batch->childAt(i));
+      continue;
+    }
+
+    // Encode, then flatten for the flat reference of the same values.
+    auto column = encodeColumn(batch->childAt(i), testCase.encoding, rng, pool);
+    if (testCase.flattenEncoded) {
+      BaseVector::flattenVector(column);
+    }
+    columns.push_back(std::move(column));
+  }
+  return std::make_shared<RowVector>(
+      pool, batch->type(), nullptr, batch->size(), std::move(columns));
+}
 } // namespace
 
 RowTypePtr SortBenchmarkCase::rowType() const {
@@ -263,7 +403,8 @@ vector_size_t SortBenchmarkCase::resolveNumRows() const {
 
   // Lay out the prefix sort entries as the default config would.
   const common::PrefixSortConfig defaultConfig;
-  const bool hasNulls = nullRatio > 0;
+  const bool hasNulls =
+      nullRatio > 0 || encoding == SortInputEncoding::kDictionaryWithNulls;
   std::vector<std::optional<uint32_t>> maxStringLengths;
   maxStringLengths.reserve(keyTypes.size());
   for (const auto& type : keyTypes) {
@@ -312,11 +453,12 @@ std::vector<RowVectorPtr> SortBenchmarkCase::makeInput(
 
   // Split into batches.
   const auto rowsPerBatch = std::min<vector_size_t>(batchSize, size);
+  std::mt19937_64 encodingRng{type->size()};
   std::vector<RowVectorPtr> batches;
   for (vector_size_t offset = 0; offset < size; offset += rowsPerBatch) {
     auto batch = std::static_pointer_cast<RowVector>(
         input->slice(offset, std::min(rowsPerBatch, size - offset)));
-    batches.push_back(std::move(batch));
+    batches.push_back(encodeBatch(batch, *this, encodingRng, pool));
   }
   return batches;
 }
