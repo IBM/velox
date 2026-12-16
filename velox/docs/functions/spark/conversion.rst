@@ -361,6 +361,25 @@ Valid examples
   SELECT cast(cast(0.0000000123 as decimal(38, 10)) as string); -- '1.23E-8' (ANSI OFF) / '0.0000000123' (ANSI ON)
   SELECT try_cast(cast(0.0000000123 as decimal(38, 10)) as string); -- '0.0000000123'
 
+.. _spark-calendar-interval-cast:
+
+From INTERVAL
+^^^^^^^^^^^^^
+
+Casting Spark's :doc:`CalendarInterval </develop/types>` type to ``VARCHAR``
+formats months as years and remaining months, preserves days, and splits
+microseconds into hours, minutes and seconds. Zero-valued fields are omitted;
+an all-zero interval is ``0 seconds``. Fractional seconds have up to six
+digits, with trailing zeros removed. Negative components retain their signs.
+
+For example, an interval with 14 months, 5 days and 3,723,000,001 microseconds
+casts to ``1 years 2 months 5 days 1 hours 2 minutes 3.000001 seconds``.
+A null interval casts to null.
+
+The cast is available after explicit ``registerCalendarIntervalType()``
+registration. Casts from ``VARCHAR`` to ``INTERVAL`` and from ``INTERVAL`` to
+other types are not supported.
+
 From TIMESTAMP
 ^^^^^^^^^^^^^^
 
