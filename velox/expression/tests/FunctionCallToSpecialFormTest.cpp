@@ -171,7 +171,6 @@ TEST_F(FunctionCallToSpecialFormTest, tryCall) {
 }
 
 TEST_F(FunctionCallToSpecialFormTest, signatures) {
-  // 'case' is left out: its signatures follow the registered 'eq' functions.
   struct Expected {
     std::string name;
     std::string signatures;
@@ -183,6 +182,7 @@ TEST_F(FunctionCallToSpecialFormTest, signatures) {
       {"try", "(T) -> T", true},
       {"and", "(boolean,boolean...) -> boolean", false},
       {"or", "(boolean,boolean...) -> boolean", false},
+      {"case", "(T,T,R) -> R", false},
       {"switch", "(boolean,T) -> T", false},
       {"row_constructor", "(T) -> row(T)", false},
       // No signature describes these forms.

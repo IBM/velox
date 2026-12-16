@@ -1653,10 +1653,10 @@ TEST_P(ParameterizedExprTest, opaque) {
 TEST_P(ParameterizedExprTest, switchExpr) {
   vector_size_t size = 1'000;
   auto vector = makeRowVector(
-      {makeFlatVector<int32_t>(size, [](auto row) { return row; }),
-       makeFlatVector<int32_t>(
+      {makeFlatVector<int64_t>(size, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(
            size, [](auto row) { return row; }, nullEvery(5)),
-       makeConstant<int32_t>(0, size)});
+       makeConstant<int64_t>(0, size)});
 
   auto result =
       evaluate("case c0 when 7 then 1 when 11 then 2 else 0 end", vector);
@@ -1762,20 +1762,15 @@ TEST_P(ParameterizedExprTest, switchExpr) {
   assertEqualVectors(expected, result);
 }
 
-// Simple CASE expressions with an explicit subject are now routed through
-// CaseExpr (emitted as "case" by parseCaseExpr).  CaseExpr evaluates
-// the subject exactly once per row and reuses the cached vector for each WHEN
-// comparison via the pre-resolved 'eq' VectorFunction.
-
 TEST_P(ParameterizedExprTest, caseExprBasic) {
   // Verify correct value matching and null propagation for a simple CASE with
   // a deterministic column subject.
   vector_size_t size = 1'000;
   auto vector = makeRowVector(
-      {makeFlatVector<int32_t>(size, [](auto row) { return row % 3; }),
-       makeFlatVector<int32_t>(
+      {makeFlatVector<int64_t>(size, [](auto row) { return row % 3; }),
+       makeFlatVector<int64_t>(
            size, [](auto row) { return row % 3; }, nullEvery(5)),
-       makeConstant<int32_t>(0, size)});
+       makeConstant<int64_t>(0, size)});
 
   // Basic matching.
   auto result =
@@ -1820,6 +1815,15 @@ TEST_P(ParameterizedExprTest, caseExprBasic) {
   assertEqualVectors(expected, result);
 }
 
+TEST_P(ParameterizedExprTest, caseExprNestedNulls) {
+  const auto input = makeRowVector(
+      {makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]", "[2]"}),
+       makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]", "[3]"})});
+  assertEqualVectors(
+      makeFlatVector<int64_t>({0, 0, 1, 2}),
+      evaluate("case c0 when c1 then 1 when c0 then 2 else 0 end", input));
+}
+
 TEST_P(ParameterizedExprTest, caseExprNonConstantThen) {
   // THEN clauses that reference input columns (not constants).
   vector_size_t size = 1'000;
@@ -1854,7 +1858,7 @@ TEST_P(ParameterizedExprTest, caseExprRandSubjectEvaluatedOnce) {
       {makeFlatVector<int64_t>(size, [](auto row) { return row; })});
 
   auto result = evaluate(
-      "case cast(floor(rand() * 3.0) as integer)"
+      "case cast(floor(rand() * 3.0) as bigint)"
       " when 0 then 0"
       " when 1 then 1"
       " when 2 then 2"
@@ -1879,7 +1883,7 @@ TEST_P(ParameterizedExprTest, caseExprWhenNullNeverMatches) {
   // so WHEN NULL never matches any row — including rows where the subject
   // itself is null.  The value 3 (THEN result of WHEN NULL) must never appear.
   vector_size_t size = 1'000;
-  auto vector = makeRowVector({makeFlatVector<int32_t>(
+  auto vector = makeRowVector({makeFlatVector<int64_t>(
       size, [](auto row) { return row % 3; }, nullEvery(5))});
 
   auto result = evaluate(
@@ -1887,7 +1891,7 @@ TEST_P(ParameterizedExprTest, caseExprWhenNullNeverMatches) {
       " when 0 then 0"
       " when 1 then 1"
       " when 2 then 2"
-      " when null then 3"
+      " when cast(null as bigint) then 3"
       " end",
       vector);
 
@@ -1910,7 +1914,15 @@ TEST_P(ParameterizedExprTest, caseExprWhenNullNeverMatches) {
 }
 
 TEST_P(ParameterizedExprTest, caseExprSanityChecks) {
-  auto vector = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
+  auto vector = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+
+  // A later WHEN must also match the subject during type resolution.
+  VELOX_ASSERT_THROW(
+      parseExpression(
+          "case c0 when 7 then 1 when cast(11 as integer) then 2 end",
+          ROW("c0", BIGINT())),
+      "All WHEN values must have the same type as the subject. "
+      "Expected BIGINT, got INTEGER.");
 
   // Then clauses have different types.
   VELOX_ASSERT_THROW(
@@ -3466,8 +3478,8 @@ TEST_P(ParameterizedExprTest, toSql) {
   // SWITCH.
   testToSql("if(a > 0, 1, 10)", rowType);
   testToSql("if(a = 10, true, false)", rowType);
-  testToSql("case a when 7 then 1 when 11 then 2 else 0 end", rowType);
-  testToSql("case a when 7 then 1 when 11 then 2 when 17 then 3 end", rowType);
+  testToSql("case b when 7 then 1 when 11 then 2 else 0 end", rowType);
+  testToSql("case b when 7 then 1 when 11 then 2 when 17 then 3 end", rowType);
   // Use a::bigint explicitly so the subject and the THEN-clause expression
   // both go through the same ExprCompiler cast path, avoiding a CSE
   // divergence between the original and re-compiled expression trees.

@@ -350,7 +350,7 @@ TEST_F(ExprStatsTest, specialForms) {
 
   // CASE (simple CASE — subject evaluated once).
   events.clear();
-  evaluate("case c0 when 7 then 1 when 11 then 2 else 0 end", data);
+  evaluate("case c0::bigint when 7 then 1 when 11 then 2 else 0 end", data);
   ASSERT_EQ(1, events.size());
   stats = events.back().stats;
 
