@@ -15,6 +15,7 @@ add_library(
   nimble_velox_selective
   ChunkedDecoder.cpp
   ColumnReader.cpp
+  CustomColumnDecoder.cpp
   FlatMapColumnReader.cpp
   FlatMapKeyNode.cpp
   IntegerColumnReader.cpp
@@ -46,6 +47,7 @@ add_library(
   FloatingPointColumnReader.h
   FlatMapKeyNode.h
   FlatMapColumnReader.h
+  CustomColumnDecoder.h
   ColumnReader.h
   ColumnLoader.h
   ChunkedDecoder.h
