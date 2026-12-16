@@ -121,11 +121,22 @@ int32_t SpillMergeStream::compare(const MergeStream& other) const {
 void SpillMergeStream::close() {
   VELOX_CHECK(!closed_);
   closed_ = true;
+  childArgs_.clear();
   rowVector_.reset();
   decoded_.clear();
   rows_.resize(0);
   index_ = 0;
   size_ = 0;
+}
+
+const std::vector<VectorPtr>& SpillMergeStream::initChildArgs(
+    column_index_t index) {
+  VELOX_CHECK_LT(index, rowVector_->childrenSize());
+  if (childArgs_.empty()) {
+    childArgs_.resize(rowVector_->childrenSize());
+  }
+  childArgs_[index].push_back(rowVector_->childAt(index));
+  return childArgs_[index];
 }
 
 SpillState::SpillState(

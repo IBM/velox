@@ -808,6 +808,73 @@ TEST_P(SpillTest, orderedReaderUsesReadAheadExecutor) {
   EXPECT_GT(nativeExecutor.numAdds(), 0);
 }
 
+TEST_P(SpillTest, childAsArgs) {
+  constexpr int kNumBatches = 6;
+  constexpr int kNumRowsPerBatch = 100;
+  const SpillPartitionId partitionId{0};
+  setupSpillState({partitionId}, kGB, 0, kNumBatches, kNumRowsPerBatch);
+
+  SpillPartition spillPartition(partitionId, state_->finish(partitionId));
+  common::SpillConfig spillConfig;
+  spillConfig.readBufferSize = 1 << 20;
+  spillConfig.writeBufferSize = 1 << 20;
+  spillConfig.updateAndCheckSpillLimitCb = [](int64_t) {};
+
+  auto merge =
+      spillPartition.createOrderedReader(spillConfig, pool(), &spillStats_);
+  ASSERT_NE(merge, nullptr);
+
+  int32_t numBatchesRead{0};
+  for (auto i = 0; i < values_.size(); ++i) {
+    auto* stream = merge->next();
+    ASSERT_NE(stream, nullptr) << i;
+
+    bool isLastRow{false};
+    const auto rowIndex = stream->currentIndex(&isLastRow);
+    if (rowIndex == 0) {
+      EXPECT_EQ(stream->current()->childAt(0).use_count(), 1);
+    }
+
+    const auto& args = stream->childAsArgs(0);
+    ASSERT_EQ(args.size(), 1);
+    EXPECT_EQ(args[0].get(), stream->current()->childAt(0).get());
+    EXPECT_EQ(&stream->childAsArgs(0), &args);
+    EXPECT_EQ(stream->current()->childAt(0).use_count(), 2);
+
+    if (values_[i].has_value()) {
+      ASSERT_EQ(
+          values_[i].value(),
+          args[0]->asUnchecked<FlatVector<int64_t>>()->valueAt(rowIndex));
+    } else {
+      ASSERT_TRUE(args[0]->isNullAt(rowIndex));
+    }
+
+    stream->pop();
+    if (isLastRow) {
+      ++numBatchesRead;
+    }
+  }
+  ASSERT_EQ(merge->next(), nullptr);
+  EXPECT_GT(numBatchesRead, 1);
+
+  auto rowVector = makeRowVector({
+      makeFlatVector<int64_t>({1, 2}),
+      makeFlatVector<int64_t>({10, 20}),
+      makeFlatVector<int64_t>({100, 200}),
+  });
+  exec::test::TestingSpillMergeStream stream(0, {}, rowVector);
+  const auto& columnZeroArgs = stream.childAsArgs(0);
+  const auto& columnTwoArgs = stream.childAsArgs(2);
+  const auto& columnOneArgs = stream.childAsArgs(1);
+  EXPECT_EQ(columnZeroArgs.at(0).get(), rowVector->childAt(0).get());
+  EXPECT_EQ(columnOneArgs.at(0).get(), rowVector->childAt(1).get());
+  EXPECT_EQ(columnTwoArgs.at(0).get(), rowVector->childAt(2).get());
+
+  stream.pop();
+  stream.pop();
+  VELOX_ASSERT_THROW(stream.childAsArgs(0), "SpillMergeStream is closed");
+}
+
 TEST_P(SpillTest, spillState) {
   // Set the target file size to a large value to avoid new file creation
   // triggered by batch write.

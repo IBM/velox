@@ -97,6 +97,17 @@ class SpillMergeStream : public MergeStream {
     return decoded_[index];
   }
 
+  /// Returns the 'index'th child of 'rowVector_' in a reusable single-element
+  /// vector for APIs (such as Aggregate) that take column vectors as
+  /// 'const std::vector<VectorPtr>&'.
+  const std::vector<VectorPtr>& childAsArgs(column_index_t index) {
+    VELOX_CHECK(!closed_, "SpillMergeStream is closed");
+    if (index < childArgs_.size() && !childArgs_[index].empty()) {
+      return childArgs_[index];
+    }
+    return initChildArgs(index);
+  }
+
   /// Returns the estimated row size based on the vector received from the
   /// merge source.
   std::optional<int64_t> estimateRowSize() const {
@@ -115,6 +126,9 @@ class SpillMergeStream : public MergeStream {
 
   // loads the next 'rowVector' and sets 'decoded_' if this is initialized.
   void setNextBatch() {
+    for (auto& args : childArgs_) {
+      args.clear();
+    }
     nextBatch();
     if (!decoded_.empty()) {
       ensureRows();
@@ -160,6 +174,15 @@ class SpillMergeStream : public MergeStream {
 
   // Covers all rows inn 'rowVector_' Set if 'decoded_' is non-empty.
   SelectivityVector rows_;
+
+ private:
+  // Populates and returns 'childArgs_[index]' for the current batch.
+  const std::vector<VectorPtr>& initChildArgs(column_index_t index);
+
+  // Caches single-element argument vectors for children of 'rowVector_' in the
+  // current batch. Cleared before loading the next batch so children keep a
+  // single owner for buffer reuse.
+  std::vector<std::vector<VectorPtr>> childArgs_;
 };
 
 /// A source of spilled RowVectors coming from a file.
