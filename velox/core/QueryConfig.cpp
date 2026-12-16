@@ -198,6 +198,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
 
     // Hash probe.
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeFinishEarlyOnEmptyBuild);
+    VELOX_REGISTER_QUERY_CONFIG(kNestedLoopJoinFinishEarlyOnEmptyBuild);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeDynamicFilterPushdownEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeStringDynamicFilterPushdownEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kHashProbeBloomFilterPushdownMaxSize);

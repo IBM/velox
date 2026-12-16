@@ -16,6 +16,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/NestedLoopJoinBuild.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/BackpressureTestNode.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
@@ -510,6 +511,40 @@ TEST_F(NestedLoopJoinTest, zeroColumnBuild) {
            .planNode();
 
   assertQuery(op, "SELECT * FROM t");
+}
+
+TEST_F(NestedLoopJoinTest, innerJoinEmptyBuildFinishesEarly) {
+  std::vector<RowVectorPtr> probeVectors;
+  for (auto i = 0; i < 10; ++i) {
+    probeVectors.push_back(makeRowVector({sequence<int32_t>(100, i * 100)}));
+  }
+  const auto buildVectors = {makeRowVector({sequence<int32_t>(5)})};
+  for (const auto finishEarly : {false, true}) {
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    core::PlanNodeId probeId;
+    auto plan = PlanBuilder(planNodeIdGenerator)
+                    .values(probeVectors)
+                    .capturePlanNodeId(probeId)
+                    .nestedLoopJoin(
+                        PlanBuilder(planNodeIdGenerator)
+                            .values(buildVectors)
+                            .filter("c0 < 0")
+                            .project({"c0 AS u0"})
+                            .planNode(),
+                        {"c0", "u0"},
+                        core::JoinType::kInner)
+                    .planNode();
+    std::shared_ptr<Task> task;
+    const auto result =
+        AssertQueryBuilder(plan)
+            .config(
+                core::QueryConfig::kNestedLoopJoinFinishEarlyOnEmptyBuild,
+                finishEarly ? "true" : "false")
+            .copyResults(pool(), task);
+    EXPECT_EQ(result->size(), 0);
+    const auto stats = exec::toPlanStats(task->taskStats());
+    EXPECT_EQ(stats.at(probeId).outputRows, finishEarly ? 0 : 1'000);
+  }
 }
 
 TEST_F(NestedLoopJoinTest, bigintArray) {

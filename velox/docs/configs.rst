@@ -191,6 +191,11 @@ Generic Configuration
      - integer
      - 1000
      - The minimum number of table rows that can trigger the parallel hash join table build.
+   * - nested_loop_join_finish_early_on_empty_build
+     - bool
+     - false
+     - If true, an inner nested loop join with no build rows finishes without
+       reading its probe side.
    * - hash_probe_dynamic_filter_pushdown_enabled
      - bool
      - true

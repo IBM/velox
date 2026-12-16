@@ -954,6 +954,16 @@ class QueryConfig {
       false,
       "Finish hash probe early on empty build table.")
 
+  /// If true, an inner nested loop join with no build rows finishes without
+  /// reading its probe side.
+  VELOX_QUERY_CONFIG(
+      kNestedLoopJoinFinishEarlyOnEmptyBuild,
+      nestedLoopJoinFinishEarlyOnEmptyBuild,
+      "nested_loop_join_finish_early_on_empty_build",
+      bool,
+      false,
+      "Finish an inner nested loop join early on an empty build side.")
+
   /// Whether hash probe can generate any dynamic filter and push down to
   /// upstream operators.
   VELOX_QUERY_CONFIG(
