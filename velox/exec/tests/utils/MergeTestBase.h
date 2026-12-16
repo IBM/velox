@@ -107,9 +107,17 @@ class TestingSpillMergeStream : public SpillMergeStream {
       uint32_t id,
       const std::vector<SpillSortKey>& sortingKeys,
       RowVectorPtr rowVector)
-      : id_(id), sortingKeys_(sortingKeys) {
-    rowVector_ = rowVector;
-    size_ = rowVector_->size();
+      : TestingSpillMergeStream(
+            id,
+            sortingKeys,
+            std::vector<RowVectorPtr>{std::move(rowVector)}) {}
+
+  TestingSpillMergeStream(
+      uint32_t id,
+      const std::vector<SpillSortKey>& sortingKeys,
+      std::vector<RowVectorPtr> batches)
+      : id_(id), sortingKeys_(sortingKeys), batches_(std::move(batches)) {
+    setNextBatch();
   }
 
   uint32_t id() const override {
@@ -125,6 +133,14 @@ class TestingSpillMergeStream : public SpillMergeStream {
   void nextBatch() override {
     VELOX_CHECK(!closed_);
     index_ = 0;
+    while (nextBatchIndex_ < batches_.size()) {
+      auto& candidate = batches_[nextBatchIndex_++];
+      if (candidate != nullptr && candidate->size() > 0) {
+        rowVector_ = std::move(candidate);
+        size_ = rowVector_->size();
+        return;
+      }
+    }
     size_ = 0;
     close();
     rowVector_.reset();
@@ -137,6 +153,10 @@ class TestingSpillMergeStream : public SpillMergeStream {
 
   uint32_t id_;
   const std::vector<SpillSortKey> sortingKeys_;
+  // Ordered sequence of input batches yielded across nextBatch() calls.
+  std::vector<RowVectorPtr> batches_;
+  // Index of the next batch in 'batches_' to load in nextBatch().
+  size_t nextBatchIndex_{0};
 };
 
 // Test data for merging.

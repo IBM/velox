@@ -10931,6 +10931,100 @@ TEST(EncodedKeyBoundsTest, isPointLookup) {
   }
 }
 
+TEST_F(KeyEncoderTest, encodeSingleRowMatchesBatchEncoding) {
+  const std::vector<std::string> values = {
+      "",
+      std::string("\0", 1),
+      std::string("\x01", 1),
+      std::string("\0\x01", 2),
+      std::string("\x01\0", 2),
+      std::string("\x02", 1),
+      "abc",
+      std::string("a\0b\x01\xFF", 6),
+      std::string(40, 'q'),
+      std::string(20, 'q') + std::string("\0", 1) + std::string(20, 'r'),
+  };
+  auto strCol = makeFlatVector<std::string>(values);
+  DecodedVector decoded(*strCol);
+  auto input = makeRowVector({"k"}, {strCol});
+  const auto rowType = asRowType(input->type());
+
+  for (bool ascending : {true, false}) {
+    auto encoder = KeyEncoder::create(
+        {"k"}, rowType, {velox::core::SortOrder{ascending, true}}, pool_.get());
+    std::vector<char> buffer;
+    std::vector<std::string_view> fullKeys;
+    encoder->encode(input, fullKeys, [&buffer](size_t size) -> void* {
+      buffer.resize(size);
+      return buffer.data();
+    });
+
+    for (vector_size_t row{0}; row < static_cast<vector_size_t>(values.size());
+         ++row) {
+      const std::string_view expected = fullKeys[row];
+      {
+        std::vector<uint8_t> out(expected.size() + 2, 0xAAu);
+        uint32_t offset{2};
+        EXPECT_TRUE(
+            KeyEncoder::encode(
+                TypeKind::VARCHAR,
+                decoded,
+                row,
+                ascending,
+                true,
+                out.data(),
+                offset));
+        EXPECT_EQ(
+            std::string_view(
+                reinterpret_cast<const char*>(out.data() + 2), offset - 2),
+            expected);
+      }
+      for (uint32_t maxBytes{0};
+           maxBytes <= static_cast<uint32_t>(expected.size() + 2);
+           ++maxBytes) {
+        std::vector<uint8_t> out(maxBytes + 2, 0xAAu);
+        uint32_t offset{2};
+        const bool complete = KeyEncoder::encode(
+            TypeKind::VARCHAR,
+            decoded,
+            row,
+            ascending,
+            true,
+            out.data(),
+            offset,
+            offset + maxBytes);
+        EXPECT_EQ(complete, maxBytes >= expected.size());
+        const size_t written = offset - 2;
+        ASSERT_LE(written, expected.size());
+        ASSERT_LE(written, maxBytes);
+        EXPECT_EQ(
+            std::string_view(
+                reinterpret_cast<const char*>(out.data() + 2), written),
+            expected.substr(0, written));
+      }
+    }
+
+    // Verify uint32_t overflow safety when 'offset' is near UINT32_MAX.
+    for (uint32_t highOffset : {
+             std::numeric_limits<uint32_t>::max() - 1,
+             std::numeric_limits<uint32_t>::max(),
+         }) {
+      uint32_t offset = highOffset;
+      EXPECT_FALSE(
+          KeyEncoder::encode(
+              TypeKind::VARCHAR,
+              decoded,
+              1,
+              ascending,
+              true,
+              nullptr,
+              offset,
+              highOffset));
+      EXPECT_EQ(offset, highOffset);
+    }
+  }
+}
+
 } // namespace facebook::velox::serializer::test
 
 int main(int argc, char** argv) {

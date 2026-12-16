@@ -198,6 +198,20 @@ class KeyEncoder {
     return sortOrders_;
   }
 
+  /// Writes an order-preserving, self-delimiting byte encoding of the scalar
+  /// value at 'row' of 'decoded' into 'out' starting at 'offset'. When
+  /// 'maxBytes' is set, writes at most up to 'maxBytes' and returns false if
+  /// the encoded key did not fit completely.
+  static bool encode(
+      TypeKind typeKind,
+      const DecodedVector& decoded,
+      vector_size_t row,
+      bool ascending,
+      bool nullsFirst,
+      uint8_t* out,
+      uint32_t& offset,
+      std::optional<uint32_t> maxBytes = std::nullopt);
+
  private:
   KeyEncoder(
       std::vector<std::string> keyColumns,
