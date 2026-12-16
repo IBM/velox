@@ -31,6 +31,10 @@ void makeAggregateProbe(
     const AggregateProbe& probe,
     int32_t syncLabel);
 
+/// Emits the update of the accumulator of 'update' in a kernel after the group
+/// lookup. The row is read from the lookup's 'rows'.
+void makeSeparateUpdate(CompileState& state, const AggregateUpdate& update);
+
 void makeReadAggregation(
     CompileState& state,
     const ReadAggregation& read,

@@ -91,20 +91,24 @@ __device__ __forceinline__ void sumReduce(
   bool warpFlag = __ballot_sync(0xffffffff, nonNull) != 0;
   T laneValue = nonNull ? input : 0;
   T warpResult = Reduce().reduce(laneValue, [](T x, T y) { return x + y; });
+  // Another step of the kernel may still read 'smem'.
+  __syncthreads();
   if ((threadIdx.x & 31) == 0) {
     warpAny[threadIdx.x / kWarpThreads] = warpFlag;
     warpSum[threadIdx.x / kWarpThreads] = warpResult;
   }
   __syncthreads();
-  bool anyAtAll;
+  bool anyAtAll{false};
   if (threadIdx.x < kNumWarps) {
     anyAtAll =
         __ballot_sync(lowMask<uint32_t>(kNumWarps), warpAny[threadIdx.x]) != 0;
   }
   T finalSum;
   if (threadIdx.x < kWarpThreads) {
+    // 'smem' has kNumWarps sums. Reading past them goes beyond the shared
+    // memory of the kernel when T is 8 bytes.
     finalSum = Reduce8().reduce(
-        threadIdx.x < kWarpThreads ? warpSum[threadIdx.x] : 0,
+        threadIdx.x < kNumWarps ? warpSum[threadIdx.x] : 0,
         [](T x, T y) { return x + y; });
     if (threadIdx.x == 0) {
       if (anyAtAll) {
@@ -115,6 +119,8 @@ __device__ __forceinline__ void sumReduce(
       }
     }
   }
+  // The next update reuses 'smem'.
+  __syncthreads();
 }
 
 /// Accumulator of a sum of BIGINT: a 128 bit integer, so that an overflow
@@ -216,6 +222,8 @@ __device__ __forceinline__ void checkedSumReduce(
         __shfl_down_sync(0xffffffff, low, offset),
         __shfl_down_sync(0xffffffff, high, offset));
   }
+  // Another step of the kernel may still read 'smem'.
+  __syncthreads();
   if ((threadIdx.x & 31) == 0) {
     warpAny[threadIdx.x / kWarpThreads] = warpFlag;
     warpLow[threadIdx.x / kWarpThreads] = low;

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <cuda_runtime.h> // @manual
+#include <fmt/ranges.h>
 #include <folly/ScopeGuard.h>
 #include <gflags/gflags.h>
 #include "velox/common/base/tests/GTestUtils.h"
@@ -35,6 +36,10 @@ DECLARE_int32(ld_cost);
 DECLARE_int32(wave_varlen_units_per_row);
 DECLARE_int32(wave_thread_max_elements);
 DECLARE_int32(wave_block_per_row_elements);
+DECLARE_int32(wave_agg_split_min_accumulators);
+DECLARE_int32(wave_accumulators_per_box);
+DECLARE_int64(wave_accumulator_arena_bytes);
+DECLARE_int32(wave_init_group_by_buckets);
 
 using facebook::velox::test::BatchMaker;
 
@@ -46,7 +51,14 @@ class FilterProjectTest : public OperatorTestBase {
       GTEST_SKIP() << "No CUDA detected, skipping all tests";
     }
     wave::registerWave();
+    // A device fault is then reported with the kernel that caused it. The
+    // fault leaves the CUDA context unusable, so the rest of the tests of the
+    // process fail too.
+    FLAGS_wave_check_launches = true;
   }
+
+  // Restores the flags that tests set.
+  gflags::FlagSaver flagSaver_;
 
   void assertFilter(
       const std::vector<RowVectorPtr>& vectors,
@@ -1155,6 +1167,190 @@ TEST_F(FilterProjectTest, sumOverflow) {
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(sum(overflows, {"c0"})).copyResults(pool()),
         "integer overflow");
+  }
+}
+
+// A sum without grouping adds the sums of the warps of a thread block in
+// shared memory. A sum of DOUBLE has 8 byte warp sums. The values are
+// multiples of 0.5, so that the sum does not depend on the order of adding.
+TEST_F(FilterProjectTest, globalSumOfDouble) {
+  auto data = makeRowVector({makeFlatVector<double>(
+      10'000, [](auto row) { return (row % 100) * 0.5; }, nullEvery(7))});
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({data})
+          .singleAggregation({}, {"sum(c0)"})
+          .planNode());
+}
+
+// A group by with many accumulators updates them in a kernel after the group
+// lookup, with each accumulator on its own thread blocks.
+TEST_F(FilterProjectTest, groupBySeparateUpdates) {
+  gflags::FlagSaver saver;
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(10'000, [](auto row) { return row % 101; }),
+      makeFlatVector<int64_t>(
+          10'000, [](auto row) { return row; }, nullEvery(7)),
+      makeFlatVector<double>(10'000, [](auto row) { return row / 3.0; }),
+  });
+  std::vector<std::string> aggregates;
+  for (auto i = 0; i < 4; ++i) {
+    aggregates.emplace_back("sum(c1)");
+    aggregates.emplace_back("sum(c2)");
+  }
+  auto plan = PlanBuilder()
+                  .values({data, data})
+                  .singleAggregation({"c0"}, aggregates)
+                  .planNode();
+  {
+    SCOPED_TRACE("inlined updates");
+    FLAGS_wave_agg_split_min_accumulators = 100;
+    assertSameAsCpu(plan);
+  }
+  FLAGS_wave_agg_split_min_accumulators = 8;
+  for (auto perBox : {1, 3}) {
+    SCOPED_TRACE(fmt::format("accumulators per box: {}", perBox));
+    FLAGS_wave_accumulators_per_box = perBox;
+    assertSameAsCpu(plan);
+  }
+  {
+    // The lookup runs out of space and is retried before the updates run.
+    SCOPED_TRACE("hash table grows");
+    FLAGS_wave_init_group_by_buckets = 4;
+    assertSameAsCpu(plan);
+  }
+}
+
+// Returns the rows of 'result' as text, with the elements of each array
+// sorted and the rows sorted. array_agg collects the values of a group in no
+// particular order.
+std::vector<std::string> sortedRowTexts(const RowVectorPtr& result) {
+  std::vector<std::string> rows;
+  for (auto row = 0; row < result->size(); ++row) {
+    std::string text;
+    for (auto& child : result->children()) {
+      if (child->typeKind() != TypeKind::ARRAY || child->isNullAt(row)) {
+        text += child->toString(row) + "|";
+        continue;
+      }
+      auto* array = child->asUnchecked<ArrayVector>();
+      std::vector<std::string> elements;
+      elements.reserve(array->sizeAt(row));
+      for (auto i = 0; i < array->sizeAt(row); ++i) {
+        elements.push_back(
+            array->elements()->toString(array->offsetAt(row) + i));
+      }
+      std::sort(elements.begin(), elements.end());
+      text += fmt::format("[{}]|", fmt::join(elements, ", "));
+    }
+    rows.push_back(std::move(text));
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+// Expects 'actual' to equal 'expected'. Reports the first different row,
+// shortened, since rows with many elements are long.
+void expectSameRowTexts(
+    const std::vector<std::string>& expected,
+    const std::vector<std::string>& actual) {
+  ASSERT_EQ(expected.size(), actual.size());
+  for (auto i = 0; i < expected.size(); ++i) {
+    ASSERT_EQ(expected[i].substr(0, 300), actual[i].substr(0, 300))
+        << "Row " << i;
+    ASSERT_EQ(expected[i], actual[i]) << "Row " << i;
+  }
+}
+
+// array_agg of BIGINT, VARCHAR, ARRAY(BIGINT) and ARRAY(VARCHAR) collects the
+// values of each group, nulls included. A small accumulator space makes the
+// updates run out of space and be retried.
+TEST_F(FilterProjectTest, arrayAgg) {
+  gflags::FlagSaver saver;
+  constexpr int32_t kSize = 10'000;
+  const std::vector<std::string> words{
+      "a", "inline word", "a word that is not inline", "another long word"};
+  auto makeData = [&](int32_t numGroups) {
+    return makeRowVector({
+        makeFlatVector<int64_t>(
+            kSize, [&](auto row) { return row % numGroups; }),
+        makeFlatVector<int64_t>(
+            kSize, [](auto row) { return row; }, nullEvery(7)),
+        makeFlatVector<std::string>(
+            kSize,
+            [](auto row) {
+              return row % 3 == 0 ? longString(row) : shortString(row);
+            },
+            nullEvery(11)),
+        makeBigintArrays(kSize),
+        makeArrayVector<StringView>(
+            kSize,
+            [](auto row) { return row % 4; },
+            [&](auto index) { return StringView(words[index % words.size()]); },
+            [](auto row) { return row % 19 == 0; },
+            [](auto index) { return index % 13 == 4; }),
+    });
+  };
+  for (auto numGroups : {37, 3'000}) {
+    SCOPED_TRACE(fmt::format("groups: {}", numGroups));
+    auto data = makeData(numGroups);
+    auto plan = PlanBuilder()
+                    .values({data, data, data})
+                    .singleAggregation(
+                        {"c0"},
+                        {"array_agg(c1)",
+                         "array_agg(c2)",
+                         "array_agg(c3)",
+                         "array_agg(c4)",
+                         "sum(c1)"})
+                    .planNode();
+    const auto expected = sortedRowTexts(runOnCpu(plan));
+    // Returns the number of space installments the run of 'plan' adds.
+    auto runWave = [&](int64_t arenaBytes) {
+      FLAGS_wave_accumulator_arena_bytes = arenaBytes;
+      const auto installments = wave::numAccumulatorInstallments();
+      expectSameRowTexts(
+          expected,
+          sortedRowTexts(AssertQueryBuilder(plan).copyResults(pool())));
+      return wave::numAccumulatorInstallments() - installments;
+    };
+    const auto largeArenaInstallments = runWave(16 << 20);
+    EXPECT_LT(largeArenaInstallments, runWave(4'096));
+  }
+}
+
+// Wave does not apply masks, DISTINCT or ORDER BY of aggregates, so an
+// aggregation with any of them runs on CPU.
+TEST_F(FilterProjectTest, aggregateMaskDistinctOrderBy) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(1'000, [](auto row) { return row % 7; }),
+      makeFlatVector<int64_t>(1'000, [](auto row) { return row % 13; }),
+      makeFlatVector<bool>(1'000, [](auto row) { return row % 3 == 0; }),
+  });
+  {
+    SCOPED_TRACE("mask");
+    assertSameAsCpu(
+        PlanBuilder()
+            .values({data})
+            .singleAggregation(
+                {"c0"}, {"sum(c1)", "array_agg(c1)"}, {"c2", "c2"})
+            .planNode());
+  }
+  {
+    SCOPED_TRACE("distinct");
+    assertSameAsCpu(
+        PlanBuilder()
+            .values({data})
+            .singleAggregation({"c0"}, {"sum(distinct c1)"})
+            .planNode());
+  }
+  {
+    SCOPED_TRACE("order by");
+    assertSameAsCpu(
+        PlanBuilder()
+            .values({data})
+            .singleAggregation({"c0"}, {"array_agg(c1 ORDER BY c1 DESC)"})
+            .planNode());
   }
 }
 

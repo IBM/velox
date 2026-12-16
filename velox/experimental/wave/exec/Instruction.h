@@ -158,6 +158,11 @@ struct AbstractOperand {
   // The result vector gets a VarlenAllocator.
   bool varlenAllocates{false};
 
+  // True if the rows of this ARRAY or MAP may have their elements in
+  // Operand::childOverride, e.g. the result of array_agg. Results of
+  // expressions get the overrides without this.
+  bool childOverrides{false};
+
   // True if the function computing this may give up on inputs too large for
   // one thread and leave these for a parallel kernel.
   bool varlenMayGiveUp{false};
@@ -635,7 +640,7 @@ struct AbstractVarlen : public AbstractInstruction {
 
   /// True if the last launch left rows that did not fit or were given up
   /// on.
-  bool needsRetry(WaveStream& stream) const;
+  virtual bool needsRetry(WaveStream& stream) const;
 
   std::string toString() const override;
 
@@ -653,6 +658,45 @@ struct AbstractVarlen : public AbstractInstruction {
   // The kernel box (branch of a multibox kernel) of the call.
   int32_t branchIdx{0};
 };
+
+/// Retry of an update of accumulators that allocate, e.g. array_agg, in a
+/// kernel after the group lookup. The lanes that ran out of space are retried
+/// after the host adds space to the group by's AccumulatorArena. Has the
+/// opcode of AbstractVarlen so that the retry runs only the failed lanes of
+/// the failed kernel box.
+struct AbstractAccumulatorSpace : public AbstractVarlen {
+  AbstractAccumulatorSpace(
+      int32_t serial,
+      AbstractState* state,
+      int32_t continueLabel)
+      : AbstractVarlen(serial, nullptr, {}, continueLabel), state(state) {}
+
+  void reserveState(InstructionStatus& reservedState) override;
+
+  InstructionStatus* mutableInstructionStatus() override {
+    return &instructionStatus;
+  }
+
+  AdvanceResult canAdvance(
+      WaveStream& stream,
+      LaunchControl* control,
+      OperatorState* state,
+      int32_t instructionIdx) const override;
+
+  bool needsRetry(WaveStream& stream) const override;
+
+  std::string toString() const override;
+
+  /// The state of the group by.
+  AbstractState* state;
+
+  /// The grid level AccumulatorReturn.
+  InstructionStatus instructionStatus;
+};
+
+/// Number of installments added to accumulator arenas in the process. For
+/// tests.
+int64_t numAccumulatorInstallments();
 
 /// Registers the message of the error code 'key' raised by kernels. Throws
 /// if 'key' has a different message.

@@ -30,6 +30,7 @@ add_library(
   WaveRegistry.cpp
   ToWave.cpp
   SimpleAggregate.cpp
+  ArrayAggregate.cpp
   WavePlan.cpp
   WaveGen.cpp
   WaveOperator.cpp

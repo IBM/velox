@@ -36,6 +36,7 @@ DECLARE_bool(wave_timing);
 DECLARE_bool(wave_transfer_timing);
 DECLARE_bool(wave_trace_stream);
 DECLARE_bool(wave_check_executables);
+DECLARE_bool(wave_check_launches);
 
 namespace facebook::velox::wave {
 
@@ -647,6 +648,21 @@ class Program : public std::enable_shared_from_this<Program> {
     label_ = label_ + " " + label;
   }
 
+  /// Keeps the name and source of the kernel to report a launch that fails,
+  /// see FLAGS_wave_check_launches.
+  void setKernelSource(std::string name, std::string source) {
+    kernelName_ = std::move(name);
+    kernelSource_ = std::move(source);
+  }
+
+  const std::string& kernelName() const {
+    return kernelName_;
+  }
+
+  const std::string& kernelSource() const {
+    return kernelSource_;
+  }
+
   /// Fills 'ptrs' with device side global/stream states. Creates the states if
   /// necessary.
   void getOperatorStates(WaveStream& stream, std::vector<void*>& ptrs);
@@ -752,6 +768,10 @@ class Program : public std::enable_shared_from_this<Program> {
   int32_t sharedMemorySize_{0};
 
   std::string label_;
+
+  // Set with FLAGS_wave_check_launches, see setKernelSource().
+  std::string kernelName_;
+  std::string kernelSource_;
 
   // Serializes 'prepared_'. Access on WaveStrea, is single threaded but sharing
   // Programs across WaveDrivers makes sense, so make the preallocated resource

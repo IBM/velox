@@ -442,6 +442,12 @@ class AggregateGenerator {
   /// sum, min, max, count.
   virtual bool hasAtomic() const = 0;
 
+  /// True if an update allocates memory and may run out of space, e.g.
+  /// array_agg. The updates are then in a kernel after the group lookup.
+  virtual bool allocates() const {
+    return false;
+  }
+
   /// Emits code to load arguments of an aggregate into registers.
   virtual void loadArgs(
       CompileState& state,
@@ -510,6 +516,11 @@ struct AggregateUpdate : public KernelStep {
 
   void generateMain(CompileState& state, int32_t syncLabel) override;
 
+  void visitStates(std::function<void(AbstractState*)> visitor) const override;
+
+  std::unique_ptr<AbstractInstruction> addInstruction(
+      CompileState& state) override;
+
   std::string toString() const override;
 
   std::string name;
@@ -531,6 +542,17 @@ struct AggregateUpdate : public KernelStep {
   AbstractOperand* pushdownColumn;
   std::optional<int32_t> restartNumber;
   AbstractOperand* result;
+
+  /// The group lookup that finds the row with the accumulator.
+  const AggregateProbe* probe{nullptr};
+
+  /// True if the update is in a kernel after the group lookup and reads the
+  /// row from 'rows'. False if inlined in the lookup.
+  bool isSeparate{false};
+
+  /// The retry of the update if it allocates, set when generating the
+  /// kernel.
+  AbstractAccumulatorSpace* spaceInstruction{nullptr};
 };
 
 struct AggregateProbe : public KernelStep {
@@ -1202,6 +1224,12 @@ class CompileState {
 
   void addInclude(const std::string& path);
 
+  /// Returns true the first time 'name' is passed in the kernel being
+  /// generated. Used for emitting a definition once per kernel.
+  bool markDefined(const std::string& name) {
+    return templateDefinitions_.insert(name).second;
+  }
+
   AbstractOperand* operandById(int32_t id) {
     return operands_[id].get();
   }
@@ -1567,6 +1595,17 @@ class CompileState {
   bool hasSink(int32_t sigmentIdx);
 
   void placeAggregation(PipelineCandidate& candidate, Segment& segment);
+
+  // Places the arguments and the steps of 'updates' in the current box.
+  void placeUpdates(
+      PipelineCandidate& candidate,
+      const std::vector<const AggregateUpdate*>& updates);
+
+  // Places the updates of 'probe' in a kernel after the probe, with
+  // different accumulators in different kernel boxes.
+  void placeSeparateUpdates(
+      PipelineCandidate& candidate,
+      AggregateProbe& probe);
 
   NullCheck* addNullCheck(PipelineCandidate& candidate, AbstractOperand* op);
 

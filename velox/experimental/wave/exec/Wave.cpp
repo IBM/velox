@@ -607,7 +607,8 @@ void WaveStream::ensureVector(
   VELOX_CHECK_NOT_NULL(vector);
   bool nullable = isNullable(op);
   vector->resize(numRows < 0 ? numRows_ : numRows, nullable);
-  if (!op.inputs.empty() && (op.type->isArray() || op.type->isMap())) {
+  if ((!op.inputs.empty() || op.childOverrides) &&
+      (op.type->isArray() || op.type->isMap())) {
     vector->ensureOverrides();
   }
   if (!op.inputs.empty() && op.type->isRow()) {

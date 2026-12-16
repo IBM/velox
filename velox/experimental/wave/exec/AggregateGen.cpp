@@ -130,6 +130,7 @@ const char* aggregateOpsBoilerPlate =
     "\n"
     "  void __device__ addHostRetry(int32_t i) {\n"
     "    shared->hasContinue = true;\n"
+    "    setRetryPending(shared);\n"
     "    shared->status[i / kBlockSize].errors[i & (kBlockSize - 1)] =\n"
     "        ErrorCode::kInsufficientMemory;\n"
     "  }\n"
@@ -159,6 +160,8 @@ void makeAggregateOps(
   state.addInclude("velox/experimental/wave/common/Hash.h");
   state.addInclude("velox/experimental/wave/common/BitUtil.cuh");
   state.addInclude("velox/experimental/wave/common/HashTable.cuh");
+  // atomicInc() of the row count.
+  state.addInclude("velox/experimental/wave/exec/Accumulators.cuh");
   auto& out = state.inlines();
   out << makeAggregateRow(state, probe);
 
@@ -211,6 +214,13 @@ void makeUpdateLambda(
 
   out << "  [&](GpuHashTable* table, HashRow" << probe.id
       << "* row, uint32_t peers, int32_t leader, int32_t laneId) {\n";
+  if (!probe.allUpdatesInlined) {
+    // The updates are in the next kernel and find the row in 'rows'.
+    out << fmt::format(
+        "    flatResult<int64_t>(operands, {}, blockBase) = "
+        "reinterpret_cast<int64_t>(row);\n",
+        state.ordinal(*probe.rows));
+  }
   std::vector<const AggregateUpdate*> deferred;
 
   auto emitUpdates = [&](bool flush) {
@@ -234,6 +244,36 @@ void makeUpdateLambda(
   emitUpdates(true);
 
   out << "  }";
+}
+
+void makeSeparateUpdate(CompileState& state, const AggregateUpdate& update) {
+  auto& probe = *update.probe;
+  if (state.markDefined(fmt::format("HashRow{}", probe.id))) {
+    state.inlines() << makeAggregateRow(state, probe);
+  }
+  state.declareNamed(fmt::format("HashRow{}* row;", probe.id));
+  state.declareNamed("uint32_t peers;");
+  state.declareNamed("int32_t leader;");
+  state.declareNamed("int32_t laneId;");
+  state.declareNamed("uint32_t keyNulls;");
+  // Inactive lanes skip to the end of the box. loadArgs() would put a sync
+  // label here, which would let them into the update.
+  state.ensureOperand(update.rows);
+  for (auto* arg : update.args) {
+    state.ensureOperand(arg);
+  }
+  // The lanes that update the same row are peers. The highest is the leader
+  // that does the update for all of them.
+  state.generated() << fmt::format(
+      "  row = reinterpret_cast<HashRow{}*>({});\n"
+      "  laneId = LaneId();\n"
+      "  keyNulls = 0;\n"
+      "  peers = __match_any_sync(__activemask(), "
+      "reinterpret_cast<int64_t>(row));\n"
+      "  leader = (kWarpThreads - 1) - __clz(peers);\n",
+      probe.id,
+      state.operandValue(update.rows));
+  update.generator->makeDeduppedUpdate(state, probe, update);
 }
 
 std::string checkReturnBlockStatus() {

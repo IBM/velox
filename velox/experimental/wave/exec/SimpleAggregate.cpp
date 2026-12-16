@@ -96,7 +96,15 @@ class SimpleAggregate : public AggregateGenerator {
             state.isNull(update.args[0]));
         return;
       }
-      const auto reduceName = reduceFunction();
+      // The reduce function is overloaded for each type in the kernel, so
+      // the overload is named by its type.
+      const auto type = cudaTypeName(*update.result->type);
+      const auto reduceName = fmt::format(
+          "static_cast<{} (*)({}, {})>({})",
+          type,
+          type,
+          type,
+          reduceFunction());
       state.generated() << fmt::format(
           "  simpleAccumulate(peers, leader, laneId, &row->acc{}, keyNulls, &row->nulls{}, {}, {}, {}, {});\n",
           update.accumulatorIdx,

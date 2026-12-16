@@ -23,6 +23,47 @@
 #include <iostream>
 
 namespace facebook::velox::wave {
+namespace {
+
+// Waits for the launch of the kernel of 'exes' on 'stream' and throws on a
+// device error with the kernel and its launch parameters. The CUDA context is
+// not usable after a device fault and another thread may end the process
+// before the error is reported, so the report and the kernel source go to
+// stderr first.
+void checkLaunch(
+    Stream& stream,
+    folly::Range<Executable**> exes,
+    int32_t operatorId,
+    int32_t levelIdx,
+    int32_t numThreadBlocks,
+    int32_t sharedMemorySize) {
+  try {
+    stream.wait();
+  } catch (const std::exception& e) {
+    const auto& program = *exes[0]->programShared;
+    std::string labels;
+    for (auto* exe : exes) {
+      labels += exe->programShared->label() + ";";
+    }
+    const auto report = fmt::format(
+        "Wave kernel launch failed: kernel {}, operator {}, level {}, {} "
+        "thread blocks of {} threads, {} bytes of shared memory, programs {}: "
+        "{}",
+        program.kernelName(),
+        operatorId,
+        levelIdx,
+        numThreadBlocks,
+        kBlockSize,
+        sharedMemorySize,
+        labels,
+        e.what());
+    std::cerr << report << "\nSource of " << program.kernelName() << ":\n"
+              << program.kernelSource() << std::endl;
+    VELOX_FAIL(report);
+  }
+}
+
+} // namespace
 
 exec::BlockingReason Project::isBlocked(
     WaveStream& stream,
@@ -174,6 +215,10 @@ void Project::schedule(WaveStream& stream, int32_t maxRows) {
                 control->params.numRowsPerThread;
             kernel->launch(
                 0, numTBs, kBlockSize, control->sharedMemorySize, out, &params);
+            if (FLAGS_wave_check_launches) {
+              checkLaunch(
+                  *out, exes, id_, levelIdx, numTBs, control->sharedMemorySize);
+            }
           }
           stream.checkExecutables();
         });
