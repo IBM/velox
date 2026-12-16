@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 #include "velox/exec/LocalPartition.h"
+#include "folly/ScopeGuard.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
+#include "velox/exec/Cursor.h"
+#include "velox/exec/Driver.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -1175,6 +1178,88 @@ TEST_F(
   thread.join();
 }
 
+TEST_F(LocalPartitionTest, releaseReuseCacheAtConsumerEof) {
+  auto makeInput = [&]() {
+    return makeRowVector(
+        {makeFlatVector<int32_t>(1024, [](auto row) { return row % 127; }),
+         makeFlatVector<std::string>(1024, [](auto row) {
+           return std::string(128, 'x') + std::to_string(row);
+         })});
+  };
+  std::vector<RowVectorPtr> vectors;
+  std::vector<RowVectorPtr> otherVectors;
+  for (auto batch = 0; batch < 4; ++batch) {
+    vectors.push_back(makeInput());
+    otherVectors.push_back(makeInput());
+    ASSERT_NE(vectors.back().get(), otherVectors.back().get());
+    for (auto column = 0; column < 2; ++column) {
+      ASSERT_NE(
+          vectors.back()->childAt(column).get(),
+          otherVectors.back()->childAt(column).get());
+    }
+  }
+  createDuckDbTable(vectors);
+  auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId exchangeId;
+  auto plan = PlanBuilder(ids)
+                  .localPartition(
+                      {"c0"},
+                      {PlanBuilder(ids).values(vectors).planNode(),
+                       PlanBuilder(ids).values(otherVectors).planNode()})
+                  .capturePlanNodeId(exchangeId)
+                  .singleAggregation({"c0"}, {"count(1)"})
+                  .planNode();
+  CursorParameters params;
+  params.planNode = plan;
+  params.maxDrivers = 2;
+  params.queryConfigs = {
+      {core::QueryConfig::kMaxLocalExchangePartitionCount, "2"},
+      {core::QueryConfig::kMinLocalExchangePartitionCountToUsePartitionBuffer,
+       "2"},
+      {core::QueryConfig::kMaxLocalExchangePartitionBufferSize, "4096"}};
+  params.beforeTaskStart = [](Task& task) {
+    ASSERT_TRUE(task.requestPause().wait(std::chrono::seconds(30)));
+  };
+  auto cursor = TaskCursor::create(params);
+  cursor->start();
+  auto task = cursor->task();
+  auto resumeOnExit = folly::makeGuard([&]() {
+    if (task->isRunning()) {
+      Task::resume(task);
+    }
+  });
+  ASSERT_TRUE(task->requestPause().wait(std::chrono::seconds(30)));
+  auto queues = task->getLocalExchangeQueues(kUngroupedGroupId, exchangeId);
+  ASSERT_EQ(queues.size(), 2);
+  Task::resume(task);
+  resumeOnExit.dismiss();
+  std::vector<RowVectorPtr> results;
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  assertEqualResults(
+      results,
+      {AssertQueryBuilder(plan).maxDrivers(2).copyResults(pool_.get())});
+  ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
+  ASSERT_TRUE(task->allDriversClosedFuture().wait(std::chrono::seconds(30)));
+  auto foundNodePool = false;
+  task->pool()->visitChildren([&](memory::MemoryPool* child) {
+    if (child->name() == fmt::format("node.{}", exchangeId)) {
+      foundNodePool = true;
+      EXPECT_EQ(child->usedBytes(), 0);
+      EXPECT_EQ(child->reservedBytes(), 0);
+    }
+    return true;
+  });
+  ASSERT_TRUE(foundNodePool);
+  for (const auto& queue : queues) {
+    ASSERT_TRUE(queue->testingProducersDone());
+    ASSERT_TRUE(queue->isFinished());
+    ASSERT_EQ(queue->getVector(), nullptr);
+  }
+  queues.clear();
+}
+
 TEST_F(LocalPartitionTest, vectorPool) {
   LocalExchangeVectorPool vectorPool(10);
   std::vector<RowVector*> vectors;
@@ -1195,6 +1280,17 @@ TEST_F(LocalPartitionTest, vectorPool) {
   vector = vectorPool.pop();
   ASSERT_TRUE(vector != nullptr);
   ASSERT_EQ(vector.get(), vectors[2]);
+  ASSERT_FALSE(vectorPool.pop());
+
+  vectorPool.push(makeVector(), 6);
+  vectorPool.push(makeVector(), 4);
+  vectorPool.reset();
+  ASSERT_FALSE(vectorPool.pop());
+  // Capacity is restored after reset().
+  vectorPool.push(makeVector(), 10);
+  vector = vectorPool.pop();
+  ASSERT_TRUE(vector != nullptr);
+  ASSERT_EQ(vector.get(), vectors.back());
   ASSERT_FALSE(vectorPool.pop());
 }
 
