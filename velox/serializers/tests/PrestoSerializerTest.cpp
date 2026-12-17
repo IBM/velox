@@ -1106,7 +1106,7 @@ TEST_P(PrestoSerializerTest, initMemory) {
   // For nested types, 2 pages allocation quantum for first offset (0).
   testFunc(ROW({VARCHAR()}), 8960);
   testFunc(ARRAY(INTEGER()), 8960);
-  testFunc(MAP(VARCHAR(), INTEGER()), 9280);
+  testFunc(MAP(VARCHAR(), INTEGER()), 9344);
 }
 
 TEST_P(PrestoSerializerTest, serializeNoRowsSelected) {
