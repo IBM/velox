@@ -5214,9 +5214,10 @@ TEST_F(TestReader, readDateColumnAsTimestamp) {
   std::string data(sinkPtr->data(), sinkPtr->size());
   auto readFile =
       std::make_shared<facebook::velox::InMemoryReadFile>(std::move(data));
-  auto input = std::make_unique<BufferedInput>(readFile, *pool());
+  auto input = std::make_unique<BufferedInput>(
+      readFile, FileIoContext{.pool = pool()});
 
-  dwio::common::ReaderOptions readerOpts{pool()};
+  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
   auto requestedSchema = ROW({"dt"}, {TIMESTAMP()});
   RowReaderOptions rowReaderOpts;
   rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedSchema));
@@ -5264,9 +5265,10 @@ TEST_F(TestReader, readDateColumnAsTimestampWithNulls) {
   std::string data(sinkPtr->data(), sinkPtr->size());
   auto readFile =
       std::make_shared<facebook::velox::InMemoryReadFile>(std::move(data));
-  auto input = std::make_unique<BufferedInput>(readFile, *pool());
+  auto input = std::make_unique<BufferedInput>(
+      readFile, FileIoContext{.pool = pool()});
 
-  dwio::common::ReaderOptions readerOpts{pool()};
+  dwio::common::ReaderOptions readerOpts{pool(), nullptr};
   auto requestedSchema = ROW({"dt"}, {TIMESTAMP()});
   RowReaderOptions rowReaderOpts;
   rowReaderOpts.select(std::make_shared<ColumnSelector>(requestedSchema));
