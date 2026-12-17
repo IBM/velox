@@ -132,6 +132,9 @@ struct SortBenchmarkCase {
 
   SortStringCharset stringCharset{SortStringCharset::kAscii};
 
+  /// Average number of elements of ARRAY columns.
+  vector_size_t averageArraySize{4};
+
   /// Fraction of null values in each column.
   double nullRatio{0.05};
 

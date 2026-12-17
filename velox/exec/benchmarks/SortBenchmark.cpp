@@ -20,6 +20,7 @@
 // random values in ascending order, 5% nulls, no payload, flat input in batches
 // of 1'024 rows, one thread, and the default prefix sort config. Every case
 // uses the default config.
+// sort_config_benchmark compares configs.
 //
 // The baseline sorts as many rows as fit half the L3 cache in prefix sort
 // entries, and so does every case that does not set its own size, so that
@@ -95,6 +96,7 @@ void addKeyTypesSection() {
       {"varchar", VARCHAR()},
       {"varbinary", VARBINARY()},
       {"boolean", BOOLEAN()},
+      {"array-bigint", ARRAY(BIGINT())},
   };
   cases.reserve(types.size());
   for (const auto& [name, type] : types) {
@@ -209,6 +211,12 @@ void addPayloadSection() {
                 testCase.payloadTypes.assign(2, VARCHAR());
                 testCase.stringLength = 200;
                 testCase.variableStringLength = false;
+              }),
+          variant(
+              "array-bigint-10-elements",
+              [](auto& testCase) {
+                testCase.payloadTypes = {ARRAY(BIGINT())};
+                testCase.averageArraySize = 10;
               }),
       }});
 }

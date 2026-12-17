@@ -84,6 +84,13 @@ VectorFuzzer makeFuzzer(
       .includeSignedZeros = specialFloats,
       .includeNegative = true,
   };
+  // With variable lengths, the fuzzer draws lengths from 0 to twice
+  // 'containerLength', which is the average.
+  options.containerLength = testCase.averageArraySize;
+  options.containerVariableLength = true;
+  options.containerHasNulls = false;
+  options.complexElementsMaxSize =
+      static_cast<size_t>(size) * options.containerLength;
   options.allowLazyVector = false;
   options.allowSlice = false;
   options.allowConstantVector = false;
