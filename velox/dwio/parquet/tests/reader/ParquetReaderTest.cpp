@@ -3873,16 +3873,17 @@ TEST_F(ParquetReaderTest, readRealColumnAsDouble) {
 
   // Request the column as DOUBLE — a widening cast from REAL.
   auto requestedSchema = ROW({"val"}, {DOUBLE()});
-  dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+  dwio::common::ReaderOptions readerOptions{
+      leafPool_.get(), makeScanSpec(requestedSchema)};
   readerOptions.setFileSchema(requestedSchema);
 
   std::string dataBuf(sinkPtr->data(), sinkPtr->size());
   auto file = std::make_shared<InMemoryReadFile>(std::move(dataBuf));
-  auto buffer = std::make_unique<dwio::common::BufferedInput>(file, *leafPool_);
+  auto buffer = std::make_unique<dwio::common::BufferedInput>(
+      file, FileIoContext{.pool = leafPool_.get()});
   ParquetReader reader(std::move(buffer), readerOptions);
 
   auto rowReaderOpts = makeRowReaderOpts(requestedSchema);
-  rowReaderOpts.setScanSpec(makeScanSpec(requestedSchema));
   auto rowReader = reader.createRowReader(rowReaderOpts);
 
   // Expected: the same numeric values, now stored as DOUBLE.
@@ -3919,16 +3920,17 @@ TEST_F(ParquetReaderTest, readRealColumnAsDoubleWithNulls) {
   writer->close();
 
   auto requestedSchema = ROW({"val"}, {DOUBLE()});
-  dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+  dwio::common::ReaderOptions readerOptions{
+      leafPool_.get(), makeScanSpec(requestedSchema)};
   readerOptions.setFileSchema(requestedSchema);
 
   std::string dataBuf(sinkPtr->data(), sinkPtr->size());
   auto file = std::make_shared<InMemoryReadFile>(std::move(dataBuf));
-  auto buffer = std::make_unique<dwio::common::BufferedInput>(file, *leafPool_);
+  auto buffer = std::make_unique<dwio::common::BufferedInput>(
+      file, FileIoContext{.pool = leafPool_.get()});
   ParquetReader reader(std::move(buffer), readerOptions);
 
   auto rowReaderOpts = makeRowReaderOpts(requestedSchema);
-  rowReaderOpts.setScanSpec(makeScanSpec(requestedSchema));
   auto rowReader = reader.createRowReader(rowReaderOpts);
 
   // Expected: widened to DOUBLE with the same null pattern.
@@ -3967,16 +3969,17 @@ TEST_F(ParquetReaderTest, readDateColumnAsTimestamp) {
 
   // Request the column as TIMESTAMP — a widening conversion from DATE.
   auto requestedSchema = ROW({"dt"}, {TIMESTAMP()});
-  dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+  dwio::common::ReaderOptions readerOptions{
+      leafPool_.get(), makeScanSpec(requestedSchema)};
   readerOptions.setFileSchema(requestedSchema);
 
   std::string dataBuf(sinkPtr->data(), sinkPtr->size());
   auto file = std::make_shared<InMemoryReadFile>(std::move(dataBuf));
-  auto buffer = std::make_unique<dwio::common::BufferedInput>(file, *leafPool_);
+  auto buffer = std::make_unique<dwio::common::BufferedInput>(
+      file, FileIoContext{.pool = leafPool_.get()});
   ParquetReader reader(std::move(buffer), readerOptions);
 
   auto rowReaderOpts = makeRowReaderOpts(requestedSchema);
-  rowReaderOpts.setScanSpec(makeScanSpec(requestedSchema));
   auto rowReader = reader.createRowReader(rowReaderOpts);
 
   // Expected: Timestamp(days * 86400, 0) for each day value.
@@ -4014,16 +4017,17 @@ TEST_F(ParquetReaderTest, readDateColumnAsTimestampWithNulls) {
   writer->close();
 
   auto requestedSchema = ROW({"dt"}, {TIMESTAMP()});
-  dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+  dwio::common::ReaderOptions readerOptions{
+      leafPool_.get(), makeScanSpec(requestedSchema)};
   readerOptions.setFileSchema(requestedSchema);
 
   std::string dataBuf(sinkPtr->data(), sinkPtr->size());
   auto file = std::make_shared<InMemoryReadFile>(std::move(dataBuf));
-  auto buffer = std::make_unique<dwio::common::BufferedInput>(file, *leafPool_);
+  auto buffer = std::make_unique<dwio::common::BufferedInput>(
+      file, FileIoContext{.pool = leafPool_.get()});
   ParquetReader reader(std::move(buffer), readerOptions);
 
   auto rowReaderOpts = makeRowReaderOpts(requestedSchema);
-  rowReaderOpts.setScanSpec(makeScanSpec(requestedSchema));
   auto rowReader = reader.createRowReader(rowReaderOpts);
 
   // Expected: Timestamp(days * 86400, 0) with the same null pattern.
