@@ -1367,6 +1367,24 @@ std::optional<int32_t> MapVector::compare(
       return 1;
     }
 
+    // Maps holding the same entries in the same order are equal, and
+    // comparing them in place avoids sorting both key sets, which dominates
+    // equality checks of large maps. Other cases fall through to the sorted
+    // comparison.
+    if (flags.equalsOnly) {
+      const IndexRange leftRange{rawOffsets_[index], rawSizes_[index]};
+      const IndexRange rightRange{
+          otherMap->rawOffsets_[wrappedOtherIndex],
+          otherMap->rawSizes_[wrappedOtherIndex]};
+      if (compareArrays(
+              *keys_, *otherMap->keys_, leftRange, rightRange, flags) == 0 &&
+          compareArrays(
+              *values_, *otherMap->values_, leftRange, rightRange, flags) ==
+              0) {
+        return 0;
+      }
+    }
+
     auto leftIndices = sortedKeyIndices(index);
     auto rightIndices = otherMap->sortedKeyIndices(wrappedOtherIndex);
 

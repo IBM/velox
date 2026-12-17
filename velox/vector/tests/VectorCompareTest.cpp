@@ -477,6 +477,28 @@ TEST_F(VectorCompareTest, compareNullAsIndeterminateNullMap) {
   test("{1: null, 2: 2}", "{1: null, 2: 1}", kEquality, kNeq);
 }
 
+TEST_F(VectorCompareTest, mapEqualityIgnoresEntryOrder) {
+  auto maps = makeMapVector<int64_t, int64_t>({
+      {{1, 10}, {2, 20}, {3, 30}},
+      {{1, 10}, {2, 20}, {3, 30}},
+      {{3, 30}, {1, 10}, {2, 20}},
+      {{3, 30}, {1, 10}, {2, 21}},
+      {{1, 10}, {2, 20}, {4, 30}},
+  });
+  for (const auto flags :
+       {kEquality,
+        CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue)}) {
+    testCompare(maps, 0, 1, flags, 0);
+    testCompare(maps, 0, 2, flags, 0);
+    testCompare(maps, 2, 0, flags, 0);
+    testCompare(maps, 0, 3, flags, kNeq);
+    testCompare(maps, 3, 2, flags, kNeq);
+    testCompare(maps, 0, 4, flags, kNeq);
+  }
+  EXPECT_TRUE(maps->equalValueAt(maps.get(), 0, 2));
+  EXPECT_FALSE(maps->equalValueAt(maps.get(), 0, 3));
+}
+
 TEST_F(VectorCompareTest, compareNullAsIndeterminateRow) {
   auto test =
       [&](const std::tuple<std::optional<int64_t>, std::optional<int64_t>>&
