@@ -404,7 +404,8 @@ TEST_F(VariableLengthColumnReaderTest, mapSkipAndRead) {
 
 TEST_F(VariableLengthColumnReaderTest, listAndMapSkipNullRows) {
   // Lists and maps with null rows. The filter on c2 makes their readers skip
-  // 99, 3'899, 99 and 749 rows.
+  // 99, 3'899, 99 and 749 rows, so later skips both reallocate and reuse the
+  // buffer of the skipped nulls.
   constexpr vector_size_t kNumRows{5'000};
   const auto listSize = [](auto row) { return 1 + row % 4; };
   const auto mapSize = [](auto row) { return 1 + row % 3; };

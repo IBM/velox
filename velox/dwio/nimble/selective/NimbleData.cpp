@@ -189,6 +189,12 @@ uint64_t NimbleData::skipNulls(uint64_t numValues, bool nullsOnly) {
   return numValues;
 }
 
+const uint64_t* NimbleData::readSkippedNulls(velox::vector_size_t numValues) {
+  readNulls(
+      numValues, /*incomingNulls=*/nullptr, skippedNulls_, /*nullsOnly=*/false);
+  return skippedNulls_ != nullptr ? skippedNulls_->as<uint64_t>() : nullptr;
+}
+
 ChunkedDecoder NimbleData::makeScalarDecoder() {
   const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
   auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);

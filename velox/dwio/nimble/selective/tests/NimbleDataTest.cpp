@@ -301,6 +301,55 @@ TEST_F(NimbleDataTest, rebindNullsDecoder) {
   }
 }
 
+// readSkippedNulls() decodes the nulls of the rows a skip moves past, as
+// readNulls() does, into a buffer it reuses across calls.
+TEST_F(NimbleDataTest, readSkippedNulls) {
+  constexpr vector_size_t kNumRows{40};
+  const auto file = test::createNimbleFile(
+      *rootPool(),
+      makeRowVector({
+          makeArrayVector<int64_t>(
+              kNumRows,
+              [](auto row) { return 1 + row % 3; },
+              [](auto index) { return index; },
+              nullEvery(3)),
+          makeRowVector({makeFlatIdentityVector<int32_t>(kNumRows)}),
+      }));
+  const auto readerBase = makeReaderBase(file);
+  const auto& schema = readerBase->nimbleSchema()->asRow();
+  const EncodingFactory encodingFactory;
+  StripeStreams streams(readerBase);
+  streams.setStripe(0);
+  NimbleData arrayData(
+      schema.childAt(0),
+      streams,
+      *pool(),
+      /*inMapDecoder=*/nullptr,
+      encodingFactory);
+  NimbleData rowData(
+      schema.childAt(1),
+      streams,
+      *pool(),
+      /*inMapDecoder=*/nullptr,
+      encodingFactory);
+  streams.load();
+
+  const auto* firstNulls = arrayData.readSkippedNulls(30);
+  ASSERT_NE(firstNulls, nullptr);
+  for (vector_size_t row = 0; row < 30; ++row) {
+    EXPECT_EQ(bits::isBitNull(firstNulls, row), row % 3 == 0) << "row " << row;
+  }
+  const auto* secondNulls = arrayData.readSkippedNulls(10);
+  EXPECT_EQ(secondNulls, firstNulls);
+  for (vector_size_t row = 0; row < 10; ++row) {
+    EXPECT_EQ(bits::isBitNull(secondNulls, row), (30 + row) % 3 == 0)
+        << "row " << (30 + row);
+  }
+
+  // A row column without null rows has no nulls stream.
+  EXPECT_EQ(rowData.readSkippedNulls(kNumRows), nullptr);
+}
+
 // Reads the elements of an array column through one scalar decoder across
 // stripes. A stripe whose arrays are all empty has no elements stream, so
 // rebindScalarDecoder() fails there, and the next stripe rebinds the decoder.

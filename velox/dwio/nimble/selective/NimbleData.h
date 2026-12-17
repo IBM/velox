@@ -56,6 +56,13 @@ class NimbleData : public velox::dwio::common::FormatData {
   /// which holds the nulls, and returns 0.
   uint64_t skipNulls(uint64_t numValues, bool nullsOnly) override;
 
+  /// Decodes the nulls of the next 'numValues' rows, as readNulls() does, into
+  /// a buffer that this object reuses across calls. Returns null if the column
+  /// has no nulls. The result is valid until the next call. For a list or map,
+  /// getPreloadedValues() then holds the lengths of these rows, so its skip
+  /// sums the lengths of the non-null rows without decoding anything else.
+  const uint64_t* readSkippedNulls(velox::vector_size_t numValues);
+
   uint64_t skip(uint64_t numValues) final {
     return skipNulls(numValues, false);
   }
@@ -205,6 +212,8 @@ class NimbleData : public velox::dwio::common::FormatData {
   ChunkedDecoder* nullsOnlyDecoder_{nullptr};
   std::unique_ptr<ChunkedDecoder> nullsDecoder_;
   velox::BufferPtr inMap_;
+  // Nulls that readSkippedNulls() decodes, kept to reuse the buffer.
+  velox::BufferPtr skippedNulls_;
 };
 
 class NimbleParams : public velox::dwio::common::FormatParams {

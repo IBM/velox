@@ -16,7 +16,6 @@
 
 #include "velox/dwio/nimble/selective/VariableLengthColumnReader.h"
 
-#include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/selective/ColumnReader.h"
 #include "velox/vector/DictionaryVector.h"
 
@@ -344,23 +343,16 @@ uint64_t skipListOrMapRows(
     uint64_t numValues,
     velox::dwio::common::FormatData& formatData,
     const std::vector<velox::dwio::common::SelectiveColumnReader*>& children,
-    velox::memory::MemoryPool* pool,
     int64_t& childTargetReadOffset) {
-  const auto numRows = static_cast<velox::vector_size_t>(numValues);
-  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
-      velox::bits::nwords(numRows), pool);
-  formatData.readNulls(numRows, /*incomingNulls=*/nullptr, nullsBuffer);
-  const auto* rawNulls = nullsBuffer->as<uint64_t>();
   if (children.empty()) {
-    return velox::bits::countNonNulls(rawNulls, /*begin=*/0, numRows);
+    return formatData.skipNulls(numValues, /*nullsOnly=*/false);
   }
 
-  nimble::Vector<int32_t> lengths{pool, numValues};
-  std::memcpy(
-      lengths.data(),
-      preloadedLengths(formatData, numRows),
-      numRows * sizeof(int32_t));
-  const auto* rawLengths = lengths.data();
+  const auto numRows = static_cast<velox::vector_size_t>(numValues);
+  const auto* rawNulls = formatData.as<NimbleData>().readSkippedNulls(numRows);
+  // A column with lengths has a nulls decoder, so it has nulls to read.
+  NIMBLE_CHECK_NOT_NULL(rawNulls);
+  const auto* rawLengths = preloadedLengths(formatData, numRows);
   int64_t childElements{0};
   for (velox::vector_size_t i = 0; i < numRows; ++i) {
     if (velox::bits::isBitSet(rawNulls, i)) {
@@ -391,7 +383,7 @@ void ListColumnReader::readLengths(
 
 uint64_t ListColumnReader::skip(uint64_t numValues) {
   return skipListOrMapRows(
-      numValues, *formatData_, children_, pool_, childTargetReadOffset_);
+      numValues, *formatData_, children_, childTargetReadOffset_);
 }
 
 bool ListColumnReader::estimateMaterializedSize(
@@ -528,7 +520,7 @@ void MapColumnReader::readLengths(
 
 uint64_t MapColumnReader::skip(uint64_t numValues) {
   return skipListOrMapRows(
-      numValues, *formatData_, children_, pool_, childTargetReadOffset_);
+      numValues, *formatData_, children_, childTargetReadOffset_);
 }
 
 bool MapColumnReader::estimateMaterializedSize(
@@ -576,7 +568,7 @@ void MapAsStructColumnReader::readLengths(
 
 uint64_t MapAsStructColumnReader::skip(uint64_t numValues) {
   return skipListOrMapRows(
-      numValues, *formatData_, children_, pool_, childTargetReadOffset_);
+      numValues, *formatData_, children_, childTargetReadOffset_);
 }
 
 DeduplicatedReadHelper::DeduplicatedReadHelper(
