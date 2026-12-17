@@ -90,10 +90,23 @@ class IndexScanCursor final {
         ProjectedStripe stripe,
         index::KeyCursor& keyCursor) = 0;
 
+    /// Optional overload allowing progressive first-stripe decoding to retain
+    /// the bound stripe across slices. Defaults to the 2-argument form.
+    virtual folly::coro::Task<std::unique_ptr<Entries>> materialize(
+        ProjectedStripe stripe,
+        bool /*retainStripe*/,
+        index::KeyCursor& keyCursor) {
+      co_return co_await materialize(std::move(stripe), keyCursor);
+    }
+
     /// Returns the stripe 'stripeIndex' when the materializer keeps it from
     /// an earlier call, with its streams and its key chunk, so that the
     /// cursor does not load the stripe again. Returns null otherwise.
     virtual const ProjectedStripe* loadedStripe(uint32_t stripeIndex) const = 0;
+
+    /// Releases any stripe retained by the materializer (e.g., an unfinished
+    /// progressive seek reset before reaching the final slice).
+    virtual void releaseStripe() {}
   };
 
   /// Creates a cursor that owns `projector` and materializes loaded stripes
@@ -139,6 +152,15 @@ class IndexScanCursor final {
   /// Turns the verification of stream checksums on or off for the next scans.
   /// Must be called without an active scan, such as after reset().
   void setVerifyStreamChecksums(bool verifyStreamChecksums);
+
+  /// Switches point-lookup mode on or off between scans when a cached iterator
+  /// is reused for both point lookups and range scans. Must be called after
+  /// reset(). Enabling point-lookup mode clears progressive decoding.
+  void setForGet(bool forGet);
+
+  /// Enables or disables progressive first-stripe slicing for unbounded non-get
+  /// seeks. Must be called after reset(), and enabling requires `!forGet`.
+  void setProgressiveDecode(bool progressiveDecode);
 
   /// Loads the next selected stripe, or waits for its prefetched streams, then
   /// materializes it on the caller with a key cursor over its selected rows.
@@ -203,6 +225,11 @@ class IndexScanCursor final {
   // Starts bounded stripe prefetch for the active scan, when configured.
   void startPrefetch();
 
+  // Enables progressive first-stripe slicing when the cursor is configured for
+  // it and the current unbounded non-get seek does not prefetch.
+  void maybeSetProgressiveSeek(
+      const velox::serializer::EncodedKeyBounds& bounds);
+
   // Returns whether the configured limits allow a non-empty scan to prefetch.
   bool canPrefetch() const;
 
@@ -241,6 +268,18 @@ class IndexScanCursor final {
   std::optional<ProjectedStripe> loadedStripe_;
   // First selected stripe not yet returned to the iterator.
   size_t stripeOffset_{0};
+  // Whether this cursor serves point lookups rather than range scans.
+  bool forGet_{false};
+  // Whether opt-in progressive first-stripe slicing is enabled for unbounded
+  // non-get seeks.
+  bool progressiveDecode_{false};
+  // Whether the first stripe of an index seek is decoded progressively in small
+  // slices (1 -> 1 -> 14 -> 48 -> remainder) so short prefix/LIMIT seeks avoid
+  // decoding the entire stripe while full scans still decode vectorized.
+  bool progressiveSeek_{false};
+  // Number of rows already materialized from stripeSelections_[0] during a
+  // progressive seek.
+  uint32_t progressiveRowOffset_{0};
   // Rows made available to the iterator from loaded stripe selections.
   uint64_t numOutputRows_{0};
   // Stripes that seeks loaded with their key streams and then skipped, because

@@ -2045,6 +2045,126 @@ TEST_P(NimbleRowIteratorTest, rowIteratorSeekCountsSkippedStripes) {
   EXPECT_EQ(iterator.stats().numSkippedStripes, 1);
 }
 
+// Unbounded non-get seek() decodes the first stripe progressively
+// (1 -> 1 -> 14 -> 48 -> remainder) and setForGet() switches modes after
+// reset().
+TEST_P(NimbleRowIteratorTest, progressiveSeekAndSetForGet) {
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  constexpr int32_t kNumRows = 200;
+  std::vector<int64_t> keys;
+  std::vector<int32_t> values;
+  keys.reserve(kNumRows);
+  values.reserve(kNumRows);
+  for (int32_t i = 0; i < kNumRows; ++i) {
+    keys.push_back(i * 2);
+    values.push_back(i * 10);
+  }
+  auto batch = vectorMaker_->rowVector(
+      {"key", "value"},
+      {vectorMaker_->flatVector<int64_t>(keys),
+       vectorMaker_->flatVector<int32_t>(values)});
+  writeStripeKeyStreamData({batch}, /*enableStreamChecksums=*/false);
+
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+
+  // Default progressiveDecode=false preserves full first-stripe decoding.
+  {
+    TestNimbleIterator defaultIter{
+        createRowIterator(projectedSubfields, NimbleIterator::Options{})};
+    auto defaultBounds = makePointLookup(rowType, {"key"}, 20);
+    defaultBounds.upperKey.reset();
+    defaultIter.seek(defaultBounds);
+    ASSERT_TRUE(defaultIter.valid());
+    EXPECT_FALSE(defaultIter.value().empty());
+    EXPECT_EQ(defaultIter.stats().numMaterializedRows, 190);
+  }
+
+  NimbleIterator::Options progressiveOptions;
+  progressiveOptions.progressiveDecode = true;
+  auto rawIterator = createRowIterator(projectedSubfields, progressiveOptions);
+  auto* nimbleIter = rawIterator.get();
+  TestNimbleIterator iterator{std::move(rawIterator)};
+
+  auto expectVal = [&](int32_t expectedValue) {
+    const auto actual = velox::row::CompactRow::deserialize(
+        {iterator.value()}, ROW("value", INTEGER()), leafPool_.get());
+    const auto expected = vectorMaker_->rowVector(
+        {"value"}, {vectorMaker_->flatVector<int32_t>({expectedValue})});
+    expectVectorRows(actual, expected);
+  };
+
+  auto bounds = makePointLookup(rowType, {"key"}, 20);
+  bounds.upperKey.reset();
+  iterator.seek(bounds);
+  ASSERT_TRUE(iterator.valid());
+  expectVal(100);
+  EXPECT_EQ(iterator.stats().numMaterializedRows, 1);
+
+  iterator.next();
+  ASSERT_TRUE(iterator.valid());
+  expectVal(110);
+  EXPECT_EQ(iterator.stats().numMaterializedRows, 2);
+
+  iterator.next();
+  ASSERT_TRUE(iterator.valid());
+  expectVal(120);
+  EXPECT_EQ(iterator.stats().numMaterializedRows, 16);
+
+  for (int i = 0; i < 14; ++i) {
+    iterator.next();
+    ASSERT_TRUE(iterator.valid());
+  }
+  expectVal(260);
+  EXPECT_EQ(iterator.stats().numMaterializedRows, 64);
+
+  // Advance past row 64 to trigger the final (remainder) slice covering all
+  // remaining rows of the stripe (190 total from key 20 through key 398).
+  for (int i = 0; i < 48; ++i) {
+    iterator.next();
+    ASSERT_TRUE(iterator.valid());
+  }
+  expectVal(740);
+  EXPECT_EQ(iterator.stats().numMaterializedRows, 190);
+  for (int i = 65; i < 190; ++i) {
+    iterator.next();
+    ASSERT_TRUE(iterator.valid());
+  }
+  expectVal(1'990);
+  iterator.next();
+  EXPECT_FALSE(iterator.valid());
+
+  // Calling seekToFirst() after a progressive seek that retained a stripe must
+  // release the retained stripe and return row 0 cleanly.
+  iterator.seek(bounds);
+  ASSERT_TRUE(iterator.valid());
+  expectVal(100);
+  iterator.seekToFirst();
+  ASSERT_TRUE(iterator.valid());
+  expectVal(0);
+
+  // Switch the cached iterator to point-lookup mode after reset(). Enabling
+  // progressive decode while forGet=true must fail fast.
+  nimbleIter->reset();
+  nimbleIter->setForGet(true);
+  NIMBLE_ASSERT_THROW(
+      nimbleIter->setProgressiveDecode(true),
+      "Progressive decode applies only to non-get iterators");
+  iterator.seek(makePointLookup(rowType, {"key"}, 100));
+  ASSERT_TRUE(iterator.valid());
+  expectVal(500);
+
+  // Switch back to non-get scan mode and re-enable progressive decode via API.
+  nimbleIter->reset();
+  nimbleIter->setForGet(false);
+  nimbleIter->setProgressiveDecode(true);
+  iterator.seek(bounds);
+  ASSERT_TRUE(iterator.valid());
+  expectVal(100);
+  nimbleIter->reset();
+  nimbleIter->setProgressiveDecode(false);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AllCacheParams,
     NimbleRowIteratorTest,

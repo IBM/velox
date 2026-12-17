@@ -142,7 +142,6 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
         pool_{velox::checkedNotNull(pool)},
         encodingOptions_{std::move(encodingOptions)},
         entryDecoder_{std::move(entryDecoder)},
-        forGet_{options.forGet},
         zeroCopyStrings_{options.zeroCopyStrings},
         collectTimings_{options.collectTimings},
         decodeExecutor_{options.prefetchExecutor},
@@ -150,6 +149,7 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
             .decodeExecutor = decodeExecutor_.get(),
             .maxDecodeParallelism = options.maxDecodeParallelism,
             .minStreamsPerDecodeTask = options.minStreamsPerDecodeTask},
+        forGet_{options.forGet},
         iobufFactory_{createIOBufFactory(*pool_)} {}
 
   StripeMaterializer(const StripeMaterializer&) = delete;
@@ -162,8 +162,23 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   folly::coro::Task<std::unique_ptr<Entries>> materialize(
       ProjectedStripe stripe,
       index::KeyCursor& keyCursor) override {
-    auto rows = co_await co_decode(std::move(stripe));
+    co_return co_await materialize(
+        std::move(stripe), /*retainStripe=*/false, keyCursor);
+  }
+
+  folly::coro::Task<std::unique_ptr<Entries>> materialize(
+      ProjectedStripe stripe,
+      bool retainStripe,
+      index::KeyCursor& keyCursor) override {
+    auto rows = co_await co_decode(std::move(stripe), retainStripe);
     co_return convert(std::move(rows), keyCursor);
+  }
+
+  void setForGet(bool forGet) {
+    if (!forGet && forGet_) {
+      releaseStripe();
+    }
+    forGet_ = forGet;
   }
 
   const ProjectedStripe* loadedStripe(uint32_t stripeIndex) const override {
@@ -191,7 +206,7 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
 
   // Unbinds the stream reader from the stripe that the materializer holds, and
   // frees the stripe.
-  void releaseStripe() {
+  void releaseStripe() override {
     if (stripeDecoder_ != nullptr) {
       stripeDecoder_->reset();
     }
@@ -309,17 +324,33 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
     decoder.cachesEncodingViews = cacheEncodingView;
   }
 
-  // Decodes the rows that the selection of 'stripe' holds.
-  folly::coro::Task<velox::RowVectorPtr> co_decode(ProjectedStripe stripe) {
+  // Decodes the rows that the selection of 'stripe' holds. A get keeps the
+  // stripe for the next gets. A progressive slice keeps it for the next slice
+  // of the scan, and the last slice reads the kept stripe and releases it. A
+  // scan decodes any other stripe once and releases it.
+  folly::coro::Task<velox::RowVectorPtr> co_decode(
+      ProjectedStripe stripe,
+      bool retainStripe) {
     NIMBLE_CHECK_GT(stripe.selection.rowRange.numRows(), 0);
     if (forGet_) {
       co_return co_await co_decodeGet(std::move(stripe));
     }
-    co_return co_await co_decodeScan(std::move(stripe));
+    const bool readsHeldStripe =
+        stripe.streams.empty() && hasLoadedStripe(stripe.selection.stripeIndex);
+    if (!retainStripe && !readsHeldStripe) {
+      co_return co_await co_decodeScan(std::move(stripe));
+    }
+    SCOPE_EXIT {
+      if (!retainStripe) {
+        releaseStripe();
+      }
+    };
+    co_return co_await co_decodeGet(std::move(stripe));
   }
 
-  // Decodes the selected rows of 'stripe' for a get, which holds the stripe for
-  // the next gets. A stripe without streams selects rows of the held stripe.
+  // Decodes the selected rows of 'stripe' for a get, or for a progressive slice
+  // of a scan, and keeps the stripe. A stripe without streams selects rows of
+  // the held stripe.
   folly::coro::Task<velox::RowVectorPtr> co_decodeGet(ProjectedStripe stripe) {
     const auto selection = stripe.selection;
     const bool readsCacheStripe = stripe.streams.empty();
@@ -330,7 +361,10 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
         hasLoadedStripe(selection.stripeIndex),
         "A get must read a stripe that the materializer holds: {}",
         selection);
-    if (readsCacheStripe && encodingOptions_.cacheEncodingView &&
+
+    // Caches encoding views only for gets, which read the held stripe many
+    // times. A progressive slice reads it at most a few more times.
+    if (forGet_ && readsCacheStripe && encodingOptions_.cacheEncodingView &&
         !stripeDecoder_->cachesEncodingViews) {
       cacheStripeViews();
     }
@@ -436,8 +470,6 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   const Encoding::Options encodingOptions_;
   // Decodes the rows of a decoded stripe into entries.
   const NimbleIterator::EntryDecoder entryDecoder_;
-  // Whether the iterator serves point lookups, which keep their stripe.
-  const bool forGet_;
   // Whether each stripe binds the stream reader with buffers that hold its
   // loaded streams, so that dense decodes return strings as views over them.
   const bool zeroCopyStrings_;
@@ -448,6 +480,8 @@ class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
   // Configures the stream reader to decode the fields of a stripe in parallel
   // on 'decodeExecutor_'.
   const StreamReader::Options readerOptions_;
+  // Whether the iterator serves point lookups, which keep their stripe.
+  bool forGet_;
   // Allocates the storage of the entries from the pool.
   folly::IOBufFactory iobufFactory_;
   // Counts the rows decoded from the selected rows of stripes.
@@ -547,6 +581,15 @@ class NimbleRowIterator final : public NimbleIterator {
 
   void setVerifyStreamChecksums(bool verifyStreamChecksums) override {
     cursor_->setVerifyStreamChecksums(verifyStreamChecksums);
+  }
+
+  void setForGet(bool forGet) override {
+    cursor_->setForGet(forGet);
+    materializer_->setForGet(forGet);
+  }
+
+  void setProgressiveDecode(bool progressiveDecode) override {
+    cursor_->setProgressiveDecode(progressiveDecode);
   }
 
   NimbleIterator::Stats stats() const override {

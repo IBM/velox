@@ -117,6 +117,12 @@ class NimbleIterator {
     /// once and keeps nothing.
     bool forGet{false};
 
+    /// Enables progressive first-stripe slicing (1 -> 1 -> 14 -> 48 ->
+    /// remainder) on unbounded non-get seek() calls so short prefix lookups and
+    /// small LIMIT range scans avoid decoding the entire first stripe up front.
+    /// Applies only when forGet is false and prefetch is disabled.
+    bool progressiveDecode{false};
+
     /// Maximum parallel field decode tasks within a stripe. Zero or one is
     /// serial. Uses prefetchExecutor independently of stripe prefetch.
     uint32_t maxDecodeParallelism{0};
@@ -226,6 +232,16 @@ class NimbleIterator {
   /// creation, so that a caller that keeps an iterator between lookups reads
   /// each lookup with its own setting. Must be called after reset().
   virtual void setVerifyStreamChecksums(bool verifyStreamChecksums) = 0;
+
+  /// Switches point-lookup mode on or off between scans when a cached iterator
+  /// serves both point lookups and range scans. Must be called after reset().
+  /// Enabling point-lookup mode clears progressive decoding.
+  virtual void setForGet(bool /*forGet*/) {}
+
+  /// Enables or disables progressive first-stripe slicing on unbounded non-get
+  /// seek() calls for a cached iterator. Must be called after reset(), and
+  /// enabling requires non-get mode (`forGet == false`).
+  virtual void setProgressiveDecode(bool /*progressiveDecode*/) {}
 
   /// Returns whether the iterator is positioned on a selected row.
   bool valid() const {
