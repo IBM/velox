@@ -43,11 +43,29 @@ struct Pipeline {
   /// reusable for a new batch from the source operator.
   std::vector<std::unique_ptr<WaveStream>> finished;
 
+  /// Streams held while the next pipeline consumes the full sink of 'this',
+  /// e.g. a partial group by. Each continues as given by 'advance' after the
+  /// sink is reset.
+  struct Parked {
+    std::unique_ptr<WaveStream> stream;
+    int32_t operatorIdx;
+    std::vector<AdvanceResult> advance;
+  };
+  std::vector<Parked> parked;
+
   /// True if status copy to host is needed after the last kernel. True if
   /// returns vectors to host or if can produce multiple batches of output for
   /// one input.
   bool needStatus{false};
-  bool sinkFull{false};
+
+  /// True after advance() returned kResult for the next pipeline to consume
+  /// the full sink. The next advance() resets the sink and continues
+  /// 'parked'.
+  bool flushRequested{false};
+
+  /// The operator to call finish() on next when the input is at end. Goes
+  /// from the last operator to the first. -1 when all are finished.
+  int32_t finishFrom{-1};
 
   /// True if produces Batches in RowVectors.
   bool makesHostResult{false};
@@ -271,10 +289,32 @@ class WaveDriver : public exec::SourceOperator {
       int32_t from,
       std::vector<AdvanceResult>& advance);
 
-  // Finishes any pending activity, so that the final result at the
-  // end is ready to consume by another pipeline. This is called once,
-  // after there is guaranteed no more input.
+  // Checks that the operators of the pipeline have been finished, so that the
+  // final result at the end is ready to consume by another pipeline. This is
+  // called once, after there is guaranteed no more input.
   void flush(int32_t pipelineIdx);
+
+  // Continues the last operator of 'pipeline' that has something left after
+  // the input is at end, see WaveOperator::finish(). Returns false if there
+  // is nothing left in any operator.
+  bool startFinish(Pipeline& pipeline);
+
+  // Moves 'pipeline.arrived[streamIdx]' to 'pipeline.parked' if 'advance'
+  // says the sink is full. Returns true if parked.
+  bool maybePark(
+      Pipeline& pipeline,
+      int32_t streamIdx,
+      int32_t operatorIdx,
+      std::vector<AdvanceResult>& advance);
+
+  // Resets the full sinks of the parked streams of 'pipeline' after the next
+  // pipeline has consumed them, and continues the streams.
+  void resumeParked(Pipeline& pipeline);
+
+  // Prepares pipeline 'pipelineIdx' for running again, e.g. for reading the
+  // next flush of a partial group by in the previous pipeline. Drops the
+  // finished streams. No-op if the pipeline has not run.
+  void resetPipeline(int32_t pipelineIdx);
 
   // Calls pipelinefinished on abstract instructions. Called on one stream of
   // last Driver to finish for the Task pipeline.
@@ -297,6 +337,10 @@ class WaveDriver : public exec::SourceOperator {
 
   std::shared_ptr<GpuArena> arena_;
   std::unique_ptr<GpuArena> deviceArena_;
+
+  // States of 'this' that are not shared with other WaveDrivers, e.g. a
+  // partial group by. Destructed after the streams in 'pipelines_'.
+  OperatorStateMap driverStateMap_;
 
   ContinueFuture blockingFuture_{ContinueFuture::makeEmpty()};
   exec::BlockingReason blockingReason_;
@@ -336,6 +380,10 @@ class WaveDriver : public exec::SourceOperator {
   RowVectorPtr result_;
 
   bool hasError_{false};
+
+  // Number of times a pipeline ended in a full or finished resettable sink
+  // whose contents went to the next pipeline.
+  int64_t numSinkFlushes_{0};
 
   // Streams for device side activity. First in destruct order to finish device
   // activity before releasing shared device resources.

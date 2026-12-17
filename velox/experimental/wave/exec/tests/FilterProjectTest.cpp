@@ -17,6 +17,7 @@
 #include <fmt/ranges.h>
 #include <folly/ScopeGuard.h>
 #include <gflags/gflags.h>
+#include <gmock/gmock.h>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/PlanNodeStats.h"
@@ -40,6 +41,7 @@ DECLARE_int32(wave_agg_split_min_accumulators);
 DECLARE_int32(wave_accumulators_per_box);
 DECLARE_int64(wave_accumulator_arena_bytes);
 DECLARE_int32(wave_init_group_by_buckets);
+DECLARE_int64(wave_partial_agg_max_rows);
 
 using facebook::velox::test::BatchMaker;
 
@@ -157,6 +159,25 @@ class FilterProjectTest : public OperatorTestBase {
         makeFlatVector<std::string>(size, middleString),
         makeFlatVector<std::string>(size, shortString),
         makeFlatVector<int64_t>(size, [](auto row) { return row; }),
+    });
+  }
+
+  // 10'000 rows in 1'000 groups of c0, with bigint, double, integer and
+  // varchar columns. c1 and c4 have nulls.
+  RowVectorPtr makeAggregationStepsData() {
+    constexpr int32_t kSize = 10'000;
+    return makeRowVector({
+        makeFlatVector<int64_t>(kSize, [](auto row) { return row % 1'000; }),
+        makeFlatVector<int64_t>(
+            kSize, [](auto row) { return row; }, nullEvery(7)),
+        makeFlatVector<double>(kSize, [](auto row) { return row / 4.0; }),
+        makeFlatVector<int32_t>(kSize, [](auto row) { return row % 100; }),
+        makeFlatVector<std::string>(
+            kSize,
+            [](auto row) {
+              return row % 3 == 0 ? longString(row) : shortString(row);
+            },
+            nullEvery(11)),
     });
   }
 
@@ -404,7 +425,8 @@ TEST_F(FilterProjectTest, resumeKeepsEachProgramLabel) {
       std::make_shared<wave::GpuArena>(4'096, wave::getAllocator(device));
   wave::GpuArena deviceArena(4'096, wave::getDeviceAllocator(device));
   const std::vector<std::unique_ptr<wave::AbstractOperand>> operands;
-  wave::WaveStream stream(arena, deviceArena, &operands, nullptr, {}, 0);
+  wave::WaveStream stream(
+      arena, deviceArena, &operands, nullptr, nullptr, {}, 0);
   wave::Stream cudaStream;
 
   wave::Executable first;
@@ -1167,6 +1189,16 @@ TEST_F(FilterProjectTest, sumOverflow) {
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(sum(overflows, {"c0"})).copyResults(pool()),
         "integer overflow");
+    // A partial sum that overflows fails like on CPU.
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(
+            PlanBuilder()
+                .values({overflows})
+                .partialAggregation({"c0"}, {"sum(c1)"})
+                .finalAggregation()
+                .planNode())
+            .copyResults(pool()),
+        "integer overflow");
   }
 }
 
@@ -1351,6 +1383,186 @@ TEST_F(FilterProjectTest, aggregateMaskDistinctOrderBy) {
             .values({data})
             .singleAggregation({"c0"}, {"array_agg(c1 ORDER BY c1 DESC)"})
             .planNode());
+  }
+}
+
+// Returns the types of the operators that ran in 'task'. The Velox operators
+// that run on Wave are replaced by a Wave operator.
+std::vector<std::string> operatorTypes(const exec::Task& task) {
+  std::vector<std::string> types;
+  for (const auto& pipeline : task.taskStats().pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      types.push_back(op.operatorType);
+    }
+  }
+  return types;
+}
+
+// Returns a plan that aggregates 'data' twice over with a partial, an
+// optional intermediate and a final step.
+core::PlanNodePtr aggregationSteps(
+    const RowVectorPtr& data,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& aggregates,
+    bool withIntermediate) {
+  PlanBuilder builder;
+  builder.values({data, data}).partialAggregation(keys, aggregates);
+  if (withIntermediate) {
+    builder.intermediateAggregation();
+  }
+  return builder.finalAggregation().planNode();
+}
+
+void expectAllOnWave(const exec::Task& task) {
+  EXPECT_THAT(
+      operatorTypes(task),
+      testing::Not(
+          testing::AnyOf(
+              testing::Contains("PartialAggregation"),
+              testing::Contains("Aggregation"))));
+}
+
+// The steps of an aggregation are tests of their own, so that a crash names
+// the plan in the test log.
+TEST_F(FilterProjectTest, sumSteps) {
+  const auto plan = aggregationSteps(
+      makeAggregationStepsData(),
+      {"c0"},
+      {"sum(c1)", "sum(c2)", "sum(c3)"},
+      false);
+  const auto task = AssertQueryBuilder(plan).assertResults(runOnCpu(plan));
+  expectAllOnWave(*task);
+}
+
+TEST_F(FilterProjectTest, sumStepsWithIntermediate) {
+  const auto plan = aggregationSteps(
+      makeAggregationStepsData(),
+      {"c0"},
+      {"sum(c1)", "sum(c2)", "sum(c3)"},
+      true);
+  const auto task = AssertQueryBuilder(plan).assertResults(runOnCpu(plan));
+  expectAllOnWave(*task);
+}
+
+TEST_F(FilterProjectTest, arrayAggSteps) {
+  const auto plan = aggregationSteps(
+      makeAggregationStepsData(),
+      {"c0"},
+      {"array_agg(c1)", "array_agg(c4)", "sum(c1)"},
+      false);
+  TaskPtr task;
+  expectSameRowTexts(
+      sortedRowTexts(runOnCpu(plan)),
+      sortedRowTexts(AssertQueryBuilder(plan).copyResults(pool(), task)));
+  expectAllOnWave(*task);
+}
+
+TEST_F(FilterProjectTest, arrayAggStepsWithIntermediate) {
+  const auto plan = aggregationSteps(
+      makeAggregationStepsData(),
+      {"c0"},
+      {"array_agg(c1)", "array_agg(c4)", "sum(c1)"},
+      true);
+  TaskPtr task;
+  expectSameRowTexts(
+      sortedRowTexts(runOnCpu(plan)),
+      sortedRowTexts(AssertQueryBuilder(plan).copyResults(pool(), task)));
+  expectAllOnWave(*task);
+}
+
+TEST_F(FilterProjectTest, globalSumSteps) {
+  assertSameAsCpu(
+      PlanBuilder()
+          .values({makeAggregationStepsData()})
+          .partialAggregation({}, {"sum(c1)", "sum(c3)"})
+          .finalAggregation()
+          .planNode());
+}
+
+// Returns the runtime stat 'name' of the Wave operators of 'task'. The stats
+// are cumulative counts, so the maximum is the count of one WaveDriver.
+int64_t waveStat(const exec::Task& task, const std::string& name) {
+  int64_t result = 0;
+  for (const auto& pipeline : task.taskStats().pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      auto it = op.runtimeStats.find(name);
+      if (it != op.runtimeStats.end()) {
+        result = std::max(result, it->second.max);
+      }
+    }
+  }
+  return result;
+}
+
+// A partial group by that holds fewer groups than its input has goes to the
+// next pipeline each time it is full and at the end of its input, then starts
+// over empty. The result does not depend on how often that happens.
+TEST_F(FilterProjectTest, partialAggregationFlush) {
+  gflags::FlagSaver saver;
+  auto makeData = [&](int32_t size, int32_t numGroups) {
+    return makeRowVector({
+        makeFlatVector<int64_t>(
+            size, [&](auto row) { return (row * 7) % numGroups; }),
+        makeFlatVector<int64_t>(
+            size, [](auto row) { return row; }, nullEvery(7)),
+        makeFlatVector<std::string>(
+            size,
+            [](auto row) {
+              return row % 3 == 0 ? longString(row) : shortString(row);
+            },
+            nullEvery(11)),
+    });
+  };
+  const std::vector<std::string> aggregates{
+      "sum(c1)", "array_agg(c1)", "array_agg(c2)"};
+  auto steps = [&](const std::vector<RowVectorPtr>& batches,
+                   bool withIntermediate) {
+    PlanBuilder builder;
+    builder.values(batches, true).partialAggregation({"c0"}, aggregates);
+    if (withIntermediate) {
+      builder.intermediateAggregation();
+    }
+    return builder.finalAggregation().planNode();
+  };
+  // Checks the result of 'plan' on Wave with 'numDrivers' against
+  // 'cpuPlan' on CPU. Returns the number of flushes of the resettable sinks
+  // of a WaveDriver.
+  auto runWave = [&](const core::PlanNodePtr& plan,
+                     const core::PlanNodePtr& cpuPlan,
+                     int32_t numDrivers) {
+    TaskPtr task;
+    expectSameRowTexts(
+        sortedRowTexts(runOnCpu(cpuPlan)),
+        sortedRowTexts(AssertQueryBuilder(plan)
+                           .maxDrivers(numDrivers)
+                           .copyResults(pool(), task)));
+    return waveStat(*task, "wave.numSinkFlushes");
+  };
+  auto data = makeData(10'000, 1'000);
+  const std::vector<RowVectorPtr> batches{data, data, data};
+  for (auto withIntermediate : {false, true}) {
+    SCOPED_TRACE(fmt::format("intermediate: {}", withIntermediate));
+    auto plan = steps(batches, withIntermediate);
+    // With the limit from max_partial_aggregation_memory all groups fit. Each
+    // resettable sink is flushed once, at the end of its input.
+    FLAGS_wave_partial_agg_max_rows = 0;
+    EXPECT_EQ(withIntermediate ? 2 : 1, runWave(plan, plan, 1));
+    FLAGS_wave_partial_agg_max_rows = 37;
+    EXPECT_LT(1'000 / 37, runWave(plan, plan, 1));
+    // Each WaveDriver reads all the values and has its own partial group by.
+    // The final group by is shared, so the result is the one of a single
+    // Driver with four times the input.
+    std::vector<RowVectorPtr> fourTimes;
+    for (auto i = 0; i < 4; ++i) {
+      fourTimes.insert(fourTimes.end(), batches.begin(), batches.end());
+    }
+    EXPECT_LT(1'000 / 37, runWave(plan, steps(fourTimes, withIntermediate), 4));
+  }
+  {
+    SCOPED_TRACE("one group per flush");
+    FLAGS_wave_partial_agg_max_rows = 1;
+    auto plan = steps({makeData(200, 50)}, false);
+    EXPECT_LE(50, runWave(plan, plan, 1));
   }
 }
 

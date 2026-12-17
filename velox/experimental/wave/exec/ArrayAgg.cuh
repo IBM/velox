@@ -331,6 +331,75 @@ __device__ bool arrayAggUpdate(
   return false;
 }
 
+/// Appends the elements of the arrays of the lanes in 'peers' to 'acc'. The
+/// arrays are accumulators of a partial array_agg of values of type T. A
+/// null array adds nothing. Like arrayAggUpdate() otherwise.
+template <typename T>
+__device__ bool arrayAggMerge(
+    uint32_t peers,
+    int32_t leader,
+    int32_t lane,
+    ArrayAggAccumulator* acc,
+    AccumulatorArena* arena,
+    const ArrayView<T>& value,
+    bool isNull,
+    ErrorCode& laneStatus) {
+  using Element = ArrayAggElement<T>;
+  static_assert(Element::kValueWidth == 0, "Merge of nested arrays");
+  int32_t numNew = 0;
+  int64_t numBytes = 0;
+  for (auto toUpdate = peers; toUpdate; toUpdate &= toUpdate - 1) {
+    const auto peer = __ffs(toUpdate) - 1;
+    const auto peerValue = shuffleValue(peers, value, peer);
+    const bool peerIsNull = __shfl_sync(peers, isNull, peer);
+    if (peerIsNull) {
+      continue;
+    }
+    numNew += peerValue.size;
+    for (auto i = 0; i < peerValue.size; ++i) {
+      if (!peerValue.isNullAt(i)) {
+        numBytes += Element::bytes(peerValue[i]);
+      }
+    }
+  }
+  bool fits = true;
+  char* bytes = nullptr;
+  if (lane == leader) {
+    lockAccumulator(&acc->lock);
+    fits = arrayAggReserve<T>(acc, arena, numNew, 0, numBytes, bytes);
+    if (!fits) {
+      unlockAccumulator(&acc->lock);
+    }
+  }
+  fits = __shfl_sync(peers, fits, leader);
+  if (!fits) {
+    laneStatus = ErrorCode::kInsufficientMemory;
+    return true;
+  }
+  for (auto toUpdate = peers; toUpdate; toUpdate &= toUpdate - 1) {
+    const auto peer = __ffs(toUpdate) - 1;
+    const auto peerValue = shuffleValue(peers, value, peer);
+    const bool peerIsNull = __shfl_sync(peers, isNull, peer);
+    if (lane != leader || peerIsNull) {
+      continue;
+    }
+    for (auto i = 0; i < peerValue.size; ++i) {
+      if (peerValue.isNullAt(i)) {
+        acc->elements.nulls[acc->size] = kNull;
+      } else {
+        acc->elements.nulls[acc->size] = kNotNull;
+        Element::append(acc, peerValue[i], bytes);
+      }
+      ++acc->size;
+    }
+  }
+  if (lane == leader) {
+    acc->elements.size = acc->size;
+    unlockAccumulator(&acc->lock);
+  }
+  return false;
+}
+
 /// Stores the result of 'acc' as the lane's row of the ARRAY operand
 /// 'opIdx'. The elements stay in the accumulator. A group with no values is
 /// null.

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/exec/Aggregate.h"
 #include "velox/experimental/wave/exec/ExprKernel.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/functions/prestosql/aggregates/AggregateNames.h"
@@ -21,13 +22,34 @@
 namespace facebook::velox::wave {
 namespace {
 
+// Type of the values collected by 'update': the argument, or the elements of
+// the argument if it is an accumulator of a partial array_agg.
+const TypePtr& elementType(const AggregateUpdate& update) {
+  VELOX_CHECK_EQ(update.args.size(), 1);
+  const auto& type = update.args[0]->type;
+  return update.isRawInput ? type : type->childAt(0);
+}
+
 // array_agg in a group by. The values of a group are kept in an
 // ArrayAggAccumulator, see ArrayAgg.cuh. The update allocates, so it runs in
 // a kernel after the group lookup and is retried when the space runs out.
-// Null inputs are collected as null elements.
+// Null inputs are collected as null elements. The intermediate type is the
+// same ARRAY as the result.
 class ArrayAggregate : public AggregateGenerator {
  public:
   ArrayAggregate() : AggregateGenerator(false) {}
+
+  // Without grouping keys there is no accumulator row to allocate from. A
+  // merge appends elements one by one, which is not done for nested arrays.
+  bool supports(
+      core::AggregationNode::Step step,
+      const std::vector<TypePtr>& rawInputTypes,
+      bool grouped) const override {
+    if (!grouped || rawInputTypes.size() != 1) {
+      return false;
+    }
+    return exec::isRawInput(step) || !rawInputTypes[0]->isArray();
+  }
 
   void generateInclude(
       CompileState& state,
@@ -55,7 +77,7 @@ class ArrayAggregate : public AggregateGenerator {
     return fmt::format(
         "  initArrayAgg(&row->acc{}, {});\n",
         update.accumulatorIdx,
-        update.args[0]->type->isArray());
+        elementType(update)->isArray());
   }
 
   bool hasAtomic() const override {
@@ -82,6 +104,29 @@ class ArrayAggregate : public AggregateGenerator {
         "    setRetryPending(shared);\n"
         "  }}\n",
         cudaTypeName(*arg->type),
+        update.accumulatorIdx,
+        state.stateOrdinal(*probe.state),
+        state.operandValue(arg),
+        state.isNull(arg),
+        update.spaceInstruction->instructionStatus.gridState);
+  }
+
+  void makeDeduppedMerge(
+      CompileState& state,
+      const AggregateProbe& probe,
+      const AggregateUpdate& update) const override {
+    VELOX_CHECK(update.isSeparate);
+    VELOX_CHECK_NOT_NULL(update.spaceInstruction);
+    VELOX_CHECK_EQ(update.args.size(), 1);
+    auto* arg = update.args[0];
+    state.generated() << fmt::format(
+        "  if (arrayAggMerge<{}>(peers, leader, laneId, &row->acc{}, "
+        "&reinterpret_cast<DeviceAggregation*>(shared->states[{}])"
+        "->accumulatorArena, {}, {}, laneStatus)) {{\n"
+        "    gridStatus<AccumulatorReturn>(shared, {})->needSpace = 1;\n"
+        "    setRetryPending(shared);\n"
+        "  }}\n",
+        cudaTypeName(*elementType(update)),
         update.accumulatorIdx,
         state.stateOrdinal(*probe.state),
         state.operandValue(arg),

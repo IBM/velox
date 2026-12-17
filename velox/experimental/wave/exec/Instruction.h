@@ -312,6 +312,13 @@ struct AdvanceResult {
   /// Extra token to mark reason for 'syncDrivers', e.g. the host side
   /// handle to a device hash table to rehash.
   void* reason{nullptr};
+
+  /// True if the pipeline's sink is full, e.g. a partial group by. The driver
+  /// holds the stream until the next pipeline has consumed the sink and
+  /// 'reason', the OperatorState of the sink, is reset. Then the stream
+  /// continues as described by 'this'. If 'numRows' is 0, there is nothing to
+  /// continue.
+  bool sinkFull{false};
 };
 
 /// Opcodes for abstract instructions that have a host side representation and
@@ -356,6 +363,16 @@ struct AbstractInstruction {
       LaunchControl* control,
       OperatorState* state,
       int32_t instructionIdx) const {
+    return {};
+  }
+
+  /// Makes an instruction that holds state without producing output for each
+  /// input continuable after its input is at end, e.g. a partial group by.
+  /// Returns the AdvanceResult to continue with, or an empty one if there is
+  /// nothing left. Called repeatedly until empty, after no more input can
+  /// come.
+  virtual AdvanceResult finish(WaveStream& /*stream*/, OperatorState* /*state*/)
+      const {
     return {};
   }
 
@@ -435,9 +452,9 @@ struct AbstractState {
   /// Comment
   std::string label;
 
-  /// True if there is one item per WaveDriver, If false, there is one item per
-  /// WaveStream.
-  bool isGlobal;
+  /// True if each WaveDriver has its own copy, e.g. a partial group by. If
+  /// false, the state is shared by all WaveDrivers of the Task pipeline.
+  bool isDriverLocal{false};
   AbstractInstruction* instruction;
 };
 
@@ -507,13 +524,33 @@ struct AbstractAggregation : public AbstractOperator {
       OperatorState* state,
       int32_t instructionIdx) const override;
 
+  /// Flushes a partial group by at the end of its input, see
+  /// isResettableSink().
+  AdvanceResult finish(WaveStream& stream, OperatorState* state) const override;
+
   std::function<std::shared_ptr<OperatorState>(WaveStream& stream)>
   stateCreateFunction() override;
 
+  /// True for a grouped partial or intermediate step. It is flushed to the
+  /// next pipeline when it has 'maxPartialRows' groups and at the end of its
+  /// input, and then starts over empty.
+  bool isResettableSink() const {
+    return intermediateOutput && !keys.empty() && maxPartialRows > 0;
+  }
+
   InstructionStatus instructionStatus;
 
+  /// True if the updates merge accumulators instead of adding raw input.
   bool intermediateInput{false};
+
+  /// True if the result is accumulators for a later step. A grouped one is
+  /// a resettable sink: it holds up to 'maxPartialRows' groups, then its rows
+  /// go to the next pipeline and it starts over empty.
   bool intermediateOutput{false};
+
+  /// Maximum number of groups of a grouped partial or intermediate step. 0 if
+  /// the group by grows without limit.
+  int64_t maxPartialRows{0};
   std::vector<AbstractOperand*> keys;
   std::vector<AbstractField> keyFields;
   std::vector<AbstractAggInstruction> aggregates;

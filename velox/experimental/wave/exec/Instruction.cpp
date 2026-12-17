@@ -21,6 +21,11 @@
 #include "velox/experimental/wave/exec/Wave.h"
 
 DEFINE_int32(
+    max_streams_per_driver,
+    4,
+    "Number of parallel Cuda streams per CPU thread");
+
+DEFINE_int32(
     wave_max_reader_batch_rows,
     80 * 1024,
     "Max batch for Wave table scan");
@@ -246,6 +251,21 @@ AdvanceResult AbstractAggregation::canAdvance(
     // There is no state if there has been no launch. Not continuable.
     return {};
   }
+  if (gridState->numDistinct && isResettableSink()) {
+    // The table is made with room for 'maxPartialRows' and does not grow, so
+    // a lane that found no room means it is full. The lanes continue at the
+    // lookup after the next pipeline has read the groups and the table is
+    // empty.
+    TR(&stream, "partial group by full");
+    stream.checkBlockStatuses();
+    stream.clearGridStatus<AggregateReturn>(instructionStatus);
+    return {
+        .numRows = stream.numRows(),
+        .continueLabel = continueLabel,
+        .isRetry = true,
+        .reason = state,
+        .sinkFull = true};
+  }
   if (gridState->numDistinct) {
     TR(&stream, fmt::format("agg need retry: card={}", gridState->numDistinct));
     stream.checkBlockStatuses();
@@ -261,6 +281,22 @@ AdvanceResult AbstractAggregation::canAdvance(
         .reason = state};
   }
   return {};
+}
+
+AdvanceResult AbstractAggregation::finish(
+    WaveStream& /*stream*/,
+    OperatorState* state) const {
+  if (!isResettableSink() || state == nullptr) {
+    return {};
+  }
+  auto* aggState = state->as<AggregateOperatorState>();
+  if (aggState->inputFinished) {
+    return {};
+  }
+  // The groups go to the next pipeline like when the table is full. There is
+  // nothing to continue after that.
+  aggState->inputFinished = true;
+  return {.isRetry = true, .reason = state, .sinkFull = true};
 }
 
 std::function<std::shared_ptr<OperatorState>(WaveStream& stream)>
@@ -345,16 +381,28 @@ AdvanceResult AbstractReadAggregation::canAdvance(
     OperatorState* state,
     int32_t instructionIdx) const {
   AdvanceResult result;
+  if (state == nullptr) {
+    // A partial group by of a WaveDriver that has had no input.
+    return result;
+  }
   auto* aggState = reinterpret_cast<AggregateOperatorState*>(state);
   int32_t batchSize = FLAGS_wave_max_reader_batch_rows;
   int32_t rowSize = aggState->rowSize;
   std::lock_guard<std::mutex> l(aggState->mutex);
   if (aggState->isGrouped) {
     auto maxReadStreams = aggState->maxReadStreams;
-    auto streamIdx = stream.streamIdx();
-    if (streamIdx >= maxReadStreams) {
+    // The row arrays on device are indexed by the stream number, which is
+    // unique across WaveDrivers. A partial group by is read by the first
+    // streams of its WaveDriver, which are numbered from driverId *
+    // max_streams_per_driver.
+    const auto streamIdx = stream.streamIdx();
+    const auto readerIdx = aggregation->state->isDriverLocal
+        ? streamIdx % FLAGS_max_streams_per_driver
+        : streamIdx;
+    if (readerIdx >= maxReadStreams) {
       return result;
     }
+    const int32_t numRowArrays = streamIdx - readerIdx + maxReadStreams;
     auto deviceStream = WaveStream::streamFromReserve();
     // On first continue set up the device side row ranges.
     if (aggState->isNew) {
@@ -366,19 +414,23 @@ AdvanceResult AbstractReadAggregation::canAdvance(
       auto [r, b] = countResultRows(aggState->ranges, rowSize);
       aggState->numRows = r;
       aggState->bytes = b;
-      aggState->resultRowPointers =
-          aggState->arena->allocate<int64_t*>(maxReadStreams);
+      // A partial group by is read again after each reset. The per-stream
+      // row arrays from the previous read are reused.
+      if (!aggState->resultRowPointers) {
+        aggState->resultRowPointers =
+            aggState->arena->allocate<int64_t*>(numRowArrays);
+        deviceStream->memset(
+            aggState->resultRowPointers->as<char>(),
+            0,
+            numRowArrays * sizeof(void*));
+        aggState->resultRows.resize(numRowArrays);
+        aggState->temp =
+            getSmallTransferArena().allocate<int64_t*>(batchSize + 1);
+      }
       auto* head = aggState->hostHead();
-      head->numReadStreams = maxReadStreams;
+      head->numReadStreams = numRowArrays;
       head->resultRowPointers = aggState->resultRowPointers->as<uintptr_t*>();
-      aggState->resultRows.resize(maxReadStreams);
-      deviceStream->memset(
-          aggState->resultRowPointers->as<char>(),
-          0,
-          maxReadStreams * sizeof(void*));
       aggState->headerToDevice(*deviceStream);
-      aggState->temp =
-          getSmallTransferArena().allocate<int64_t*>(batchSize + 1);
     }
     int64_t* tempPtr;
     if (!aggState->resultRows[streamIdx]) {
@@ -602,13 +654,14 @@ AdvanceResult AbstractAccumulatorSpace::canAdvance(
   }
   stream.clearGridStatus<AccumulatorReturn>(instructionStatus);
   TR(&stream, fmt::format("accumulator retry label={}", continueLabel));
-  // The arena is shared by the Drivers of the group by. All Drivers stop
-  // while one adds space.
+  // The arena is shared by the Drivers of the group by, or by the streams of
+  // a WaveDriver for a partial group by. These stop while one adds space.
   return {
       .numRows = stream.numRows(),
       .continueLabel = continueLabel,
       .isRetry = true,
-      .syncDrivers = true,
+      .syncDrivers = !state->isDriverLocal,
+      .syncStreams = state->isDriverLocal,
       .updateStatus = restockAccumulators,
       .reason = stream.operatorState(state->id)};
 }

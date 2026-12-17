@@ -20,6 +20,7 @@ add_executable(
   TableScanTest.cpp
   HashJoinTest.cpp
   BarrierTest.cpp
+  WaveStreamTest.cpp
   Main.cpp
 )
 

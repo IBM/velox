@@ -43,12 +43,13 @@ void __device__ __forceinline__ simpleAccumulate(
     IncType input,
     bool inputIsNull,
     Reduce2 reduce) {
-  IncType agg;
+  // The input may be narrower than the accumulator, e.g. a sum of INTEGER.
+  AccType agg;
   auto toUpdate = peers;
   bool isAny = false;
   for (;;) {
     auto peer = __ffs(toUpdate) - 1;
-    auto inc = __shfl_sync(peers, input, peer);
+    auto inc = static_cast<AccType>(__shfl_sync(peers, input, peer));
     auto isNull = __shfl_sync(peers, inputIsNull, peer);
     if (lane == leader) {
       if (!isNull) {

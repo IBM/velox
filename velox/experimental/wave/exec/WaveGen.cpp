@@ -24,6 +24,12 @@
 DECLARE_bool(wave_print_time);
 DECLARE_bool(cuda_G);
 
+DEFINE_int64(
+    wave_partial_agg_max_rows,
+    0,
+    "If non-0, the maximum number of groups in a partial group by before it "
+    "is flushed. The limit is otherwise from max_partial_aggregation_memory");
+
 DEFINE_int32(
     wave_thread_max_elements,
     256,
@@ -1563,6 +1569,18 @@ std::unique_ptr<AbstractInstruction> AggregateProbe::addInstruction(
     offset = bits::roundUp(offset, align) + size;
   }
   agg->roundedRowSize = bits::roundUp(offset, 8);
+  agg->intermediateInput = !isRawInput;
+  agg->intermediateOutput = isPartialOutput;
+  if (maxPartialBytes > 0) {
+    // The table and its rows are made at this size.
+    constexpr int64_t kMaxPartialRows = 1 << 26;
+    agg->maxPartialRows = std::clamp<int64_t>(
+        maxPartialBytes / agg->roundedRowSize, 1, kMaxPartialRows);
+    if (FLAGS_wave_partial_agg_max_rows > 0) {
+      agg->maxPartialRows = std::min<int64_t>(
+          agg->maxPartialRows, FLAGS_wave_partial_agg_max_rows);
+    }
+  }
   abstractAggregation = agg.get();
   agg->continueLabel = continueLabelN;
   return agg;
@@ -2054,7 +2072,7 @@ void CompileState::makeLevelKernel(std::vector<KernelBox>& level) {
     auto* abstractState = operatorStates_[id].get();
     auto programState = std::make_unique<ProgramState>();
     programState->stateId = abstractState->id;
-    programState->isGlobal = true;
+    programState->isDriverLocal = abstractState->isDriverLocal;
     programState->create = abstractState->instruction->stateCreateFunction();
 
     states.push_back(std::move(programState));

@@ -468,6 +468,30 @@ class AggregateGenerator {
       const AggregateProbe& probe,
       const AggregateUpdate& update) const = 0;
 
+  /// Like makeDeduppedUpdate() but the argument is an accumulator in the
+  /// intermediate type, for the final and intermediate steps.
+  virtual void makeDeduppedMerge(
+      CompileState& state,
+      const AggregateProbe& probe,
+      const AggregateUpdate& update) const;
+
+  /// Like makeNonGroupedUpdate() but the argument is an accumulator in the
+  /// intermediate type.
+  virtual void makeNonGroupedMerge(
+      CompileState& state,
+      const AggregateProbe& probe,
+      const AggregateUpdate& update) const;
+
+  /// True if the generator supports 'step' for arguments of
+  /// 'rawInputTypes', with or without grouping keys. An unsupported
+  /// aggregation runs on CPU.
+  virtual bool supports(
+      core::AggregationNode::Step /*step*/,
+      const std::vector<TypePtr>& /*rawInputTypes*/,
+      bool /*grouped*/) const {
+    return true;
+  }
+
   /// Generates an update.
   virtual std::string generateUpdate(
       CompileState& state,
@@ -478,6 +502,16 @@ class AggregateGenerator {
       CompileState& state,
       const AggregateProbe& probe,
       const AggregateUpdate& update) const = 0;
+
+  /// Generates writing the accumulator in the intermediate type, for the
+  /// partial and intermediate steps. Defaults to generateExtract(), for
+  /// aggregates whose intermediate and final types are the same.
+  virtual std::string generateExtractIntermediate(
+      CompileState& state,
+      const AggregateProbe& probe,
+      const AggregateUpdate& update) const {
+    return generateExtract(state, probe, update);
+  }
 
   // True if  caller must ensure exclusive access to the row.
   bool updateNeedsSync() const {
@@ -492,6 +526,10 @@ class AggregateGenerator {
 class AggregateRegistry {
  public:
   const AggregateGenerator* getGenerator(const AggregateUpdate& update);
+
+  /// Returns the generator of the aggregate 'name' or nullptr if there is
+  /// none.
+  const AggregateGenerator* findGenerator(std::string_view name) const;
 
   bool registerGenerator(
       std::string aggregateName,
@@ -527,6 +565,14 @@ struct AggregateUpdate : public KernelStep {
   core::AggregationNode::Step step;
   /// The original argument types. Identifies the aggregate.
   std::vector<TypePtr> signature;
+
+  /// True if the arguments are raw input values, false if they are
+  /// accumulators in the intermediate type.
+  bool isRawInput{true};
+
+  /// True if the result is the accumulator in the intermediate type, false if
+  /// it is the final value.
+  bool isPartialOutput{false};
 
   // Class for generating code for the aggregate of 'name' and 'signature'.
   const AggregateGenerator* generator{nullptr};
@@ -627,6 +673,23 @@ struct AggregateProbe : public KernelStep {
   /// True  if all updates are inlined inside the probe code, so no other kernel
   /// touches the accumulators.
   bool allUpdatesInlined{false};
+
+  /// True if the updates take raw input, false if they merge accumulators.
+  bool isRawInput{true};
+
+  /// True for a partial or intermediate step, which produces accumulators.
+  bool isPartialOutput{false};
+
+  /// True for a grouped partial or intermediate step, which is flushed when
+  /// full. See AbstractAggregation::isResettableSink().
+  bool isResettableSink() const {
+    return isPartialOutput && !keys.empty() && maxPartialBytes > 0;
+  }
+
+  /// Memory limit of a grouped partial or intermediate step, from
+  /// QueryConfig::maxPartialAggregationMemoryUsage(). The group by is flushed
+  /// to the next pipeline when full.
+  int64_t maxPartialBytes{0};
 
   // The instruction, used for generating the read of the aggregate state.
   AbstractAggregation* abstractAggregation{nullptr};

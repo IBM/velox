@@ -89,6 +89,13 @@ class WaveOperator {
     VELOX_FAIL("Override for source or blocking operator");
   }
 
+  /// Makes 'this' continuable after its input is at end if it holds state
+  /// that has not produced output, e.g. a partial group by. Returns what to
+  /// continue, or empty if nothing is left. See AbstractInstruction::finish().
+  virtual std::vector<AdvanceResult> finish(WaveStream& /*stream*/) {
+    return {};
+  }
+
   /// Returns true if the last launch on 'stream' left rows to retry, so that
   /// its results are not complete. Does not change state.
   virtual bool needsRetry(WaveStream& /*stream*/) const {

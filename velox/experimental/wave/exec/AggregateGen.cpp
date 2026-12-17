@@ -50,6 +50,46 @@ void AggregateGenerator::loadArgs(
   state.newSyncLabel();
 }
 
+void AggregateGenerator::makeDeduppedMerge(
+    CompileState& /*state*/,
+    const AggregateProbe& /*probe*/,
+    const AggregateUpdate& update) const {
+  VELOX_NYI("Merge of accumulators is not supported: {}", update.name);
+}
+
+void AggregateGenerator::makeNonGroupedMerge(
+    CompileState& /*state*/,
+    const AggregateProbe& /*probe*/,
+    const AggregateUpdate& update) const {
+  VELOX_NYI("Merge of accumulators is not supported: {}", update.name);
+}
+
+namespace {
+// Emits the update of a grouped accumulator from raw input or from an
+// accumulator, depending on the step.
+void makeGroupedUpdate(
+    CompileState& state,
+    const AggregateProbe& probe,
+    const AggregateUpdate& update) {
+  if (update.isRawInput) {
+    update.generator->makeDeduppedUpdate(state, probe, update);
+  } else {
+    update.generator->makeDeduppedMerge(state, probe, update);
+  }
+}
+
+void makeUngroupedUpdate(
+    CompileState& state,
+    const AggregateProbe& probe,
+    const AggregateUpdate& update) {
+  if (update.isRawInput) {
+    update.generator->makeNonGroupedUpdate(state, probe, update);
+  } else {
+    update.generator->makeNonGroupedMerge(state, probe, update);
+  }
+}
+} // namespace
+
 void maybeEnterCheck(std::stringstream& out, int32_t ord) {
   if (FLAGS_hash_tb_check) {
     out << fmt::format(
@@ -130,7 +170,7 @@ const char* aggregateOpsBoilerPlate =
     "\n"
     "  void __device__ addHostRetry(int32_t i) {\n"
     "    shared->hasContinue = true;\n"
-    "    setRetryPending(shared);\n"
+    "    $RETRY$\n"
     "    shared->status[i / kBlockSize].errors[i & (kBlockSize - 1)] =\n"
     "        ErrorCode::kInsufficientMemory;\n"
     "  }\n"
@@ -175,8 +215,14 @@ void makeAggregateOps(
   } else {
     out << "  uint64_t __device__ hash(int32_t /*i*/) const { return hashNumber; }\n";
     makeRowHash(state, probe.keys, true, probe.id);
+    // A full partial group by is flushed before the lanes that found no room
+    // continue. The updates after the lookup run at once for the lanes that
+    // found their group, so that they are done before the flush. Otherwise
+    // they run after the retry.
     out << replaceAll(
-        aggregateOpsBoilerPlate, "$I$", fmt::format("{}", probe.id));
+        replaceAll(aggregateOpsBoilerPlate, "$I$", fmt::format("{}", probe.id)),
+        "$RETRY$",
+        probe.isResettableSink() ? "" : "setRetryPending(shared);");
   }
   out << "};\n\n";
 
@@ -226,7 +272,7 @@ void makeUpdateLambda(
   auto emitUpdates = [&](bool flush) {
     if (flush || deferred.size() > 4) {
       for (auto& update : deferred) {
-        update->generator->makeDeduppedUpdate(state, probe, *update);
+        makeGroupedUpdate(state, probe, *update);
       }
       deferred.clear();
     }
@@ -273,7 +319,22 @@ void makeSeparateUpdate(CompileState& state, const AggregateUpdate& update) {
       "  leader = (kWarpThreads - 1) - __clz(peers);\n",
       probe.id,
       state.operandValue(update.rows));
-  update.generator->makeDeduppedUpdate(state, probe, update);
+  if (!probe.isResettableSink()) {
+    makeGroupedUpdate(state, probe, update);
+    return;
+  }
+  // A lane with no row found no room in the full partial group by, or was not
+  // in the lookup. It keeps the status from the lookup, so that it continues
+  // there after the flush. A retry of the update for space marks the lanes
+  // with kInsufficientMemory as kContinue, see markRetriedLanes().
+  state.generated() << "  if (row != nullptr) {\n";
+  makeGroupedUpdate(state, probe, update);
+  state.generated() << "  } else {\n"
+                       "    laneStatus = shared->status->errors[threadIdx.x];\n"
+                       "    if (laneStatus == ErrorCode::kContinue) {\n"
+                       "      laneStatus = ErrorCode::kInsufficientMemory;\n"
+                       "    }\n"
+                       "  }\n";
 }
 
 std::string checkReturnBlockStatus() {
@@ -315,7 +376,7 @@ void makeNonGroupedAggregation(
                 "  accNulls = row->nulls{};\n", update->accumulatorIdx / 32);
             currentAccNulls = update->accumulatorIdx / 32;
           }
-          update->generator->makeNonGroupedUpdate(state, probe, *update);
+          makeUngroupedUpdate(state, probe, *update);
         }
         deferred.clear();
       }
@@ -354,6 +415,12 @@ void makeAggregateProbe(
   state.declareNamed("GpuHashTable* table;");
   out << "  table = reinterpret_cast<GpuHashTable*>(state->table);\n";
   out << fmt::format(" sync{}:\n", syncLabel);
+  if (probe.isResettableSink() && !probe.allUpdatesInlined) {
+    // The updates in the next kernel skip the lanes that get no row here.
+    out << fmt::format(
+        "  flatResult<int64_t>(operands, {}, blockBase) = 0;\n",
+        state.ordinal(*probe.rows));
+  }
   maybeEnterCheck(out, stateOrd);
   out << "  shared->status->errors[threadIdx.x] = laneStatus;\n";
   out << "  table->updatingProbe<HashRow" << probe.id
@@ -378,7 +445,10 @@ void makeAggregateProbe(
              "    reinterpret_cast<DeviceAggregation*>(shared->states[{}]);\n",
              stateOrd)
       << "  table = reinterpret_cast<GpuHashTable*>(state->table);\n"
-         "    ret->numDistinct = table->numDistinct;\n"
+      // Non-0 tells the host that lanes are to be retried. The count may
+      // not yet include the rows that other lanes or streams are inserting,
+      // e.g. right after a partial group by is reset.
+      << "    ret->numDistinct = max(table->numDistinct, (int64_t)1);\n"
          "  }\n";
   maybeLeaveCheck(out, stateOrd);
   out << "  __syncthreads();\n";
@@ -388,7 +458,11 @@ std::string readAggRow(CompileState& state, const ReadAggregation& read) {
   std::stringstream out;
   for (auto i = 0; i < read.funcs.size(); ++i) {
     auto& func = *read.funcs[i];
-    out << func.generator->generateExtract(state, *read.probe, func);
+    out
+        << (func.isPartialOutput
+                ? func.generator->generateExtractIntermediate(
+                      state, *read.probe, func)
+                : func.generator->generateExtract(state, *read.probe, func));
   }
   return out.str();
 }
