@@ -616,18 +616,28 @@ bool matchRelaxedFixedBackwardUnicode(
     StringView input,
     const PatternMetadata& patternMetadata,
     size_t start) {
+  // An empty input's start (its size - 1) wraps.
+  if (input.empty()) {
+    return false;
+  }
+
   // Compare the length first.
   if ((start + 1) < patternMetadata.length()) {
     return false;
   }
 
   const auto& subPatterns = patternMetadata.subPatterns();
-  auto cursor = start;
+  // Signed: the input may hold fewer characters than the pattern, though not
+  // fewer bytes, so the cursor can step past the input's start.
+  int64_t cursor = start;
   for (int32_t i = subPatterns.size() - 1; i >= 0; i--) {
     const auto subPattern = subPatterns[i];
     if (subPattern.kind == SubPatternKind::kSingleCharWildcard) {
       int32_t charsToSkip = subPattern.length;
       while (charsToSkip > 0) {
+        if (cursor < 0) {
+          return false;
+        }
         // We need to skip the number of 'first byte' -- skip one 'first byte'
         // means skip one character.
         if (utf8proc_char_first_byte(input.data() + cursor)) {
@@ -636,7 +646,10 @@ bool matchRelaxedFixedBackwardUnicode(
         cursor--;
       }
     } else {
-      const auto currentLength = subPattern.length;
+      const int64_t currentLength = subPattern.length;
+      if (cursor + 1 < currentLength) {
+        return false;
+      }
       const auto startIdx = cursor - (currentLength - 1);
       if (std::memcmp(
               input.data() + startIdx,

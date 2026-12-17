@@ -1047,6 +1047,23 @@ TEST_F(Re2FunctionsTest, likeRelaxedSuffixPattern) {
   testLike("你好", "%_你好", false);
   testLike("_你好", "%_你好", true);
 
+  // An input with at least the pattern's bytes but fewer characters does not
+  // match, and is not read before its start.
+  testLike("ééa", "%___a", false);
+  testLike("éc", "%a_c", false);
+  testLike("éééa", "%___a", true);
+  testLike("", "%___a", false);
+  testLike(
+      "\x80\x80"
+      "a",
+      "%___a",
+      false);
+  testLike(
+      "\x80\x80\x80"
+      "a",
+      "%___a",
+      false);
+
   // Test literal '_' & '%' in pattern.
   testLike("a_b", R"(%\__)", '\\', true);
   testLike("cd_bc", R"(%\_b_)", '\\', true);
