@@ -84,6 +84,27 @@ const folly::F14FastMap<std::string_view, ExprCreator>& exprCreators() {
 }
 } // namespace
 
+std::string ITypedExpr::toStringWithSharing() const {
+  // A lambda has no inputs, so it is never labeled. A reference to a lambda
+  // counts as a reference to the body it prints.
+  const auto skipLambdas = [](const ITypedExpr* expr) {
+    while (expr->isLambdaKind()) {
+      expr = expr->asUnchecked<LambdaTypedExpr>()->body().get();
+    }
+    return expr;
+  };
+  ExprToStringContext ctx;
+  ctx.refCounts = ExprDag::countReferences(
+      *skipLambdas(this), [&](const ITypedExpr& expr, const auto& enter) {
+        for (const auto& input : expr.inputs()) {
+          enter(*skipLambdas(input.get()));
+        }
+      });
+  std::string out;
+  appendWithSharing(out, ctx);
+  return out;
+}
+
 folly::dynamic ITypedExpr::serializeBase(
     std::string_view name,
     SerializeContext& ctx) const {

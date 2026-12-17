@@ -25,9 +25,27 @@ FieldAccessTypedExprPtr field(const std::string& name) {
   return std::make_shared<FieldAccessTypedExpr>(BIGINT(), name);
 }
 
+FieldAccessTypedExprPtr arrayField(const std::string& name) {
+  return std::make_shared<FieldAccessTypedExpr>(ARRAY(BIGINT()), name);
+}
+
 CallTypedExprPtr call(std::vector<TypedExprPtr> inputs) {
   return std::make_shared<CallTypedExpr>(
       BIGINT(), std::move(inputs), "multiply");
+}
+
+CallTypedExprPtr cardinality(TypedExprPtr array) {
+  return std::make_shared<CallTypedExpr>(
+      BIGINT(), "cardinality", std::move(array));
+}
+
+LambdaTypedExprPtr lambda(TypedExprPtr body) {
+  return std::make_shared<LambdaTypedExpr>(ROW("x", BIGINT()), std::move(body));
+}
+
+CallTypedExprPtr transform(TypedExprPtr array, TypedExprPtr function) {
+  return std::make_shared<CallTypedExpr>(
+      ARRAY(BIGINT()), "transform", std::move(array), std::move(function));
 }
 
 // An expression with no shared subexpressions prints exactly as before: no
@@ -68,6 +86,75 @@ TEST(TypedExprToStringTest, deeplySharedDagIsLinear) {
   // back-reference, so the output is O(depth), nowhere near 2^depth.
   EXPECT_LT(text.size(), 2000);
   EXPECT_NE(text.find(" as #"), std::string::npos);
+}
+
+// Printing a lambda prints a subexpression shared inside its body once.
+TEST(TypedExprToStringTest, sharedSubexpressionInLambdaBody) {
+  auto shared = call({field("x"), field("x")});
+  auto expr = lambda(call({shared, shared}));
+  EXPECT_EQ(
+      expr->toString(),
+      "lambda ROW<x:BIGINT> -> multiply(multiply(\"x\",\"x\") as #1,#1)");
+}
+
+// A subexpression shared by two lambda bodies is printed once.
+TEST(TypedExprToStringTest, subexpressionSharedAcrossLambdaBodies) {
+  auto shared = call({field("x"), field("x")});
+  auto expr = call(
+      {cardinality(
+           transform(arrayField("a"), lambda(call({shared, field("x")})))),
+       cardinality(
+           transform(arrayField("b"), lambda(call({field("x"), shared}))))});
+  EXPECT_EQ(
+      expr->toString(),
+      "multiply("
+      "cardinality(transform(\"a\",lambda ROW<x:BIGINT> -> "
+      "multiply(multiply(\"x\",\"x\") as #1,\"x\"))),"
+      "cardinality(transform(\"b\",lambda ROW<x:BIGINT> -> "
+      "multiply(\"x\",#1))))");
+}
+
+// A lambda used in two places prints its body once.
+TEST(TypedExprToStringTest, sharedLambdaPrintsBodyOnce) {
+  auto shared = lambda(call({field("x"), field("x")}));
+  auto expr = call(
+      {cardinality(transform(arrayField("a"), shared)),
+       cardinality(transform(arrayField("b"), shared))});
+  EXPECT_EQ(
+      expr->toString(),
+      "multiply("
+      "cardinality(transform(\"a\",lambda ROW<x:BIGINT> -> "
+      "multiply(\"x\",\"x\") as #1)),"
+      "cardinality(transform(\"b\",lambda ROW<x:BIGINT> -> #1)))");
+}
+
+// A lambda's body can be another lambda. Used in two places, such a lambda
+// prints the innermost body once.
+TEST(TypedExprToStringTest, sharedLambdaOfLambdaPrintsBodyOnce) {
+  auto shared = lambda(lambda(call({field("x"), field("x")})));
+  auto expr = call(
+      {cardinality(transform(arrayField("a"), shared)),
+       cardinality(transform(arrayField("b"), shared))});
+  EXPECT_EQ(
+      expr->toString(),
+      "multiply("
+      "cardinality(transform(\"a\",lambda ROW<x:BIGINT> -> "
+      "lambda ROW<x:BIGINT> -> multiply(\"x\",\"x\") as #1)),"
+      "cardinality(transform(\"b\",lambda ROW<x:BIGINT> -> "
+      "lambda ROW<x:BIGINT> -> #1)))");
+}
+
+// Each level is a transform whose lambda body uses the level below twice. The
+// printed size is linear in the depth, not 2^depth.
+TEST(TypedExprToStringTest, deeplySharedDagThroughLambdasIsLinear) {
+  constexpr int kDepth = 20;
+  TypedExprPtr expr = arrayField("a");
+  for (int i = 0; i < kDepth; ++i) {
+    expr = transform(
+        arrayField("a"), lambda(call({cardinality(expr), cardinality(expr)})));
+  }
+
+  EXPECT_LT(expr->toString().size(), 2'000);
 }
 
 } // namespace
