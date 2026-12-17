@@ -27,6 +27,7 @@
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/serializers/PrestoSerializer.h"
 
 namespace facebook::velox::exec::test {
@@ -265,7 +266,7 @@ class OptimizedPartitionedOutputTest : public OperatorTestBase {
 
     const auto taskWaitUs =
         std::chrono::duration_cast<std::chrono::microseconds>(timeout).count();
-    EXPECT_TRUE(waitForTaskCompletion(task.get(), taskWaitUs));
+    EXPECT_TRUE(TaskMonitor::waitForCompletion(*task, taskWaitUs));
 
     PartitionedOutputResult result;
     result.pages.resize(numPartitions);
@@ -777,7 +778,7 @@ TEST_F(OptimizedPartitionedOutputTest, replicateNullsAndAnyUnsupported) {
   const auto taskWaitUs = std::chrono::duration_cast<std::chrono::microseconds>(
                               std::chrono::seconds{10})
                               .count();
-  ASSERT_TRUE(waitForTaskFailure(task.get(), taskWaitUs));
+  ASSERT_TRUE(TaskMonitor::waitForFailure(*task, taskWaitUs));
   ASSERT_THAT(
       task->errorMessage(),
       testing::HasSubstr(
