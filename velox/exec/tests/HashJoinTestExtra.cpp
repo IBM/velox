@@ -2420,10 +2420,8 @@ DEBUG_ONLY_TEST_P(HashJoinTest, buildReservationReleaseCheck) {
 
 TEST_P(HashJoinTest, dynamicFilterOnPartitionKey) {
   vector_size_t size = 10;
-  auto filePaths = makeFilePaths(1);
   auto rowVector = makeRowVector({makeFlatIdentityVector<int64_t>(size)});
-  createDuckDbTable("u", {rowVector});
-  writeToFile(filePaths[0]->getPath(), rowVector);
+  auto filePath = writeToFileAndDuckDb("u", rowVector);
   std::vector<RowVectorPtr> buildVectors{
       makeNamedRowVector("c0", makeFlatVector<int64_t>({0, 1, 2}))};
   createDuckDbTable("t", buildVectors);
@@ -2450,7 +2448,7 @@ TEST_P(HashJoinTest, dynamicFilterOnPartitionKey) {
   auto makeInputSplits = [&](const core::PlanNodeId& nodeId) {
     return [&] {
       auto split = facebook::velox::exec::test::HiveConnectorSplitBuilder(
-                       filePaths[0]->getPath())
+                       filePath->getPath())
                        .partitionKey("k", "0")
                        .build();
       SplitInput splits = {{nodeId, {exec::Split(split)}}};
