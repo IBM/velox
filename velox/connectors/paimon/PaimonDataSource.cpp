@@ -66,19 +66,34 @@ struct SystemColumn {
   TypePtr type;
 };
 
-// Returns whether 'tableHandle' has the table option 'row-tracking.enabled'.
-bool rowTrackingEnabled(const PaimonTableHandle& tableHandle) {
+// Returns whether the boolean table option 'key' of 'tableHandle' is true.
+bool booleanOption(const PaimonTableHandle& tableHandle, std::string_view key) {
   const auto& options = tableHandle.options();
-  const auto it = options.find(PaimonTableOptions::kRowTrackingEnabled);
+  const auto it = options.find(std::string(key));
   return it != options.end() &&
       PaimonTableOptions::parseBoolean(it->first, it->second);
 }
 
+// Returns whether 'tableHandle' has the table option 'row-tracking.enabled'.
+bool rowTrackingEnabled(const PaimonTableHandle& tableHandle) {
+  return booleanOption(tableHandle, PaimonTableOptions::kRowTrackingEnabled);
+}
+
+// Returns whether 'tableHandle' has the table option
+// 'table-read.sequence-number.enabled', with which Paimon Java's audit_log
+// table of a primary-key table has the _SEQUENCE_NUMBER column.
+bool sequenceNumberEnabled(const PaimonTableHandle& tableHandle) {
+  return booleanOption(
+      tableHandle, PaimonTableOptions::kTableReadSequenceNumberEnabled);
+}
+
 // Checks 'handle', a column of a scan of 'tableHandle'. The rowkind and
 // _SEQUENCE_NUMBER columns, which readers find by name, must have the names,
-// field IDs and types of those of Paimon Java's audit_log table. Paimon Java
-// gives append-only tables _SEQUENCE_NUMBER only with row tracking, and fills
-// it from file metadata for the rows whose files lack it. Without row
+// field IDs and types of those of Paimon Java's audit_log table. Only the
+// audit_log table has rowkind, and of a primary-key table only with the table
+// option 'table-read.sequence-number.enabled' also _SEQUENCE_NUMBER. Paimon
+// Java gives append-only tables _SEQUENCE_NUMBER only with row tracking, and
+// fills it from file metadata for the rows whose files lack it. Without row
 // tracking, the column reads what files store under its field ID.
 void checkSystemColumn(
     const connector::FileColumnHandle& handle,
@@ -124,6 +139,25 @@ void checkSystemColumn(
         column.name,
         column.type->toString(),
         handle.dataType()->toString());
+    if (column.name == PaimonSpecialFields::kRowKindColumn) {
+      VELOX_USER_CHECK(
+          tableHandle.auditLog(),
+          "Paimon rowkind column must be read from the audit_log table: {}",
+          tableHandle.name());
+    }
+    if (column.name == PaimonSpecialFields::kSequenceNumberColumn &&
+        tableHandle.tableType() == PaimonTableType::kPrimaryKey) {
+      VELOX_USER_CHECK(
+          tableHandle.auditLog(),
+          "Paimon _SEQUENCE_NUMBER column of a primary-key table must be read "
+          "from the audit_log table: {}",
+          tableHandle.name());
+      VELOX_USER_CHECK(
+          sequenceNumberEnabled(tableHandle),
+          "Paimon _SEQUENCE_NUMBER column of a primary-key table needs the "
+          "table option 'table-read.sequence-number.enabled': {}",
+          tableHandle.name());
+    }
     if (column.name == PaimonSpecialFields::kSequenceNumberColumn &&
         tableHandle.tableType() == PaimonTableType::kAppendOnly &&
         rowTrackingEnabled(tableHandle)) {

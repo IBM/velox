@@ -41,14 +41,13 @@ class MergeFunction {
  public:
   MergeFunction(
       const std::vector<PaimonDataFile>& dataFiles,
-      bool keepDeletes,
       const PaimonTableHandle::MergeOptions& options)
       : dataFiles_(dataFiles),
         firstRow_(options.mergeEngine == PaimonMergeEngine::kFirstRow),
         ignoreDelete_(options.ignoreDelete),
         // Paimon Java does not wrap the first-row merge function.
         lookup_(options.needLookup && !firstRow_),
-        keepDeletes_(keepDeletes) {}
+        keepDeletes_(options.keepDeletes) {}
 
   void add(const PaimonMergeStream& stream) {
     ++numRows_;
@@ -241,8 +240,7 @@ void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
   }
 
   TreeOfLosers<PaimonMergeStream> merge(std::move(streams));
-  MergeFunction mergeFunction(
-      dataFiles, keepDeletes(), paimonTableHandle_->mergeOptions());
+  MergeFunction mergeFunction(dataFiles, paimonTableHandle_->mergeOptions());
   const auto finishKey = [&]() {
     if (const auto picked = mergeFunction.finish()) {
       bits::setBit(

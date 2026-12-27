@@ -82,16 +82,6 @@ void setFieldIdOptions(
   options.setFileColumnNamesReadAsLowerCase(false);
 }
 
-// Returns whether 'scanSpec' reads the rowkind or _SEQUENCE_NUMBER column,
-// which Paimon Java's audit_log table adds to the columns of a table. Paimon
-// schemas reject columns of those names.
-bool readsAuditLogColumns(const common::ScanSpec& scanSpec) {
-  return scanSpec.childByName(
-             std::string(PaimonSpecialFields::kRowKindColumn)) != nullptr ||
-      scanSpec.childByName(
-          std::string(PaimonSpecialFields::kSequenceNumberColumn)) != nullptr;
-}
-
 // Returns the columns that the reader of the data files of 'tableHandle' reads
 // for a scan of 'scanSpec': the columns of the table, and then the rowkind and
 // _SEQUENCE_NUMBER columns that the scan reads, rowkind as the TINYINT
@@ -479,8 +469,7 @@ PaimonSplitReader::PaimonSplitReader(
           scanSpec),
       paimonTableHandle_(tableHandle),
       isPrimaryKey_(tableHandle->tableType() == PaimonTableType::kPrimaryKey),
-      paimonSplit_(std::move(paimonSplit)),
-      keepDeletes_(readsAuditLogColumns(*scanSpec)) {
+      paimonSplit_(std::move(paimonSplit)) {
   VELOX_CHECK_NOT_NULL(paimonSplit_);
 
   // Build FileConnectorSplits for all files so we can switch between them

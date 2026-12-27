@@ -225,11 +225,11 @@ class PaimonSplitReader : public PaimonFileReader {
       const RowTypePtr& valueColumns,
       uint64_t batchSize);
 
-  // Returns whether the scan reads rowkind or _SEQUENCE_NUMBER, the columns of
-  // Paimon Java's audit_log table, which keeps the DELETE and UPDATE_BEFORE
-  // rows that merges pick and that keys with a single row have.
+  // Returns mergeOptions().keepDeletes of the table: whether merges keep the
+  // DELETE and UPDATE_BEFORE rows that they pick and that keys with a single
+  // row have.
   bool keepDeletes() const {
-    return keepDeletes_;
+    return paimonTableHandle_->mergeOptions().keepDeletes;
   }
 
   // Table whose columns the reader binds to the columns of each data file by
@@ -265,9 +265,6 @@ class PaimonSplitReader : public PaimonFileReader {
   const bool isPrimaryKey_;
 
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;
-
-  // Value of keepDeletes().
-  const bool keepDeletes_;
 
   // FileConnectorSplits built from paimonSplit_->dataFiles(), one per file.
   // Used to switch the base reader between files during iteration.

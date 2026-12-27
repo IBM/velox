@@ -132,10 +132,11 @@ class PaimonTableHandle final : public connector::FileTableHandle {
  public:
   static constexpr int32_t kSerdeVersion = 1;
 
-  /// Merge-on-read settings of a primary-key table, parsed from the table
-  /// options as Paimon Java's CoreOptions does. Merge-on-read sorts the rows
-  /// of a key by the sequence fields and then by _SEQUENCE_NUMBER, and picks
-  /// the last row for deduplicate and the first for first-row.
+  /// Merge-on-read settings of a primary-key table. All but keepDeletes come
+  /// from the table options, parsed as Paimon Java's CoreOptions does.
+  /// Merge-on-read sorts the rows of a key by the sequence fields and then by
+  /// _SEQUENCE_NUMBER, and picks the last row for deduplicate and the first
+  /// for first-row.
   struct MergeOptions {
     /// The 'merge-engine' option.
     PaimonMergeEngine mergeEngine{PaimonMergeEngine::kDeduplicate};
@@ -158,6 +159,11 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     /// first of 'first-row.ignore-delete', 'deduplicate.ignore-delete' and
     /// 'partial-update.ignore-delete' that is set, whatever the merge engine.
     bool ignoreDelete{false};
+
+    /// Whether merge-on-read keeps the DELETE and UPDATE_BEFORE rows that
+    /// merges pick and that keys with a single row have, as reads of Paimon
+    /// Java's audit_log table do. Other reads drop them. Set from auditLog().
+    bool keepDeletes{false};
 
     /// Columns from the 'sequence.field' option, which order the rows of a key
     /// before their sequence numbers do. The row with the largest values is
@@ -308,8 +314,9 @@ class PaimonTableHandle final : public connector::FileTableHandle {
 
     /// Parses the merge settings of a primary-key table of the columns
     /// 'rowType' with the primary key 'primaryKeys' from the table options
-    /// 'options', as the constructor does. Throws a user error for options
-    /// that Paimon Java rejects. Paimon writes merge with them too.
+    /// 'options', as the constructor does. Leaves keepDeletes false. Throws a
+    /// user error for options that Paimon Java rejects. Paimon writes merge
+    /// with them too.
     static MergeOptions parse(
         const RowTypePtr& rowType,
         const std::vector<std::string>& primaryKeys,
@@ -353,7 +360,8 @@ class PaimonTableHandle final : public connector::FileTableHandle {
       double sampleRate = 1.0,
       std::string dbName = "",
       std::vector<std::string> primaryKeys = {},
-      std::unordered_map<int64_t, Schema> schemas = {});
+      std::unordered_map<int64_t, Schema> schemas = {},
+      bool auditLog = false);
 
   /// Builds a field ID tree when the caller has only the column ID. Array
   /// elements and map keys and values do not need independent IDs. Throws if
@@ -417,6 +425,15 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     return schemas_;
   }
 
+  /// Whether the scan reads Paimon Java's audit_log system table of the table
+  /// rather than the table. Its reads keep DELETE and UPDATE_BEFORE rows
+  /// whatever columns they read, so it sets mergeOptions().keepDeletes of a
+  /// primary-key table. It has the rowkind column and, for a primary-key table
+  /// with 'table-read.sequence-number.enabled', the _SEQUENCE_NUMBER column.
+  bool auditLog() const {
+    return auditLog_;
+  }
+
   std::vector<connector::FileColumnHandlePtr> filterColumnHandles()
       const override {
     return filterColumnHandles_;
@@ -441,6 +458,7 @@ class PaimonTableHandle final : public connector::FileTableHandle {
   const std::vector<std::string> nonPartitionPrimaryKeys_;
   const MergeOptions mergeOptions_;
   const std::unordered_map<int64_t, Schema> schemas_;
+  const bool auditLog_;
 };
 
 } // namespace facebook::velox::connector::paimon

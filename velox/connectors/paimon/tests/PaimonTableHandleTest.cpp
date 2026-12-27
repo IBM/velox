@@ -253,6 +253,74 @@ TEST_F(PaimonTableHandleTest, roundTrip) {
   EXPECT_FALSE(obj.count("queryOptions"));
 }
 
+// A handle of Paimon Java's audit_log table of a table serializes the flag,
+// which handles of tables leave out.
+TEST_F(PaimonTableHandleTest, auditLog) {
+  EXPECT_FALSE(table()->auditLog());
+  EXPECT_EQ(table()->serialize().count("auditLog"), 0);
+  const PaimonTableHandle auditLog(
+      "test-paimon",
+      "orders",
+      int64_t{1} << 40,
+      rowType(),
+      columnFieldIds({7, 8, 20}),
+      PaimonTableType::kAppendOnly,
+      {"p"},
+      /*options=*/{},
+      /*subfieldFilters=*/{},
+      /*remainingFilter=*/nullptr,
+      /*filterColumnHandles=*/{},
+      /*sampleRate=*/1.0,
+      /*dbName=*/"",
+      /*primaryKeys=*/{},
+      /*schemas=*/{},
+      /*auditLog=*/true);
+  EXPECT_TRUE(auditLog.auditLog());
+  EXPECT_EQ(
+      auditLog.toString(),
+      "PaimonTableHandle[table orders audit_log, schemaId 1099511627776, "
+      "tableType APPEND_ONLY, dataColumns ROW<id:BIGINT,p:VARCHAR,"
+      "value:BIGINT>, sampleRate 1]");
+  const auto obj = auditLog.serialize();
+  EXPECT_EQ(obj["auditLog"], true);
+  const auto copy = ISerializable::deserialize<PaimonTableHandle>(obj);
+  EXPECT_TRUE(copy->auditLog());
+  EXPECT_EQ(copy->serialize(), obj);
+  // Append-only tables do not merge, so their merge options keep their
+  // defaults.
+  EXPECT_FALSE(auditLog.mergeOptions().keepDeletes);
+
+  // Merges of a primary-key table keep DELETE and UPDATE_BEFORE rows in reads
+  // of its audit_log table.
+  const auto makePrimaryKey = [](bool auditLog) {
+    return PaimonTableHandle(
+        "test-paimon",
+        "orders",
+        0,
+        rowType(),
+        columnFieldIds({7, 8, 20}),
+        PaimonTableType::kPrimaryKey,
+        {"p"},
+        /*options=*/{},
+        /*subfieldFilters=*/{},
+        /*remainingFilter=*/nullptr,
+        /*filterColumnHandles=*/{},
+        /*sampleRate=*/1.0,
+        /*dbName=*/"",
+        /*primaryKeys=*/{"id"},
+        /*schemas=*/{},
+        auditLog);
+  };
+  EXPECT_FALSE(makePrimaryKey(false).mergeOptions().keepDeletes);
+  const auto primaryKeyAuditLog = makePrimaryKey(true);
+  EXPECT_TRUE(primaryKeyAuditLog.mergeOptions().keepDeletes);
+  EXPECT_TRUE(
+      ISerializable::deserialize<PaimonTableHandle>(
+          primaryKeyAuditLog.serialize())
+          ->mergeOptions()
+          .keepDeletes);
+}
+
 TEST_F(PaimonTableHandleTest, defaultValues) {
   const folly::dynamic requiredFields =
       folly::dynamic::object("name", "PaimonTableHandle")("version", 1)(
@@ -871,6 +939,7 @@ TEST_F(PaimonTableHandleTest, parseMergeOptions) {
         PaimonTableHandle::MergeOptions::parse(rowType(), {"id"}, {});
     EXPECT_EQ(options.mergeEngine, PaimonMergeEngine::kDeduplicate);
     EXPECT_FALSE(options.ignoreDelete);
+    EXPECT_FALSE(options.keepDeletes);
     EXPECT_TRUE(options.sequenceFields.empty());
     EXPECT_TRUE(options.fieldAggregations.empty());
   }

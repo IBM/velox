@@ -408,16 +408,19 @@ void parsePartialUpdateOptions(
 }
 
 // Parses the merge-on-read options of a primary-key table as Paimon Java's
-// CoreOptions does, and checks them as its SchemaValidation does.
+// CoreOptions does, and checks them as its SchemaValidation does. Merges keep
+// DELETE and UPDATE_BEFORE rows if 'auditLog'.
 PaimonTableHandle::MergeOptions parseMergeOptions(
     PaimonTableType tableType,
     const RowTypePtr& rowType,
     const std::vector<std::string>& primaryKeys,
-    const std::unordered_map<std::string, std::string>& options) {
+    const std::unordered_map<std::string, std::string>& options,
+    bool auditLog) {
   PaimonTableHandle::MergeOptions mergeOptions;
   if (tableType != PaimonTableType::kPrimaryKey) {
     return mergeOptions;
   }
+  mergeOptions.keepDeletes = auditLog;
   if (auto it = options.find(PaimonTableOptions::kMergeEngine);
       it != options.end()) {
     mergeOptions.mergeEngine = paimonMergeEngineFromString(it->second);
@@ -607,7 +610,11 @@ PaimonTableHandle::MergeOptions PaimonTableHandle::MergeOptions::parse(
     const std::vector<std::string>& primaryKeys,
     const std::unordered_map<std::string, std::string>& options) {
   return parseMergeOptions(
-      PaimonTableType::kPrimaryKey, rowType, primaryKeys, options);
+      PaimonTableType::kPrimaryKey,
+      rowType,
+      primaryKeys,
+      options,
+      /*auditLog=*/false);
 }
 
 PaimonTableHandle::PaimonTableHandle(
@@ -625,7 +632,8 @@ PaimonTableHandle::PaimonTableHandle(
     double sampleRate,
     std::string dbName,
     std::vector<std::string> primaryKeys,
-    std::unordered_map<int64_t, Schema> schemas)
+    std::unordered_map<int64_t, Schema> schemas,
+    bool auditLog)
     : connector::FileTableHandle(
           std::move(connectorId),
           std::move(tableName),
@@ -646,9 +654,14 @@ PaimonTableHandle::PaimonTableHandle(
       primaryKeys_(std::move(primaryKeys)),
       nonPartitionPrimaryKeys_(
           checkPrimaryKeys(tableType_, rowType_, primaryKeys_, partitionKeys_)),
-      mergeOptions_(
-          parseMergeOptions(tableType_, rowType_, primaryKeys_, options_)),
-      schemas_(std::move(schemas)) {
+      mergeOptions_(parseMergeOptions(
+          tableType_,
+          rowType_,
+          primaryKeys_,
+          options_,
+          auditLog)),
+      schemas_(std::move(schemas)),
+      auditLog_(auditLog) {
   VELOX_USER_CHECK_GE(schemaId_, 0, "Paimon schema ID must be nonnegative");
   VELOX_USER_CHECK_EQ(
       fieldIds_.size(),
@@ -667,9 +680,10 @@ PaimonTableHandle::PaimonTableHandle(
 
 std::string PaimonTableHandle::toString() const {
   return fmt::format(
-      "PaimonTableHandle[table {}, schemaId {}, tableType {}, dataColumns {}, "
-      "sampleRate {}]",
+      "PaimonTableHandle[table {}{}, schemaId {}, tableType {}, dataColumns "
+      "{}, sampleRate {}]",
       name(),
+      auditLog_ ? " audit_log" : "",
       schemaId_,
       tableType_,
       dataColumns()->toString(),
@@ -725,6 +739,9 @@ folly::dynamic PaimonTableHandle::serialize() const {
       schemaObjects.push_back(std::move(schemaObject));
     }
     obj["schemas"] = std::move(schemaObjects);
+  }
+  if (auditLog_) {
+    obj["auditLog"] = true;
   }
   return obj;
 }
@@ -833,7 +850,8 @@ ConnectorTableHandlePtr PaimonTableHandle::create(
       sampleRate,
       std::move(dbName),
       std::move(primaryKeys),
-      std::move(schemas));
+      std::move(schemas),
+      obj.getDefault("auditLog", false).asBool());
 }
 
 void PaimonTableHandle::registerSerDe() {
