@@ -27,18 +27,4 @@ void failRetract(const std::string& function, const std::string& column) {
       PaimonTableOptions::fieldIgnoreRetract(column));
 }
 
-void checkType(
-    bool supported,
-    const std::string& function,
-    const std::string& column,
-    const TypePtr& type) {
-  VELOX_USER_CHECK(
-      supported,
-      "Paimon aggregate function {} does not support the type of column {}: "
-      "{}",
-      function,
-      column,
-      type->toString());
-}
-
 } // namespace facebook::velox::connector::paimon::aggregate

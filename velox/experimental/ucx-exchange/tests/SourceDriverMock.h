@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <atomic>
+
 #include "velox/exec/Driver.h"
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
@@ -48,6 +50,12 @@ class SourceDriverMock {
   /// UcxPartitionedOutput.
   void run();
 
+  /// Ends waits for output capacity as well as stopping further input. Keep
+  /// the task registered until joinThreads() returns.
+  void requestStop() {
+    stopRequested_ = true;
+  }
+
   /// @brief Waits until all threads have terminated.
   void joinThreads();
 
@@ -61,6 +69,10 @@ class SourceDriverMock {
   /// @param partitionedOutput The UcxPartitionedOutput operator to drive.
   void sendAllData(UcxPartitionedOutput* partitionedOutput);
 
+  // Returns false when stopped, including while waiting for output capacity.
+  bool waitUntilUnblocked(UcxPartitionedOutput* partitionedOutput);
+
+  std::atomic<bool> stopRequested_{false};
   std::shared_ptr<facebook::velox::exec::Task> task_;
   std::vector<std::shared_ptr<exec::DriverCtx>> driverCtxs_;
   std::vector<std::unique_ptr<UcxPartitionedOutput>> partitionedOutputs_;

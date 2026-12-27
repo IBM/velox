@@ -58,27 +58,34 @@ dwio::common::StripeProgress getStripeProgress(const WriterContext& context) {
 uint64_t orcWriterMaxStripeSize(
     const config::ConfigBase& config,
     const config::ConfigBase& session) {
-  return config::toCapacity(
-      session
-          .getLegacyWithFallback<std::string>(
-              dwrf::Config::kOrcWriterMaxStripeSizeSession,
-              config,
-              dwrf::Config::kOrcWriterMaxStripeSize)
-          .value_or("64MB"),
-      config::CapacityUnit::BYTE);
+  static const auto kDefaultStripeSize =
+      config::tryToCapacity(
+          dwrf::Config::kOrcWriterMaxStripeSizeSessionProperty::defaultValue,
+          config::CapacityUnit::BYTE)
+          .value();
+  return session
+      .getLegacyWithFallback<uint64_t>(
+          dwrf::Config::kOrcWriterMaxStripeSizeSession,
+          config,
+          dwrf::Config::kOrcWriterMaxStripeSize,
+          config::toCapacityBytes)
+      .value_or(kDefaultStripeSize);
 }
 
 uint64_t orcWriterMaxDictionaryMemory(
     const config::ConfigBase& config,
     const config::ConfigBase& session) {
-  return config::toCapacity(
-      session
-          .getLegacyWithFallback<std::string>(
-              dwrf::Config::kOrcWriterMaxDictionaryMemorySession,
-              config,
-              dwrf::Config::kOrcWriterMaxDictionaryMemory)
-          .value_or("16MB"),
-      config::CapacityUnit::BYTE);
+  using Property = dwrf::Config::kOrcWriterMaxDictionaryMemorySessionProperty;
+  static const auto kDefaultDictionaryMemory =
+      config::tryToCapacity(Property::defaultValue, config::CapacityUnit::BYTE)
+          .value();
+  return session
+      .getLegacyWithFallback<uint64_t>(
+          dwrf::Config::kOrcWriterMaxDictionaryMemorySession,
+          config,
+          dwrf::Config::kOrcWriterMaxDictionaryMemory,
+          config::toCapacityBytes)
+      .value_or(kDefaultDictionaryMemory);
 }
 
 bool isOrcWriterIntegerDictionaryEncodingEnabled(

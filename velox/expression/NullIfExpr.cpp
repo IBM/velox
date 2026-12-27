@@ -50,23 +50,50 @@ void NullIfExpr::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
-  // Evaluate both inputs.
   VectorPtr aResult;
   inputs_[0]->eval(rows, context, aResult);
 
+  // NULLIF(NULL, b) is NULL, so 'b' is evaluated only where 'a' is not NULL.
+  LocalSelectivityVector compareRowsHolder(context, rows);
+  auto& compareRows = *compareRowsHolder.get();
+  if (context.errors()) {
+    context.deselectErrors(compareRows);
+  }
+  if (aResult->mayHaveNulls()) {
+    LocalDecodedVector decoded(context, *aResult, rows);
+    if (const auto* nulls = decoded->nulls(&rows)) {
+      compareRows.deselectNulls(nulls, rows.begin(), rows.end());
+    }
+  }
+  if (!compareRows.hasSelections()) {
+    context.moveOrCopyResult(aResult, rows, result);
+    return;
+  }
+
+  ScopedFinalSelectionSetter scopedFinalSelectionSetter(context, &rows);
   VectorPtr bResult;
-  inputs_[1]->eval(rows, context, bResult);
+  inputs_[1]->eval(compareRows, context, bResult);
 
   // Cast to common type for comparison if needed.
   VectorPtr castA;
   VectorPtr castB;
   if (needsCastA_) {
     castExpr_->apply(
-        rows, aResult, context, inputs_[0]->type(), castExpr_->type(), castA);
+        compareRows,
+        aResult,
+        context,
+        inputs_[0]->type(),
+        castExpr_->type(),
+        castA);
   }
   if (needsCastB_) {
     castExpr_->apply(
-        rows, bResult, context, inputs_[1]->type(), castExpr_->type(), castB);
+        compareRows,
+        bResult,
+        context,
+        inputs_[1]->type(),
+        castExpr_->type(),
+        castB);
   }
 
   const auto& compareA = castA ? castA : aResult;
@@ -80,7 +107,7 @@ void NullIfExpr::evalSpecialForm(
   // TODO: Spark uses kNullAsValue which produces different results for complex
   // types with nested nulls, e.g. NULLIF(ARRAY[1, NULL], ARRAY[1, NULL]).
   bool anyEqual = false;
-  rows.applyToSelected([&](auto row) {
+  compareRows.applyToSelected([&](auto row) {
     auto equal = compareA->equalValueAt(
         compareB.get(),
         row,

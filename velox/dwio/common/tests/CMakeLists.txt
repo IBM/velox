@@ -31,6 +31,7 @@ endif()
 
 add_executable(
   velox_dwio_common_test
+  ../../../expression/tests/Main.cpp
   BitConcatenationTest.cpp
   BitPackDecoderTest.cpp
   ChainedBufferTests.cpp
@@ -76,7 +77,6 @@ target_link_libraries(
   Folly::folly
   ${TEST_LINK_LIBS}
   GTest::gtest
-  GTest::gtest_main
   GTest::gmock
   glog::glog
   fmt::fmt

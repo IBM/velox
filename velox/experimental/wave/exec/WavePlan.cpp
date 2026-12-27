@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/exec/Aggregate.h"
 #include "velox/exec/FilterProject.h"
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashProbe.h"
@@ -51,6 +52,17 @@ DEFINE_int32(
     wave_assumed_string_bytes,
     24,
     "Assumed number of bytes of a string for costing");
+DEFINE_int32(
+    wave_agg_split_min_accumulators,
+    8,
+    "Minimum number of accumulators of a group by for updating them in a "
+    "kernel after the group lookup, with accumulators on different thread "
+    "blocks");
+DEFINE_int32(
+    wave_accumulators_per_box,
+    1,
+    "Number of accumulators updated by one kernel box when the updates of a "
+    "group by are in their own kernel");
 DEFINE_bool(
     wave_join_filter_kernel,
     false,
@@ -114,6 +126,9 @@ void AggregateProbe::visitReferences(
 
 void AggregateUpdate::visitReferences(
     std::function<void(AbstractOperand*)> visitor) const {
+  if (isSeparate) {
+    visitor(rows);
+  }
   for (auto& arg : args) {
     visitor(arg);
   }
@@ -906,6 +921,28 @@ void CompileState::tryFilterProject(
   topScopes_.push_back(std::move(topScope_));
 }
 
+namespace {
+// True if every aggregate of 'node' has a Wave generator that supports the
+// step of 'node'. Otherwise the aggregation runs on CPU. Wave does not apply
+// masks, DISTINCT or ORDER BY of aggregates.
+bool isSupportedAggregation(const core::AggregationNode& node) {
+  const bool grouped = !node.groupingKeys().empty();
+  for (const auto& aggregate : node.aggregates()) {
+    if (aggregate.mask != nullptr || aggregate.distinct ||
+        !aggregate.sortingKeys.empty()) {
+      return false;
+    }
+    const auto* generator =
+        aggregateRegistry().findGenerator(aggregate.call->name());
+    if (generator == nullptr ||
+        !generator->supports(node.step(), aggregate.rawInputTypes, grouped)) {
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
 bool CompileState::tryPlanOperator(
     exec::Operator* op,
     int32_t& nodeIndex,
@@ -1024,17 +1061,33 @@ bool CompileState::tryPlanOperator(
     }
     expand->indices = newOperand(INTEGER(), "join_rows");
     expand->indices->notNull = true;
-  } else if (name == "Aggregation") {
+  } else if (name == "Aggregation" || name == "PartialAggregation") {
     auto* node = dynamic_cast<const core::AggregationNode*>(
         driverFactory_.planNodes[nodeIndex].get());
     VELOX_CHECK_NOT_NULL(node);
+    if (!isSupportedAggregation(*node)) {
+      return false;
+    }
     addSegment(BoundaryType::kAggregation, node, nullptr);
     auto step = makeStep<AggregateProbe>();
     auto* state = newState(StateKind::kGroupBy, node->id(), "");
     auto aggregationStep = node->step();
     step->state = state;
+    step->isRawInput = exec::isRawInput(aggregationStep);
+    step->isPartialOutput = exec::isPartialOutput(aggregationStep);
+    if (step->isPartialOutput && !node->groupingKeys().empty()) {
+      // A partial group by is local to its WaveDriver, like the partial
+      // HashAggregation of a Velox Driver. It flushes to the next pipeline
+      // when full, without stopping other Drivers.
+      state->isDriverLocal = true;
+      step->maxPartialBytes =
+          static_cast<int64_t>(driver_.driverCtx()
+                                   ->queryConfig()
+                                   .maxPartialAggregationMemoryUsage());
+    }
     step->id = ++aggCounter_;
     step->rows = newOperand(BIGINT(), "rows");
+    step->rows->notNull = true;
     step->continueLabelN = ++nextContinueLabel_;
     std::vector<AbstractOperand*> aggResults;
     for (auto& key : node->groupingKeys()) {
@@ -1063,9 +1116,12 @@ bool CompileState::tryPlanOperator(
       }
       auto* func = makeStep<AggregateUpdate>();
       func->step = aggregationStep;
+      func->isRawInput = step->isRawInput;
+      func->isPartialOutput = step->isPartialOutput;
       func->name = agg.call->name();
       func->accumulatorIdx = i;
       func->rows = step->rows;
+      func->probe = step;
       func->signature = agg.rawInputTypes;
       func->generator = aggregateRegistry().getGenerator(*func);
       func->args = std::move(args);
@@ -1084,10 +1140,13 @@ bool CompileState::tryPlanOperator(
       read->keys.push_back(
           fieldToOperand(*toSubfield(outputType->nameOf(i)), &topScope_));
     }
+    read->step = aggregationStep;
     read->funcs = std::move(allUpdates);
     for (auto i = 0; i < read->funcs.size(); ++i) {
-      const_cast<AggregateUpdate*>(read->funcs[i])->result = fieldToOperand(
+      auto* func = const_cast<AggregateUpdate*>(read->funcs[i]);
+      func->result = fieldToOperand(
           *toSubfield(output->nameOf(i + read->keys.size())), &topScope_);
+      func->result->childOverrides = func->generator->allocates();
     }
     segments_.back().steps.push_back(read);
   } else {
@@ -1109,6 +1168,10 @@ bool CompileState::makeSegments(int32_t& operatorIndex) {
       startNodeId_ = operators[operatorIndex]->planNodeId();
     }
     ++nodeIndex;
+  }
+  if (segments_.empty()) {
+    // The first operator is not supported, e.g. a local exchange.
+    return false;
   }
   if (!segments_.back().outputType) {
     segments_.back().outputType = outputType;
@@ -1750,41 +1813,111 @@ void CompileState::recordCandidate(
   candidates_.push_back(std::move(candidate));
 }
 
+namespace {
+// True if the accumulators of 'probe' are updated in a kernel after the group
+// lookup. An accumulator that allocates can run out of space independently
+// of the hash table, so it is retried without redoing the lookup.
+bool hasSeparateUpdates(const AggregateProbe& probe) {
+  if (probe.keys.empty()) {
+    return false;
+  }
+  for (auto* update : probe.updates) {
+    if (update->generator->allocates()) {
+      return true;
+    }
+  }
+  return probe.updates.size() >= FLAGS_wave_agg_split_min_accumulators;
+}
+} // namespace
+
+void CompileState::placeUpdates(
+    PipelineCandidate& candidate,
+    const std::vector<const AggregateUpdate*>& updates) {
+  for (auto* update : updates) {
+    if (update->condition) {
+      placeExpr(candidate, update->condition, false);
+    }
+    for (auto& arg : update->args) {
+      placeExpr(candidate, arg, false);
+    }
+    candidate.currentBox->steps.push_back(const_cast<AggregateUpdate*>(update));
+  }
+}
+
+void CompileState::placeSeparateUpdates(
+    PipelineCandidate& candidate,
+    AggregateProbe& probe) {
+  candidate.flags(probe.rows).definedIn = CodePosition(
+      candidate.steps.size() - 1,
+      candidate.boxIdx,
+      candidate.currentBox->steps.size() - 1);
+  probe.rows->isStored = true;
+  std::vector<const AggregateUpdate*> atomic;
+  std::vector<const AggregateUpdate*> allocating;
+  for (auto* update : probe.updates) {
+    const_cast<AggregateUpdate*>(update)->isSeparate = true;
+    (update->generator->allocates() ? allocating : atomic).push_back(update);
+  }
+  // The updates that cannot run out of space go in one kernel, a few
+  // accumulators per kernel box.
+  if (!atomic.empty()) {
+    newKernel(candidate);
+    const auto perBox = std::max(1, FLAGS_wave_accumulators_per_box);
+    const auto numBoxes = bits::divRoundUp(atomic.size(), perBox);
+    VELOX_CHECK(!candidate.steps.empty());
+    auto& level = candidate.steps.back();
+    level.resize(numBoxes);
+    for (auto box = 0; box < numBoxes; ++box) {
+      candidate.boxIdx = box;
+      candidate.currentBox = &level[box];
+      const int32_t first = box * perBox;
+      const int32_t last =
+          std::min((box + 1) * perBox, static_cast<int32_t>(atomic.size()));
+      recordReference(candidate, probe.rows);
+      placeUpdates(candidate, {atomic.begin() + first, atomic.begin() + last});
+    }
+  }
+  // An update that allocates retries the lanes that ran out of space. The
+  // lanes have one status for all boxes of a kernel, so each such update is
+  // alone in its kernel.
+  for (auto* update : allocating) {
+    newKernel(candidate);
+    recordReference(candidate, probe.rows);
+    placeUpdates(candidate, {update});
+  }
+}
+
 void CompileState::placeAggregation(
     PipelineCandidate& candidate,
     Segment& segment) {
-  // Sets the inlined updates to be all updates. An alternative is to spread the
-  // updates into the next kernel with different accumulators done on different
-  // TBs.
   for (auto& step : segment.steps) {
-    if (step->kind() == StepKind::kAggregateProbe) {
-      auto& probe = step->as<AggregateProbe>();
-      probe.allUpdatesInlined = true;
-      for (auto& key : probe.keys) {
-        placeExpr(candidate, key, false);
-      }
-      candidate.currentBox->steps.push_back(&probe);
-      auto firstUpdateIdx = candidate.currentBox->steps.size();
-      for (auto& update : probe.updates) {
-        if (update->condition) {
-          placeExpr(candidate, update->condition, false);
-        }
-        for (auto& arg : update->args) {
-          placeExpr(candidate, arg, false);
-        }
-        candidate.currentBox->steps.push_back(
-            const_cast<AggregateUpdate*>(update));
-      }
-      // Move the kernel steps for updates into 'inlinedUpdates' of the probe.
-      probe.inlinedUpdates.insert(
-          probe.inlinedUpdates.end(),
-          candidate.currentBox->steps.begin() + firstUpdateIdx,
-          candidate.currentBox->steps.end());
-      candidate.currentBox->steps.resize(firstUpdateIdx);
+    if (step->kind() != StepKind::kAggregateProbe) {
+      continue;
+    }
+    auto& probe = step->as<AggregateProbe>();
+    for (auto& key : probe.keys) {
+      placeExpr(candidate, key, false);
+    }
+    candidate.currentBox->steps.push_back(&probe);
+    if (hasSeparateUpdates(probe)) {
+      probe.allUpdatesInlined = false;
+      placeSeparateUpdates(candidate, probe);
       break;
     }
+    probe.allUpdatesInlined = true;
+    auto firstUpdateIdx = candidate.currentBox->steps.size();
+    placeUpdates(candidate, probe.updates);
+    // Move the kernel steps for updates into 'inlinedUpdates' of the probe.
+    probe.inlinedUpdates.insert(
+        probe.inlinedUpdates.end(),
+        candidate.currentBox->steps.begin() +
+            static_cast<std::ptrdiff_t>(firstUpdateIdx),
+        candidate.currentBox->steps.end());
+    candidate.currentBox->steps.resize(firstUpdateIdx);
+    break;
   }
 }
+
 bool CompileState::hasSink(int32_t idx) {
   for (auto i = idx; i < segments_.size(); ++i) {
     auto bound = segments_[i].boundary;
@@ -2164,7 +2297,9 @@ void CompileState::markWraps(int32_t pipelineIdx) {
 RowTypePtr CompileState::makeOperators(
     int32_t& operatorIndex,
     std::vector<OperandId>& resultOrder) {
-  makeSegments(operatorIndex);
+  if (!makeSegments(operatorIndex)) {
+    return nullptr;
+  }
   auto outputType = segments_.back().outputType;
   for (auto i = 0; i < outputType->size(); ++i) {
     auto op = fieldToOperand(*toSubfield(outputType->nameOf(i)), &topScope_);

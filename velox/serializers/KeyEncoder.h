@@ -198,6 +198,48 @@ class KeyEncoder {
     return sortOrders_;
   }
 
+  /// Returns true if the static KeyEncoder::encode overloads can produce an
+  /// order-preserving byte encoding for scalar keys of 'type' under 'flags'.
+  static bool canEncode(const TypePtr& type, const CompareFlags& flags);
+
+  /// Writes an order-preserving, self-delimiting byte encoding of the scalar
+  /// value at 'row' of 'decoded' into 'out' starting at 'offset'. Always writes
+  /// the 1-byte null marker first: a null cell is just the marker, and a
+  /// non-null fixed-width value that does not fit after the marker leaves the
+  /// marker written and returns false. Writes every byte between the starting
+  /// and updated 'offset'; when 'maxBytes' is set, writes at most up to
+  /// 'maxBytes' and returns false if the encoded key did not fit completely.
+  static bool encode(
+      TypeKind typeKind,
+      const DecodedVector& decoded,
+      vector_size_t row,
+      bool ascending,
+      bool nullsFirst,
+      uint8_t* out,
+      uint32_t& offset,
+      std::optional<uint32_t> maxBytes = std::nullopt);
+
+  /// Writes an order-preserving, self-delimiting byte encoding of the scalar
+  /// cell at 'value' (pointing to the column's NativeType, or nullptr when
+  /// 'isNull' is true) into 'out' starting at 'offset'. StringViews at 'value'
+  /// must reference contiguous bytes. The 1-byte null marker is written only if
+  /// 'includeNullByte' is true (a null cell requires it) and is written first:
+  /// a null cell is just the marker, and a non-null fixed-width value that does
+  /// not fit after the marker leaves the marker written and returns false.
+  /// Writes every byte between the starting and updated 'offset'; when
+  /// 'maxBytes' is set, writes at most up to 'maxBytes' and returns false if
+  /// the encoded key did not fit completely.
+  static bool encode(
+      TypeKind typeKind,
+      const void* value,
+      bool isNull,
+      bool includeNullByte,
+      bool ascending,
+      bool nullsFirst,
+      uint8_t* out,
+      uint32_t& offset,
+      std::optional<uint32_t> maxBytes);
+
  private:
   KeyEncoder(
       std::vector<std::string> keyColumns,

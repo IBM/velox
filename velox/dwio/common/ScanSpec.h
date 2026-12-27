@@ -69,6 +69,9 @@ class ScanSpec {
 
   explicit ScanSpec(const std::string& name) : fieldName_(name) {}
 
+  /// Creates a root ScanSpec that projects every field of the type.
+  static std::shared_ptr<ScanSpec> allFieldsRoot(const Type& type);
+
   /// Filter to apply. If 'this' corresponds to a struct/list/map, this
   /// can only be isNull or isNotNull, other filtering is given by
   /// 'children'.

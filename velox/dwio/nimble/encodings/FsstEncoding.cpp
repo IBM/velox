@@ -24,7 +24,6 @@
 #include <memory>
 #include <numeric>
 
-#include "folly/ScopeGuard.h"
 #include "folly/container/HeterogeneousAccess.h"
 #include "velox/common/Casts.h"
 #include "velox/common/base/BitUtil.h"
@@ -220,6 +219,34 @@ const unsigned char* nonNullInputData(std::string_view value) {
 
 } // namespace
 
+void FsstSymbolTableCache::EncoderDeleter::operator()(
+    fsst_encoder_t* encoder) const {
+  nimble_fsst_destroy(encoder);
+}
+
+fsst_encoder_t* FsstSymbolTableCache::compress(
+    uint64_t inputBytes,
+    folly::FunctionRef<EncoderPtr()> trainEncoder,
+    folly::FunctionRef<uint64_t(fsst_encoder_t*)> compressInput) {
+  NIMBLE_CHECK_GT(
+      inputBytes, 0, "FSST symbol table cache needs an input with bytes.");
+  if (encoder_ != nullptr && numReuses_ < kMaxReuses) {
+    const auto compressedBytes = compressInput(encoder_.get());
+    if (static_cast<double>(compressedBytes) <=
+        static_cast<double>(inputBytes) * trainedRatio_ * kMaxRatioGrowth) {
+      ++numReuses_;
+      return encoder_.get();
+    }
+  }
+  auto encoder = trainEncoder();
+  const auto compressedBytes = compressInput(encoder.get());
+  encoder_ = std::move(encoder);
+  trainedRatio_ =
+      static_cast<double>(compressedBytes) / static_cast<double>(inputBytes);
+  numReuses_ = 0;
+  return encoder_.get();
+}
+
 FsstEncoding::CompressedValues::CompressedValues(
     velox::memory::MemoryPool* pool)
     : compressedBuffer{pool}, compressedLengths{pool}, compressedPtrs{pool} {}
@@ -371,7 +398,8 @@ size_t FsstEncoding::validateCompressedLengths(
 
 FsstEncoding::CompressedValues FsstEncoding::compressValues(
     std::span<const physicalType> values,
-    velox::memory::MemoryPool* pool) {
+    velox::memory::MemoryPool* pool,
+    FsstSymbolTableCache* symbolTableCache) {
   NIMBLE_CHECK_NOT_NULL(pool, "Memory pool cannot be null.");
   const auto valueCount = static_cast<uint32_t>(values.size());
   CompressedValues result{pool};
@@ -385,15 +413,53 @@ FsstEncoding::CompressedValues FsstEncoding::compressValues(
   result.totalInputSize =
       sumLengths({inputLengths.data(), inputLengths.size()});
 
-  auto* encoder = nimble_fsst_create(
-      valueCount,
-      inputLengths.data(),
-      inputPtrs.data(),
-      /*zeroTerminated=*/0);
-  NIMBLE_CHECK_NOT_NULL(encoder, "FSST encoder creation failed.");
-  SCOPE_EXIT {
-    nimble_fsst_destroy(encoder);
+  // FSST's documented conservative compression output bound.
+  const size_t outputBufSize = 7 + 2 * result.totalInputSize;
+  result.compressedBuffer.resize(outputBufSize);
+  result.compressedLengths.resize(valueCount);
+  result.compressedPtrs.resize(valueCount);
+
+  const auto trainEncoder = [&] {
+    FsstSymbolTableCache::EncoderPtr encoder{nimble_fsst_create(
+        valueCount,
+        inputLengths.data(),
+        inputPtrs.data(),
+        /*zeroTerminated=*/0)};
+    NIMBLE_CHECK_NOT_NULL(encoder, "FSST encoder creation failed.");
+    return encoder;
   };
+  const auto compressInput = [&](fsst_encoder_t* encoder) -> uint64_t {
+    const auto numCompressed = nimble_fsst_compress(
+        encoder,
+        valueCount,
+        inputLengths.data(),
+        inputPtrs.data(),
+        outputBufSize,
+        result.compressedBuffer.data(),
+        result.compressedLengths.data(),
+        result.compressedPtrs.data());
+    NIMBLE_CHECK_EQ(
+        static_cast<uint32_t>(numCompressed),
+        valueCount,
+        "FSST compression did not compress all strings.");
+    result.totalCompressedSize = sumLengths(
+        {result.compressedLengths.data(), result.compressedLengths.size()});
+    return result.totalCompressedSize;
+  };
+
+  // Without a stream cache, the input trains a table of its own. So does an
+  // input with no bytes: a table trained on it fits no other input, so it
+  // leaves the stream's cached table alone.
+  FsstSymbolTableCache::EncoderPtr ownEncoder;
+  fsst_encoder_t* encoder{nullptr};
+  if (symbolTableCache != nullptr && result.totalInputSize > 0) {
+    encoder = symbolTableCache->compress(
+        result.totalInputSize, trainEncoder, compressInput);
+  } else {
+    ownEncoder = trainEncoder();
+    compressInput(ownEncoder.get());
+    encoder = ownEncoder.get();
+  }
 
   // fsst_export only takes a raw pointer, so the caller must provide the
   // library-defined maximum header capacity.
@@ -405,29 +471,6 @@ FsstEncoding::CompressedValues FsstEncoding::compressValues(
       result.symbolTableSize,
       static_cast<size_t>(FSST_MAXHEADER),
       "FSST exported symbol table exceeded FSST_MAXHEADER.");
-
-  // FSST's documented conservative compression output bound.
-  const size_t outputBufSize = 7 + 2 * result.totalInputSize;
-  result.compressedBuffer.resize(outputBufSize);
-  result.compressedLengths.resize(valueCount);
-  result.compressedPtrs.resize(valueCount);
-
-  const auto numCompressed = nimble_fsst_compress(
-      encoder,
-      valueCount,
-      inputLengths.data(),
-      inputPtrs.data(),
-      outputBufSize,
-      result.compressedBuffer.data(),
-      result.compressedLengths.data(),
-      result.compressedPtrs.data());
-  NIMBLE_CHECK_EQ(
-      static_cast<uint32_t>(numCompressed),
-      valueCount,
-      "FSST compression did not compress all strings.");
-
-  result.totalCompressedSize = sumLengths(
-      {result.compressedLengths.data(), result.compressedLengths.size()});
   return result;
 }
 
@@ -1018,7 +1061,8 @@ std::string_view FsstEncoding::encode(
   }
 
   {
-    auto compressedValues = compressValues(values, &buffer.getMemoryPool());
+    auto compressedValues = compressValues(
+        values, &buffer.getMemoryPool(), options.fsstSymbolTableCache);
 
     ScopedEncodingBuffer lengthsBuffer{
         &buffer.getMemoryPool(), options.encodingBufferPool};
@@ -1252,19 +1296,6 @@ uint64_t FsstEncoding::estimateSize(
         rowCount, statistics, options);
   }
 
-  std::unique_ptr<fsst_encoder_t, decltype(&nimble_fsst_destroy)> encoder{
-      nimble_fsst_create(
-          numSamples,
-          inputLengths.data(),
-          inputPointers.data(),
-          /*zeroTerminated=*/0),
-      &nimble_fsst_destroy};
-  NIMBLE_CHECK_NOT_NULL(encoder, "FSST sample encoder creation failed.");
-  std::array<unsigned char, FSST_MAXHEADER> symbolTable{};
-  const auto symbolTableSize =
-      nimble_fsst_export(encoder.get(), symbolTable.data());
-  NIMBLE_CHECK_LE(symbolTableSize, symbolTable.size());
-
   // Reuse the output buffer across batches to bound stack space. FSST needs at
   // most two bytes per input byte plus seven bytes of SIMD tail space.
   constexpr size_t kCompressionBatchRows = 32;
@@ -1275,30 +1306,55 @@ uint64_t FsstEncoding::estimateSize(
   std::array<size_t, kEstimateSampleRows> compressedLengths{};
   std::array<unsigned char*, kCompressionBatchRows> compressedPointers{};
   size_t totalCompressedBytes{0};
+  const auto trainEncoder = [&] {
+    FsstSymbolTableCache::EncoderPtr encoder{nimble_fsst_create(
+        numSamples,
+        inputLengths.data(),
+        inputPointers.data(),
+        /*zeroTerminated=*/0)};
+    NIMBLE_CHECK_NOT_NULL(encoder, "FSST sample encoder creation failed.");
+    return encoder;
+  };
+  const auto compressSample = [&](fsst_encoder_t* encoder) -> uint64_t {
+    totalCompressedBytes = 0;
+    for (size_t offset = 0; offset < numSamples;
+         offset += kCompressionBatchRows) {
+      const auto numRows = std::min(kCompressionBatchRows, numSamples - offset);
+      const auto numCompressed = nimble_fsst_compress(
+          encoder,
+          numRows,
+          inputLengths.data() + offset,
+          inputPointers.data() + offset,
+          compressedBuffer.size(),
+          compressedBuffer.data(),
+          compressedLengths.data() + offset,
+          compressedPointers.data());
+      NIMBLE_CHECK_EQ(
+          numCompressed, numRows, "FSST sample compression missed strings.");
+      totalCompressedBytes +=
+          sumLengths({compressedLengths.data() + offset, numRows});
+    }
+    return totalCompressedBytes;
+  };
+
+  FsstSymbolTableCache localCache;
+  auto& cache = options.fsstSymbolTableCache != nullptr
+      ? *options.fsstSymbolTableCache
+      : localCache;
+  auto* encoder =
+      cache.compress(totalSampleBytes, trainEncoder, compressSample);
+  std::array<unsigned char, FSST_MAXHEADER> symbolTable{};
+  const auto symbolTableSize = nimble_fsst_export(encoder, symbolTable.data());
+  NIMBLE_CHECK_LE(symbolTableSize, symbolTable.size());
+
   uint64_t estimatedMaxCompressedLength{0};
-  for (size_t offset = 0; offset < numSamples;
-       offset += kCompressionBatchRows) {
-    const auto numRows = std::min(kCompressionBatchRows, numSamples - offset);
-    const auto numCompressed = nimble_fsst_compress(
-        encoder.get(),
-        numRows,
-        inputLengths.data() + offset,
-        inputPointers.data() + offset,
-        compressedBuffer.size(),
-        compressedBuffer.data(),
-        compressedLengths.data() + offset,
-        compressedPointers.data());
-    NIMBLE_CHECK_EQ(
-        numCompressed, numRows, "FSST sample compression missed strings.");
-    for (size_t i = offset; i < offset + numRows; ++i) {
-      totalCompressedBytes += compressedLengths[i];
-      if (inputLengths[i] != 0) {
-        estimatedMaxCompressedLength = std::max(
-            estimatedMaxCompressedLength,
-            static_cast<uint64_t>(std::ceil(
-                static_cast<long double>(compressedLengths[i]) *
-                originalLengths[i] / inputLengths[i])));
-      }
+  for (size_t i = 0; i < numSamples; ++i) {
+    if (inputLengths[i] != 0) {
+      estimatedMaxCompressedLength = std::max(
+          estimatedMaxCompressedLength,
+          static_cast<uint64_t>(std::ceil(
+              static_cast<long double>(compressedLengths[i]) *
+              originalLengths[i] / inputLengths[i])));
     }
   }
   const auto compressionRatio =

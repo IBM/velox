@@ -467,7 +467,10 @@ class TypedEncodingView : public EncodingView {
 
   virtual T readTypedAt(uint32_t index) const = 0;
 
-  // Implements lowerBound() for a non-empty range by binary search. Views that
+  // Returns the first row index in the non-empty, non-decreasing range
+  // [begin, end) whose value is at least 'value', or 'end' if none exists.
+  // Use 'found' only when the result is before 'end'. It holds that row's
+  // value then. The default implementation uses binary search. Views that
   // index their values, such as EliasFano, override it.
   virtual uint32_t
   typedLowerBound(uint32_t begin, uint32_t end, T value, T& found) const {

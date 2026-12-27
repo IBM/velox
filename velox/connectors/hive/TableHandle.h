@@ -104,6 +104,8 @@ class HiveTableHandle : public connector::FileTableHandle {
  public:
   /// @param sampleRate Sampling rate in (0, 1] range. 0.1 means 10% sampling.
   /// 1.0 means no sampling. Default is no sampling.
+  /// @param requiredSubfieldsComplete See
+  /// FileTableHandle::requiredSubfieldsComplete().
   HiveTableHandle(
       std::string connectorId,
       const std::string& tableName,
@@ -116,7 +118,8 @@ class HiveTableHandle : public connector::FileTableHandle {
       double sampleRate = 1.0,
       std::string dbName = "",
       std::vector<int32_t> dataColumnFieldIds = {},
-      HiveBucketPropertyPtr bucketProperty = nullptr);
+      HiveBucketPropertyPtr bucketProperty = nullptr,
+      bool requiredSubfieldsComplete = false);
 
   /// Legacy constructor without indexColumns parameter for backward
   /// compatibility.

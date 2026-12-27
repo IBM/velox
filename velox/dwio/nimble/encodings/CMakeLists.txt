@@ -29,6 +29,7 @@ add_library(
   nimble_encodings
   ALPEncoding.cpp
   ALPRDEncoding.cpp
+  AlpParameterCache.cpp
   ConstantEncoding.cpp
   EncodingSliceFactory.cpp
   FsstEncoding.cpp
@@ -149,6 +150,7 @@ add_library(
   BlockBitPackingV2Encoding.h
   ALPEncoding.h
   ALPRDEncoding.h
+  AlpParameterCache.h
 )
 
 # FSST is vendored at velox/external/fsst and added by velox/CMakeLists.txt

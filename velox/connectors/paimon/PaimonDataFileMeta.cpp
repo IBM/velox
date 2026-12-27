@@ -69,10 +69,11 @@ PaimonDataFile::Source PaimonDataFile::sourceFromString(
 
 std::string PaimonDataFile::toString() const {
   return fmt::format(
-      "{{path={}, format={}, size={}, rows={}, level={}, type={}, source={}, "
-      "deletionFile={}}}",
+      "{{path={}, format={}, schemaId={}, size={}, rows={}, level={}, type={}, "
+      "source={}, deletionFile={}}}",
       path,
       fileFormat,
+      schemaId.has_value() ? std::to_string(*schemaId) : "none",
       size,
       rowCount,
       level,
@@ -85,6 +86,9 @@ folly::dynamic PaimonDataFile::serialize() const {
   folly::dynamic obj = folly::dynamic::object;
   obj["filePath"] = path;
   obj["fileFormat"] = dwio::common::FileFormatName::toName(fileFormat);
+  if (schemaId.has_value()) {
+    obj["schemaId"] = *schemaId;
+  }
   obj["fileSize"] = size;
   obj["rowCount"] = rowCount;
   obj["level"] = level;
@@ -113,6 +117,10 @@ PaimonDataFile PaimonDataFile::create(const folly::dynamic& obj) {
       dwio::common::FileFormat::UNKNOWN,
       "Unknown Paimon data file format: {}",
       formatName);
+  if (const auto* schemaId = obj.get_ptr("schemaId");
+      schemaId != nullptr && !schemaId->isNull()) {
+    file.schemaId = schemaId->asInt();
+  }
   file.size = static_cast<uint64_t>(obj["fileSize"].asInt());
   file.rowCount = static_cast<uint64_t>(obj["rowCount"].asInt());
   file.level = static_cast<int32_t>(obj["level"].asInt());

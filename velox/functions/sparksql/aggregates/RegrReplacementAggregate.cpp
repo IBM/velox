@@ -16,6 +16,8 @@
 
 #include "velox/functions/sparksql/aggregates/RegrReplacementAggregate.h"
 
+#include <cmath>
+#include <limits>
 #include "velox/exec/SimpleAggregateAdapter.h"
 
 namespace facebook::velox::functions::aggregate::sparksql {
@@ -31,7 +33,10 @@ class RegrReplacementAggregate {
   static bool toIntermediate(
       exec::out_type<Row<double, double, double>>& out,
       exec::arg_type<double> in) {
-    out.copy_from(std::make_tuple(1.0, in, 0.0));
+    // Match addInput, which gives NaN m2 for NaN or infinity, as Spark does.
+    const double m2 =
+        std::isfinite(in) ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+    out.copy_from(std::make_tuple(1.0, in, m2));
     return true;
   }
 
@@ -65,10 +70,23 @@ class RegrReplacementAggregate {
       double otherAvg = other.at<1>().value();
       double otherM2 = other.at<2>().value();
 
+      // Skip empty states as Spark 4.3 does (SPARK-58291). Otherwise, for
+      // values with large magnitude, delta * deltaN overflows to infinity and
+      // multiplying it by the empty side's count of 0 gives NaN.
+      if (otherN == 0.0) {
+        return;
+      }
+      if (n == 0.0) {
+        n = otherN;
+        avg = otherAvg;
+        m2 = otherM2;
+        return;
+      }
+
       double originN = n;
       n += otherN;
       double delta = otherAvg - avg;
-      double deltaN = n == 0.0 ? 0.0 : delta / n;
+      double deltaN = delta / n;
       avg += deltaN * otherN;
       m2 += otherM2 + delta * deltaN * originN * otherN;
     }

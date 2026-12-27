@@ -477,7 +477,8 @@ canonical typed overload or a function-specific ``kOverloaded`` verdict causes
 admission backoff. This keeps request-level reliability separate from
 cluster-level flow control. The overloaded attempts a transport reports are
 only counted, in the ``rpcOverloadedAttempts`` and ``rpcSuccessesAfterOverload``
-runtime stats; they do not feed flow control.
+runtime stats, or ``rpcBatchOverloadedAttempts`` for a BATCH flush; they do not
+feed flow control.
 
 ``PER_ROW`` calls and ordinary ``BATCH`` flushes use the operator's
 ``requestTimeout()``. A function with ``ownsBatchTimeout()`` must enforce a

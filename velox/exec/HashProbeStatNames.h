@@ -39,6 +39,12 @@ struct HashProbeStatNames {
   /// Number of rows bypassed via dynamic filter replacement.
   static constexpr std::string_view kReplacedWithDynamicFilterRows =
       "replacedWithDynamicFilterRows";
+
+  /// Wall time in nanoseconds to extract the build-side columns that HashProbe
+  /// outputs as dictionaries.  Reported once per hash table, by the HashProbe
+  /// that extracts them.  See QueryConfig::kHashProbeDictionaryBuildMaxRows.
+  static constexpr std::string_view kBuildVectorsExtractionWallNanos =
+      "buildVectorsExtractionWallNanos";
 };
 
 } // namespace facebook::velox::exec

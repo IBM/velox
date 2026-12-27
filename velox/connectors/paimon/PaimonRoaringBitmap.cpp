@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -230,12 +232,38 @@ bool efficientRun(int32_t numRuns, int32_t cardinality) {
   return 2 + 4 * numRuns <= std::min(kRoaringBitmapBytes, 2 * cardinality + 2);
 }
 
+// Returns whether 'values', the values of an array container as stored,
+// strictly increase, as Java's arrays do. Deserialization does not check it.
+// std::is_sorted() would accept repeated values.
+bool increasing(const std::vector<uint16_t>& values) {
+  return std::adjacent_find(
+             values.begin(), values.end(), std::greater_equal<uint16_t>()) ==
+      values.end();
+}
+
 // Returns the container Java's Container.ior returns for 'input' ORed into
 // 'container'.
 RoaringContainer orRoaringContainers(
     const RoaringContainer& container,
     const RoaringContainer& input) {
   using Kind = RoaringContainer::Kind;
+  // Arrays whose values fit an array merge into the array that the bitmap
+  // below would give, without its 8 KB of words. std::set_union() returns the
+  // union only of strictly increasing inputs. Arrays of malformed bitmaps
+  // take the bitmap, which accepts values in any order.
+  if (container.kind == Kind::kArray && input.kind == Kind::kArray &&
+      container.values.size() + input.values.size() <= kRoaringMaxArrayValues &&
+      increasing(container.values) && increasing(input.values)) {
+    RoaringContainer result{Kind::kArray};
+    result.values.reserve(container.values.size() + input.values.size());
+    std::set_union(
+        container.values.begin(),
+        container.values.end(),
+        input.values.begin(),
+        input.values.end(),
+        std::back_inserter(result.values));
+    return result;
+  }
   RoaringWords words{};
   setRoaringValues(container, words.data());
   setRoaringValues(input, words.data());
@@ -1528,6 +1556,44 @@ std::unique_ptr<PaimonRoaringBitmap> PaimonRoaringBitmap::deserialize(
     return std::make_unique<PaimonRoaringBitmap64>(data);
   }
   return std::make_unique<PaimonRoaringBitmap32>(data);
+}
+
+std::string PaimonRoaringBitmap::serialize32(std::span<const uint32_t> values) {
+  using Kind = RoaringContainer::Kind;
+  for (size_t i = 1; i < values.size(); ++i) {
+    VELOX_CHECK_LT(
+        values[i - 1], values[i], "Values of a Roaring bitmap must ascend");
+  }
+  Roaring32 bitmap;
+  size_t begin{0};
+  while (begin < values.size()) {
+    const auto key = static_cast<uint16_t>(values[begin] >> 16);
+    size_t end{begin + 1};
+    while (end < values.size() && (values[end] >> 16) == key) {
+      ++end;
+    }
+    // RoaringBitmap.add keeps up to 4,096 values of a container in an array,
+    // and more in a bitmap.
+    const auto cardinality = static_cast<int32_t>(end - begin);
+    RoaringContainer container{
+        cardinality <= kRoaringMaxArrayValues ? Kind::kArray : Kind::kBitmap};
+    if (container.kind == Kind::kArray) {
+      container.values.reserve(cardinality);
+      for (auto i = begin; i < end; ++i) {
+        container.values.push_back(static_cast<uint16_t>(values[i]));
+      }
+    } else {
+      container.words.resize(kRoaringBitmapWords);
+      for (auto i = begin; i < end; ++i) {
+        bits::setBit(container.words.data(), values[i] & 0xffff);
+      }
+      container.bitmapCardinality = cardinality;
+    }
+    bitmap.emplace_back(
+        key, runOptimizeRoaring(std::move(container), /*keepRuns=*/false));
+    begin = end;
+  }
+  return serializeRoaring32(bitmap);
 }
 
 } // namespace facebook::velox::connector::paimon

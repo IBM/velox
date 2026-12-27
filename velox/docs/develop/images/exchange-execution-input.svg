@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="578" height="212" viewBox="0 0 680 250" font-family="Arial, Helvetica, sans-serif">
+<rect width="680" height="250" fill="white"/>
+<defs>
+<marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#6d8b2e"/></marker>
+<marker id="navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#142655"/></marker>
+</defs>
+<rect x="299" y="17" width="361" height="216" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2"/>
+<text x="479.5" y="44" text-anchor="middle" font-size="17" fill="#202a13" font-weight="bold">Consuming task</text>
+<rect x="319" y="165" width="319" height="48" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
+<text x="478.5" y="195.0" text-anchor="middle" font-size="17" fill="#202a13">ExchangeClient</text>
+<rect x="20" y="69" width="202" height="43" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="121.0" y="96.16666666666667" text-anchor="middle" font-size="16" fill="#202a13">ExchangeNode</text>
+<polyline points="223,90 299,90" fill="none" stroke="#142655" stroke-width="2" stroke-linejoin="round" marker-end="url(#navy)"/>
+<text x="260" y="79" text-anchor="middle" font-size="14" fill="#142655">plans</text>
+<rect x="311" y="61" width="152" height="58" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="387.0" y="85.16666666666667" text-anchor="middle" font-size="16" fill="#202a13">Exchange</text>
+<text x="387.0" y="106.16666666666667" text-anchor="middle" font-size="16" fill="#202a13">Driver 0</text>
+<polyline points="387,165 387,120" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="495" y="61" width="152" height="58" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="571.0" y="85.16666666666667" text-anchor="middle" font-size="16" fill="#202a13">Exchange</text>
+<text x="571.0" y="106.16666666666667" text-anchor="middle" font-size="16" fill="#202a13">Driver 1</text>
+<polyline points="571,165 571,120" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+</svg>

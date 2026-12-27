@@ -71,20 +71,22 @@ void FileTableHandle::checkColumnNamesLowerCase(
 FileTableHandle::FileTableHandle(
     std::string connectorId,
     std::string tableName,
+    std::string dbName,
     common::SubfieldFilters subfieldFilters,
     core::TypedExprPtr remainingFilter,
     RowTypePtr dataColumns,
     std::unordered_map<std::string, std::string> tableParameters,
     double sampleRate,
-    std::string dbName)
+    bool requiredSubfieldsComplete)
     : ConnectorTableHandle(std::move(connectorId)),
       tableName_(std::move(tableName)),
+      dbName_(std::move(dbName)),
       subfieldFilters_(std::move(subfieldFilters)),
       remainingFilter_(std::move(remainingFilter)),
       dataColumns_(std::move(dataColumns)),
       tableParameters_(std::move(tableParameters)),
       sampleRate_(sampleRate),
-      dbName_(std::move(dbName)) {}
+      requiredSubfieldsComplete_(requiredSubfieldsComplete) {}
 
 folly::dynamic FileTableHandle::serializeFileFields(
     std::string_view typeName) const {

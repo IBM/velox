@@ -18,7 +18,9 @@
 
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
+#include "velox/experimental/cudf/connectors/hive/CudfRowGroupPruning.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReaderByteFetch.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
 
 #include "velox/common/io/IoStatistics.h"
@@ -84,6 +86,12 @@ class CudfSplitReader : public NvtxHelper {
 
   virtual ~CudfSplitReader();
 
+  /// Enables caching for this split. Call before reading the footer.
+  void setFooterCache(std::shared_ptr<ParquetFooterCache> cache) {
+    VELOX_CHECK_NULL(cachedMetadata_.get());
+    footerCache_ = std::move(cache);
+  }
+
   /// Reads and returns the Parquet file metadatas, cached until prepareSplit()
   /// hands them to the cuDF reader. Returns no metadata when the split is
   /// empty.
@@ -92,6 +100,21 @@ class CudfSplitReader : public NvtxHelper {
   /// Sets the split-specific pushdown filter. The expression must remain alive
   /// while the split is being read.
   void setPushdownFilter(const cudf::ast::expression* filter);
+
+  /// Sets the subfield filters the pushed-down filter was built from, prepared
+  /// by prepareRowGroupPruningFilters(). The row groups their statistics rule
+  /// out are then pruned on the host while the split is prepared, and cuDF's
+  /// statistics pass runs only when a filter was left undecided. The filters
+  /// must remain alive until prepareSplit() returns.
+  void setHostRowGroupPruning(const HostRowGroupPruningFilters* filters) {
+    hostPruningFilters_ = filters;
+  }
+
+  /// Returns the number of row groups of the current split cuDF's statistics
+  /// pass tested: 0 when the host decided them all or none was left.
+  int64_t statsTestedStrides() const {
+    return statsTestedStrides_;
+  }
 
   /// Replaces the logical subfield filter with 'filter', built against the
   /// types the file's timestamps are read as, and makes the reader read them
@@ -107,8 +130,7 @@ class CudfSplitReader : public NvtxHelper {
   /// @param runtimeStats Reference to the DataSource's runtime statistics
   void prepareSplit(dwio::common::RuntimeStats& runtimeStats);
 
-  /// Returns whether the split is empty because its missing data file is
-  /// ignored.
+  /// True for an ignored missing file or a split covering no rows.
   bool emptySplit() const {
     return emptySplit_;
   }
@@ -173,16 +195,20 @@ class CudfSplitReader : public NvtxHelper {
   // Returns whether the session ignores missing files.
   bool ignoreMissingFiles() const;
 
-  // Marks the split empty after an ignored missing data file, dropping its
-  // data source and footer metadata.
+  // Marks the split empty, dropping its data source and footer metadata.
   void markSplitEmpty();
 
-  // Create the parquet reader and select the row group passes to read.
-  void createCudfReader();
+  // Create the parquet reader and select the row group passes to read,
+  // counting the row groups statistics prune in 'runtimeStats'.
+  void createCudfReader(dwio::common::RuntimeStats& runtimeStats);
 
   // Read file metadatas and cache `fileColumnNames_`, `baseReadOffset_` and
   // `splitRowCount_` from the Parquet footer.
   void cacheSchemaFromMetadata();
+
+  // Returns the row groups whose first byte lies in the split's byte range,
+  // in file order, as cuDF's filter_row_groups_with_byte_range() selects them.
+  std::vector<cudf::size_type> splitRowGroupIndices() const;
 
   // Returns the {start row, row count} covered by the split.
   std::pair<std::size_t, std::size_t> computeSplitRowRange() const;
@@ -266,6 +292,14 @@ class CudfSplitReader : public NvtxHelper {
     ByteRangeFetch fetch;
   };
 
+  // Returns no key if this split cannot safely reuse a parsed footer.
+  std::optional<ParquetFooterCache::Key> footerCacheKey() const;
+
+  // The parsed footer is either pinned in the cache or owned by this split.
+  const ParquetFooterCache::Metadata& loadedMetadata() const {
+    return cachedMetadata_.get() ? cachedMetadata_->metadata : fileMetaDatas_;
+  }
+
   // Setup the cuDF reader options
   void setupReaderOptions();
 
@@ -273,8 +307,16 @@ class CudfSplitReader : public NvtxHelper {
   void setupPageIndexes();
 
   // Return the row groups to read, grouped into passes bounded by the pass
-  // read limit. Empty when the split has no row groups left after pruning.
-  RowGroupPasses selectRowGroupPasses();
+  // read limit, counting the row groups statistics prune and those left to
+  // read in 'runtimeStats'. Empty when the split has no row groups left after
+  // pruning.
+  RowGroupPasses selectRowGroupPasses(dwio::common::RuntimeStats& runtimeStats);
+
+  // Return the host statistics decision for the split's row groups, or
+  // nullopt when no filter is pushed down or no prepared filters were set.
+  // Reads the footer, so it runs before the footer moves into the cuDF
+  // reader.
+  std::optional<HostRowGroupPruning> pruneRowGroupsOnHost() const;
 
   // Wait for the column chunks of the current pass, fetching them first if
   // that has not started yet, and set up its chunked read.
@@ -304,7 +346,19 @@ class CudfSplitReader : public NvtxHelper {
   const cudf::ast::expression* subfieldFilterAst_;
   cudf::ast::expression const* pushdownFilterExpr_;
   bool hasSplitSpecificPushdownFilter_{false};
-  // Set when an ignored missing data file leaves nothing to read.
+  // The handle releases its pin before the cache is destroyed.
+  std::shared_ptr<ParquetFooterCache> footerCache_;
+  ParquetFooterCache::Handle cachedMetadata_;
+  // The prepared filters of the host row-group test, set by
+  // setHostRowGroupPruning(). Not owned; read while the split is prepared,
+  // then dropped.
+  const HostRowGroupPruningFilters* hostPruningFilters_{nullptr};
+  // Host statistics decision for the current split; unset when cuDF's
+  // statistics pass decides alone.
+  std::optional<HostRowGroupPruning> hostPruning_;
+  // Row groups cuDF's statistics pass tested for the current split.
+  int64_t statsTestedStrides_{0};
+  // Set for an ignored missing data file or a range with no rows.
   bool emptySplit_{false};
 
   struct TotalScanTimeCallbackData {

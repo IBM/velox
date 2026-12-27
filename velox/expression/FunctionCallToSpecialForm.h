@@ -80,26 +80,10 @@ class FunctionCallToSpecialForm {
   /// Returns the properties of a call to this form as a whole.
   /// velox::isDeterministic and velox::isDefaultNullBehavior report them for
   /// the form's name.
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // Remove once Prestissimo's test AtTimezoneSpecialForm implements
-  // metadata().
-  virtual VectorFunctionMetadata metadata() const {
-    VELOX_FAIL("Special form does not implement metadata()");
-  }
-#else
   virtual VectorFunctionMetadata metadata() const = 0;
-#endif
 
   /// Returns this form's signatures, as SpecialFormSignatures describes them.
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo's test AtTimezoneSpecialForm implements
-  // signatures().
-  virtual SpecialFormSignatures signatures() const {
-    VELOX_FAIL("Special form does not implement signatures()");
-  }
-#else
   virtual SpecialFormSignatures signatures() const = 0;
-#endif
 };
 
 /// Returns the output Type of the SpecialForm associated with the functionName

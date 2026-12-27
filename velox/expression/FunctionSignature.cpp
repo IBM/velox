@@ -13,8 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <boost/algorithm/string.hpp>
-#include <boost/algorithm/string/trim.hpp>
+#include <folly/String.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/FunctionSignature.h"
@@ -23,13 +22,8 @@
 namespace facebook::velox::exec {
 
 std::string sanitizeName(std::string_view name) {
-  std::string sanitizedName;
-  sanitizedName.resize(name.size());
-  std::transform(
-      name.begin(), name.end(), sanitizedName.begin(), [](unsigned char c) {
-        return std::tolower(c);
-      });
-
+  std::string sanitizedName(name);
+  folly::toLowerAscii(sanitizedName);
   return sanitizedName;
 }
 
@@ -113,7 +107,8 @@ void validateBaseTypeAndCollectTypeParams(
   }
 
   if (!variables.count(arg.baseName())) {
-    auto typeName = boost::algorithm::to_upper_copy(arg.baseName());
+    auto typeName = arg.baseName();
+    folly::toUpperAscii(typeName);
 
     if (typeName == "ANY") {
       VELOX_USER_CHECK(

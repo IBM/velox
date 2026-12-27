@@ -16,11 +16,14 @@
 #define NIMBLE_ENCODING_SELECTION_DEBUG
 
 #include <gtest/gtest.h>
+#include <array>
 #include <limits>
 #include <optional>
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
+#include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
+#include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
@@ -203,6 +206,209 @@ TEST(EncodingSelectionTest, manualSelectionCanReturnFallbackWithoutEstimate) {
   EXPECT_EQ(selection.encodingType, nimble::EncodingType::Trivial);
   EXPECT_FALSE(selection.estimatedSize.has_value());
   EXPECT_FALSE(selection.estimatedCost.has_value());
+}
+
+TEST(EncodingSelectionTest, rleCandidateTypes) {
+  auto pool = facebook::velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  nimble::Buffer buffer{*pool};
+
+  // Encodes two long runs, which RLE stores in a few bytes, and returns the
+  // selected encoding.
+  const auto selectedEncoding = [&](auto first,
+                                    auto second,
+                                    const nimble::RleCandidateTypes& types) {
+    using T = decltype(first);
+    std::array<T, 1'000> values{};
+    std::fill(values.begin(), values.begin() + 500, first);
+    std::fill(values.begin() + 500, values.end(), second);
+    auto policy = std::make_unique<nimble::ManualEncodingSelectionPolicy<T>>(
+        std::vector<std::pair<nimble::EncodingType, float>>{
+            {nimble::EncodingType::RLE, 1.0},
+            {nimble::EncodingType::Trivial, 1.0},
+        },
+        /*compressionOptions=*/std::nullopt,
+        /*identifier=*/std::nullopt);
+    return nimble::EncodingPrefix::encodingType(
+        nimble::EncodingFactory::encode<T>(
+            std::move(policy),
+            std::span<const T>{values},
+            buffer,
+            {.rleCandidateTypes = types}));
+  };
+
+  // RLE wins wherever it is a candidate, and Trivial is the only other one.
+  const auto expected = [](bool rleAllowed) {
+    return rleAllowed ? nimble::EncodingType::RLE
+                      : nimble::EncodingType::Trivial;
+  };
+
+  const std::vector<std::pair<std::string, nimble::RleCandidateTypes>> cases{
+      {"default", {}},
+      {"integer,bool", {.floatValues = false, .stringValues = false}},
+      {"float,string", {.boolValues = false, .integerValues = false}},
+  };
+  for (const auto& [name, types] : cases) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(
+        selectedEncoding(int8_t{1}, int8_t{2}, types),
+        expected(types.integerValues));
+    EXPECT_EQ(
+        selectedEncoding(uint64_t{1}, uint64_t{2}, types),
+        expected(types.integerValues));
+    EXPECT_EQ(selectedEncoding(true, false, types), expected(types.boolValues));
+    EXPECT_EQ(selectedEncoding(1.5f, 2.5f, types), expected(types.floatValues));
+    EXPECT_EQ(selectedEncoding(1.5, 2.5, types), expected(types.floatValues));
+    EXPECT_EQ(
+        selectedEncoding(std::string_view{"a"}, std::string_view{"b"}, types),
+        expected(types.stringValues));
+  }
+}
+
+TEST(EncodingSelectionTest, rleCandidateTypeNames) {
+  const nimble::RleCandidateTypes integerAndBool{
+      .floatValues = false, .stringValues = false};
+
+  EXPECT_EQ(nimble::toString(integerAndBool), "bool,integer");
+  EXPECT_EQ(
+      nimble::toString(nimble::RleCandidateTypes{}),
+      "bool,integer,float,string");
+  EXPECT_EQ(nimble::parseRleCandidateTypes(" integer , bool "), integerAndBool);
+  EXPECT_EQ(
+      nimble::parseRleCandidateTypes(nimble::toString(integerAndBool)),
+      integerAndBool);
+  EXPECT_EQ(nimble::parseRleCandidateTypes(" , "), nimble::RleCandidateTypes{});
+  NIMBLE_ASSERT_USER_THROW(
+      nimble::parseRleCandidateTypes("integer,Bool"),
+      "Unsupported value type in nimble.rle.candidate_types, which takes bool,integer,float,string: Bool");
+}
+
+// A nested stream's own values decide whether it may be RLE. The non-null
+// values of a nullable float stream are selected as their integer bits, yet
+// stay floating-point values. Dictionary indices hold integers.
+TEST(EncodingSelectionTest, rleCandidateTypesNestedStreams) {
+  auto pool = facebook::velox::memory::deprecatedAddDefaultLeafMemoryPool();
+  nimble::Buffer buffer{*pool};
+  const std::vector<std::pair<nimble::EncodingType, float>> withDictionary{
+      {nimble::EncodingType::Dictionary, 1.0},
+      {nimble::EncodingType::RLE, 1.0},
+      {nimble::EncodingType::Trivial, 1.0},
+      {nimble::EncodingType::FixedBitWidth, 1.0},
+  };
+  const nimble::Encoding::Options integerAndBool{
+      .rleCandidateTypes = {.floatValues = false, .stringValues = false}};
+
+  // Returns 'numRuns' runs of 'runLength' rows that alternate between 'first'
+  // and 'second'.
+  const auto makeRuns =
+      [](auto first, auto second, uint32_t numRuns, uint32_t runLength) {
+        std::vector<decltype(first)> values;
+        for (uint32_t run = 0; run < numRuns; ++run) {
+          values.insert(values.end(), runLength, run % 2 == 0 ? first : second);
+        }
+        return values;
+      };
+
+  // Encodes 'values' with a null after each value. Returns the captured
+  // layout, which for a Nullable stream is the layout of its non-null values.
+  const auto encodeWithNulls =
+      [&](const auto& values,
+          const std::vector<std::pair<nimble::EncodingType, float>>&
+              readFactors,
+          const nimble::Encoding::Options& options) {
+        using T = typename std::decay_t<decltype(values)>::value_type;
+        nimble::Vector<bool> notNulls{pool.get(), 2 * values.size()};
+        for (size_t i = 0; i < notNulls.size(); ++i) {
+          notNulls[i] = i % 2 == 0;
+        }
+        auto policy =
+            std::make_unique<nimble::ManualEncodingSelectionPolicy<T>>(
+                readFactors,
+                /*compressionOptions=*/std::nullopt,
+                /*identifier=*/std::nullopt);
+        return nimble::EncodingLayoutCapture::capture(
+            nimble::EncodingFactory::encodeNullable<T>(
+                std::move(policy),
+                std::span<const T>{values},
+                std::span<const bool>{notNulls.data(), notNulls.size()},
+                buffer,
+                options),
+            options);
+      };
+
+  {
+    const auto values = makeRuns(1.5, 2.5, /*numRuns=*/2, /*runLength=*/500);
+    const std::vector<std::pair<nimble::EncodingType, float>> readFactors{
+        {nimble::EncodingType::RLE, 1.0},
+        {nimble::EncodingType::Trivial, 1.0},
+    };
+
+    EXPECT_EQ(
+        encodeWithNulls(values, readFactors, {}).encodingType(),
+        nimble::EncodingType::RLE);
+    EXPECT_EQ(
+        encodeWithNulls(values, readFactors, integerAndBool).encodingType(),
+        nimble::EncodingType::Trivial);
+  }
+
+  {
+    const auto values = makeRuns(1.5f, 2.5f, /*numRuns=*/20, /*runLength=*/50);
+
+    const auto layout = encodeWithNulls(values, withDictionary, integerAndBool);
+
+    ASSERT_EQ(layout.encodingType(), nimble::EncodingType::Dictionary);
+    EXPECT_EQ(
+        layout.child(nimble::EncodingIdentifiers::Dictionary::Indices)
+            ->encodingType(),
+        nimble::EncodingType::RLE);
+  }
+
+  {
+    const auto values = makeRuns(
+        std::string_view{"alpha"},
+        std::string_view{"beta"},
+        /*numRuns=*/20,
+        /*runLength=*/50);
+
+    // Returns the captured layout of 'values'.
+    const auto encodeValues = [&](const nimble::Encoding::Options& options) {
+      auto policy = std::make_unique<
+          nimble::ManualEncodingSelectionPolicy<std::string_view>>(
+          withDictionary,
+          /*compressionOptions=*/std::nullopt,
+          /*identifier=*/std::nullopt);
+      return nimble::EncodingLayoutCapture::capture(
+          nimble::EncodingFactory::encode<std::string_view>(
+              std::move(policy),
+              std::span<const std::string_view>{values},
+              buffer,
+              options),
+          options);
+    };
+
+    {
+      const auto layout = encodeValues(integerAndBool);
+
+      ASSERT_EQ(layout.encodingType(), nimble::EncodingType::Dictionary);
+      EXPECT_EQ(
+          layout.child(nimble::EncodingIdentifiers::Dictionary::Indices)
+              ->encodingType(),
+          nimble::EncodingType::RLE);
+    }
+
+    {
+      const auto layout = encodeValues(
+          {.rleCandidateTypes = {
+               .integerValues = false,
+               .floatValues = false,
+               .stringValues = false}});
+
+      ASSERT_EQ(layout.encodingType(), nimble::EncodingType::Dictionary);
+      EXPECT_EQ(
+          layout.child(nimble::EncodingIdentifiers::Dictionary::Indices)
+              ->encodingType(),
+          nimble::EncodingType::FixedBitWidth);
+    }
+  }
 }
 
 TEST(EncodingSelectionTest, incompatibleCandidatesDoNotHideValidCandidate) {

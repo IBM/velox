@@ -104,6 +104,13 @@ int main(int argc, char** argv) {
       // https://github.com/facebookincubator/velox/issues/17124
       // Correctness mismatches and OOM during KLL sketch operations.
       "approx_percentile",
+      // Aliases run the same code as the functions they alias.
+      "array_agg",
+      "first_value",
+      "last_value",
+      "mean",
+      "percentile_approx",
+      "std",
   };
 
   using facebook::velox::exec::test::TransformResultVerifier;

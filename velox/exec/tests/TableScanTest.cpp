@@ -767,15 +767,8 @@ TEST_F(TableScanTest, subfieldPruningRowType) {
   auto rowType = ROW("e", columnType);
   auto vectors = makeVectors(10, 1'000, rowType);
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("e.c");
   connector::ColumnHandleMap assignments;
-  assignments["e"] = std::make_shared<HiveColumnHandle>(
-      "e",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      columnType,
-      columnType,
-      std::move(requiredSubfields));
+  assignments["e"] = makeColumnHandle("e", columnType, {"e.c"});
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(rowType)
@@ -822,15 +815,8 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterSubfieldsMissing) {
   auto rowType = ROW("e", columnType);
   auto vectors = makeVectors(10, 1'000, rowType);
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("e.c");
   connector::ColumnHandleMap assignments;
-  assignments["e"] = std::make_shared<HiveColumnHandle>(
-      "e",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      columnType,
-      columnType,
-      std::move(requiredSubfields));
+  assignments["e"] = makeColumnHandle("e", columnType, {"e.c"});
 
   auto op = PlanBuilder()
                 .startTableScan()
@@ -880,11 +866,7 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterRootFieldMissing) {
   auto vectors = makeVectors(10, 1'000, rowType);
   auto filePath = writeToFile(vectors);
   connector::ColumnHandleMap assignments;
-  assignments["d"] = std::make_shared<HiveColumnHandle>(
-      "d",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      BIGINT(),
-      BIGINT());
+  assignments["d"] = regularColumn("d", BIGINT());
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(ROW({{"d", BIGINT()}}))
@@ -924,22 +906,13 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterStruct) {
          ++filterColumn) {
       SCOPED_TRACE(fmt::format("{} {}", outputColumn, filterColumn));
       connector::ColumnHandleMap assignments;
-      assignments["d"] = std::make_shared<HiveColumnHandle>(
-          "d",
-          connector::FileColumnHandle::ColumnType::kRegular,
-          BIGINT(),
-          BIGINT());
+      assignments["d"] = regularColumn("d", BIGINT());
       if (outputColumn > kNoOutput) {
-        std::vector<common::Subfield> subfields;
+        std::vector<std::string> subfields;
         if (outputColumn == kSubfieldOnly) {
           subfields.emplace_back("c.b");
         }
-        assignments["c"] = std::make_shared<HiveColumnHandle>(
-            "c",
-            connector::FileColumnHandle::ColumnType::kRegular,
-            structType,
-            structType,
-            std::move(subfields));
+        assignments["c"] = makeColumnHandle("c", structType, subfields);
       }
       std::string remainingFilter;
       if (filterColumn == kWholeColumn) {
@@ -1011,22 +984,13 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterMap) {
          ++filterColumn) {
       SCOPED_TRACE(fmt::format("{} {}", outputColumn, filterColumn));
       connector::ColumnHandleMap assignments;
-      assignments["a"] = std::make_shared<HiveColumnHandle>(
-          "a",
-          connector::FileColumnHandle::ColumnType::kRegular,
-          BIGINT(),
-          BIGINT());
+      assignments["a"] = regularColumn("a", BIGINT());
       if (outputColumn > kNoOutput) {
-        std::vector<common::Subfield> subfields;
+        std::vector<std::string> subfields;
         if (outputColumn == kSubfieldOnly) {
           subfields.emplace_back("b[1]");
         }
-        assignments["b"] = std::make_shared<HiveColumnHandle>(
-            "b",
-            connector::FileColumnHandle::ColumnType::kRegular,
-            mapType,
-            mapType,
-            std::move(subfields));
+        assignments["b"] = makeColumnHandle("b", mapType, subfields);
       }
       std::string remainingFilter;
       if (filterColumn == kWholeColumn) {
@@ -1078,6 +1042,73 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterMap) {
   }
 }
 
+// When the table handle reports its required subfields complete, the scan reads
+// only the subfields its column handles list, including filter column handles.
+TEST_F(TableScanTest, subfieldsComplete) {
+  auto mapVector = makeMapVectorFromJson<int64_t, int64_t>({
+      "{0: 0, 1: 1, 2: 2}",
+      "{0: 0, 1: 1, 2: 2}",
+      "{0: 0, 1: 1, 2: 2}",
+  });
+  auto mapType = mapVector->type();
+  auto vector = makeRowVector(
+      {"a", "b"}, {makeFlatVector<int64_t>({0, 1, 2}), mapVector});
+  auto rowType = vector->rowType();
+  auto filePath = writeToFile(vector);
+
+  // 'b' is projected with subfield b[0], and the remaining filter reads b[0].
+  // The output map shows what the scan read: all 3 entries, or only key 0 when
+  // the required subfields are complete.
+  {
+    auto makePlan = [&](bool complete) {
+      return PlanBuilder()
+          .startTableScan()
+          .outputType(ROW("b", mapType))
+          .dataColumns(rowType)
+          .remainingFilter("element_at(b, 0) = 0")
+          .requiredSubfieldsComplete(complete)
+          .assignments({{"b", makeColumnHandle("b", mapType, {"b[0]"})}})
+          .endTableScan()
+          .project({"cardinality(b)"})
+          .planNode();
+    };
+
+    AssertQueryBuilder(makePlan(false))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({3, 3, 3})}));
+
+    AssertQueryBuilder(makePlan(true))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({1, 1, 1})}));
+  }
+
+  // 'b' is read only by the remaining filter, and its filter column handle
+  // lists only b[0]. The filter counts the map entries the scan read, so rows
+  // pass only when the required subfields are complete.
+  {
+    auto makePlan = [&](bool complete) {
+      return PlanBuilder()
+          .startTableScan()
+          .outputType(ROW("a", BIGINT()))
+          .dataColumns(rowType)
+          .remainingFilter("cardinality(b) = 1")
+          .filterColumnHandles({makeColumnHandle("b", mapType, {"b[0]"})})
+          .requiredSubfieldsComplete(complete)
+          .assignments({{"a", regularColumn("a", BIGINT())}})
+          .endTableScan()
+          .planNode();
+    };
+
+    AssertQueryBuilder(makePlan(false))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({})}));
+
+    AssertQueryBuilder(makePlan(true))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({0, 1, 2})}));
+  }
+}
+
 TEST_F(TableScanTest, subfieldPruningMapType) {
   auto valueType = ROW({{"a", BIGINT()}, {"b", DOUBLE()}});
   auto mapType = MAP(BIGINT(), valueType);
@@ -1106,17 +1137,8 @@ TEST_F(TableScanTest, subfieldPruningMapType) {
   }
   auto rowType = vectors[0]->rowType();
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("c[0]");
-  requiredSubfields.emplace_back("c[2]");
-  requiredSubfields.emplace_back("c[4]");
   connector::ColumnHandleMap assignments;
-  assignments["c"] = std::make_shared<HiveColumnHandle>(
-      "c",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      mapType,
-      mapType,
-      std::move(requiredSubfields));
+  assignments["c"] = makeColumnHandle("c", mapType, {"c[0]", "c[2]", "c[4]"});
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(rowType)
@@ -1190,15 +1212,8 @@ TEST_F(TableScanTest, subfieldPruningArrayType) {
   }
   auto rowType = vectors[0]->rowType();
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("c[3]");
   connector::ColumnHandleMap assignments;
-  assignments["c"] = std::make_shared<HiveColumnHandle>(
-      "c",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      arrayType,
-      arrayType,
-      std::move(requiredSubfields));
+  assignments["c"] = makeColumnHandle("c", arrayType, {"c[3]"});
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(rowType)
@@ -1999,6 +2014,84 @@ TEST_F(TableScanTest, preloadingSplitClose) {
   latch.wait();
 }
 
+// The scan takes the second split once its preload is done, at which point the
+// task stops tracking the split, and then fails before taking the split's data
+// source. Only the scan can then close the data source, which references the
+// split and holds memory from the query's pools.
+DEBUG_ONLY_TEST_F(TableScanTest, failAfterTakingPreloadedSplit) {
+  const auto vectors = makeVectors(2, 100);
+  const auto filePaths = writeToFiles(vectors);
+  const auto plan = tableScanNode();
+  const auto scanNodeId = plan->id();
+  auto firstSplit = makeHiveSplit(filePaths[0]->getPath());
+  auto secondSplit = makeHiveSplit(filePaths[1]->getPath());
+  const std::weak_ptr<connector::ConnectorSplit> weakSecondSplit =
+      secondSplit.connectorSplit;
+
+  // Holds the driver until both splits are queued, so that its first split
+  // request preloads both.
+  std::atomic_bool driverStarted{false};
+  folly::Baton<> driverWaiting;
+  folly::Baton<> splitsAdded;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (driverStarted.exchange(true)) {
+          return;
+        }
+        driverWaiting.post();
+        splitsAdded.wait();
+      }));
+
+  folly::Baton<> secondSplitPrepared;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::AsyncSource::makeItem::afterNotify",
+      std::function<void(void*)>([&](void* source) {
+        const auto split = weakSecondSplit.lock();
+        if (split != nullptr && split->dataSource.get() == source) {
+          secondSplitPrepared.post();
+        }
+      }));
+
+  std::atomic_int numSplits{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getOutput::gotSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (++numSplits == 1) {
+          // Lets the next split request take the second split ready.
+          secondSplitPrepared.wait();
+          return;
+        }
+        VELOX_FAIL("Injected failure");
+      }));
+
+  std::weak_ptr<Task> weakTask;
+  std::weak_ptr<memory::MemoryPool> weakQueryPool;
+  std::thread queryThread([&]() {
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .maxDrivers(1)
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+            .beforeTaskStart([&](Task& task) {
+              weakTask = task.shared_from_this();
+              weakQueryPool = task.queryCtx()->pool()->shared_from_this();
+            })
+            .copyResults(pool()),
+        "Injected failure");
+  });
+  driverWaiting.wait();
+  {
+    const auto task = weakTask.lock();
+    task->addSplit(scanNodeId, std::move(firstSplit));
+    task->addSplit(scanNodeId, std::move(secondSplit));
+    task->noMoreSplits(scanNodeId);
+  }
+  splitsAdded.post();
+  queryThread.join();
+  TaskMonitor::waitForAllTasksDeleted();
+  EXPECT_TRUE(weakQueryPool.expired());
+}
+
 TEST_F(TableScanTest, waitForSplit) {
   auto vectors = makeVectors(10, 1'000);
   auto filePaths = writeToFiles(vectors);
@@ -2481,20 +2574,18 @@ std::vector<StringView> toStringViews(const std::vector<std::string>& values) {
 
 TEST_F(TableScanTest, statsBasedSkippingBool) {
   auto rowType = ROW({{"c0", INTEGER()}, {"c1", BOOLEAN()}});
-  auto filePaths = makeFilePaths(1);
   auto size = 31'234;
   auto rowVector = makeRowVector(
       {makeFlatVector<int32_t>(size, [](auto row) { return row; }),
        makeFlatVector<bool>(
            size, [](auto row) { return (row / 10'000) % 2 == 0; })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto runScan = [&](const std::string& filter) {
     const auto plan = PlanBuilder().tableScan(rowType, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT c0, c1 FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT c0, c1 FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
   auto stats = runScan("c1 = true");
@@ -2509,20 +2600,18 @@ TEST_F(TableScanTest, statsBasedSkippingBool) {
 }
 
 TEST_F(TableScanTest, statsBasedSkippingDouble) {
-  auto filePaths = makeFilePaths(1);
   auto size = 31'234;
   auto rowVector = makeRowVector({makeFlatVector<double>(
       size, [](auto row) { return (double)(row + 0.0001); })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 <= -1.05 -> whole file should be skipped based on stats
   auto runScan = [&](const std::string& filter) {
     const auto plan =
         PlanBuilder().tableScan(ROW("c0", DOUBLE()), {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT c0 FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT c0 FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2548,13 +2637,11 @@ TEST_F(TableScanTest, statsBasedSkippingDouble) {
 }
 
 TEST_F(TableScanTest, statsBasedSkippingFloat) {
-  auto filePaths = makeFilePaths(1);
   auto size = 31'234;
   auto rowVector = makeRowVector({makeFlatVector<float>(
       size, [](auto row) { return (float)(row + 0.0001); })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 <= -1.05 -> whole file should be skipped based on stats
 
@@ -2562,7 +2649,7 @@ TEST_F(TableScanTest, statsBasedSkippingFloat) {
     const auto plan =
         PlanBuilder(pool()).tableScan(ROW("c0", REAL()), {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT c0 FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT c0 FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2589,7 +2676,6 @@ TEST_F(TableScanTest, statsBasedSkippingFloat) {
 
 // Test skipping whole file based on statistics
 TEST_F(TableScanTest, statsBasedSkipping) {
-  auto filePaths = makeFilePaths(1);
   const vector_size_t size = 31'234;
   std::vector<std::string> fruits = {"apple", "banana", "cherry", "grapes"};
   std::vector<StringView> fruitViews = toStringViews(fruits);
@@ -2615,8 +2701,7 @@ TEST_F(TableScanTest, statsBasedSkipping) {
              }
            })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 <= -1 -> whole file should be skipped based on stats
   auto subfieldFilters =
@@ -2638,7 +2723,7 @@ TEST_F(TableScanTest, statsBasedSkipping) {
                           .assignments(assignments)
                           .endTableScan()
                           .planNode();
-    const auto task = assertQuery(plan, filePaths, query);
+    const auto task = assertQuery(plan, {filePath}, query);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2737,7 +2822,6 @@ TEST_F(TableScanTest, statsBasedSkipping) {
 // Test skipping files and row groups containing constant values based on
 // statistics
 TEST_F(TableScanTest, statsBasedSkippingConstants) {
-  auto filePaths = makeFilePaths(1);
   const vector_size_t size = 31'234;
   std::vector<std::string> fruits = {"apple", "banana", "cherry", "grapes"};
   std::vector<StringView> fruitViews = toStringViews(fruits);
@@ -2752,8 +2836,7 @@ TEST_F(TableScanTest, statsBasedSkippingConstants) {
          return fruitViews[row / 10'000];
        })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // Keep integer literals as INTEGER so an IN over an INTEGER column (c1) stays
   // a subfield filter rather than getting a column cast that blocks skipping.
@@ -2765,7 +2848,7 @@ TEST_F(TableScanTest, statsBasedSkippingConstants) {
                           .tableScan(rowVector->rowType(), {filter})
                           .planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2796,7 +2879,6 @@ TEST_F(TableScanTest, statsBasedSkippingConstants) {
 // Test stats-based skipping for the IS NULL filter.
 TEST_F(TableScanTest, statsBasedSkippingNulls) {
   auto rowType = ROW({{"c0", BIGINT()}, {"c1", INTEGER()}});
-  auto filePaths = makeFilePaths(1);
   const vector_size_t size = 31'234;
 
   auto noNulls = makeFlatVector<int64_t>(size, [](auto row) { return row; });
@@ -2806,8 +2888,7 @@ TEST_F(TableScanTest, statsBasedSkippingNulls) {
       [](auto row) { return row >= 11'111; });
   auto rowVector = makeRowVector({noNulls, someNulls});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 IS NULL - whole file should be skipped based on stats
   auto assignments = allRegularColumns(rowType);
@@ -2815,12 +2896,12 @@ TEST_F(TableScanTest, statsBasedSkippingNulls) {
   auto runScan = [&](const std::string& filter) {
     const auto plan = PlanBuilder().tableScan(rowType, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
   const auto plan = PlanBuilder().tableScan(rowType).planNode();
-  const auto task = assertQuery(plan, filePaths, "SELECT * FROM tmp");
+  const auto task = assertQuery(plan, {filePath}, "SELECT * FROM tmp");
 
   auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
   EXPECT_EQ(31'234, stats.rawInputRows);
@@ -2868,16 +2949,14 @@ TEST_F(TableScanTest, statsBasedSkippingWithoutDecompression) {
 
   auto rowVector = makeRowVector({makeFlatVector(strings)});
 
-  auto filePaths = makeFilePaths(1);
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // Skip 1st row group.
   auto runScan = [&](const std::string& filter) {
     auto rowType = rowVector->rowType();
     const auto plan = PlanBuilder().tableScan(rowType, {}, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2913,15 +2992,13 @@ TEST_F(TableScanTest, filterBasedSkippingWithoutDecompression) {
 
   auto rowType = rowVector->rowType();
 
-  auto filePaths = makeFilePaths(1);
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto runScan = [&](const std::string& remainingFilter) {
     const auto plan =
         PlanBuilder().tableScan(rowType, {}, remainingFilter).planNode();
     const auto task = assertQuery(
-        plan, filePaths, "SELECT * FROM tmp WHERE " + remainingFilter);
+        plan, {filePath}, "SELECT * FROM tmp WHERE " + remainingFilter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2963,16 +3040,14 @@ TEST_F(TableScanTest, statsBasedSkippingNumerics) {
        makeFlatVector<bool>(
            size, [](auto row) { return row % 11 == 0; }, nullEvery(23))});
 
-  auto filePaths = makeFilePaths(1);
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // Skip whole file.
   auto runScan = [&](const std::string& filter) {
     auto rowType = rowVector->rowType();
     const auto plan = PlanBuilder().tableScan(rowType, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -3221,10 +3296,8 @@ TEST_F(TableScanTest, filterPushdown) {
 
 TEST_F(TableScanTest, path) {
   auto rowType = ROW("a", BIGINT());
-  auto filePath = makeFilePaths(1)[0];
   auto vector = makeVectors(1, 1'000, rowType)[0];
-  writeToFile(filePath->getPath(), vector);
-  createDuckDbTable({vector});
+  auto filePath = writeToFileAndDuckDb("tmp", vector);
 
   static const char* kPath = "$path";
 
@@ -3268,10 +3341,8 @@ TEST_F(TableScanTest, path) {
 
 TEST_F(TableScanTest, fileSizeAndModifiedTime) {
   auto rowType = ROW("a", BIGINT());
-  auto filePath = makeFilePaths(1)[0];
   auto vector = makeVectors(1, 10, rowType)[0];
-  writeToFile(filePath->getPath(), vector);
-  createDuckDbTable({vector});
+  auto filePath = writeToFileAndDuckDb("tmp", vector);
 
   static const char* kSize = "$file_size";
   static const char* kModifiedTime = "$file_modified_time";
@@ -3688,21 +3759,23 @@ TEST_F(TableScanTest, bucketConversion) {
   {
     SCOPED_TRACE("With row number");
     auto outputType = ROW({"c2", "c1"}, BIGINT());
-    auto plan = PlanBuilder()
-                    .startTableScan()
-                    .outputType(outputType)
-                    .dataColumns(schema)
-                    .assignments({
-                        {"c2",
-                         std::make_shared<HiveColumnHandle>(
-                             "c2",
-                             connector::FileColumnHandle::ColumnType::kRowIndex,
-                             BIGINT(),
-                             BIGINT())},
-                        {"c1", makeColumnHandle("c1", BIGINT(), {})},
-                    })
-                    .endTableScan()
-                    .planNode();
+    auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .outputType(outputType)
+            .dataColumns(schema)
+            .assignments({
+                {"c2",
+                 makeColumnHandle(
+                     "c2",
+                     BIGINT(),
+                     BIGINT(),
+                     {},
+                     connector::FileColumnHandle::ColumnType::kRowIndex)},
+                {"c1", makeColumnHandle("c1", BIGINT(), {})},
+            })
+            .endTableScan()
+            .planNode();
     std::vector<int64_t> c1;
     for (int bucket : selectedBuckets) {
       for (int i = bucket; i < 2 * kSize + 1; i += kNewNumBuckets) {
@@ -4643,6 +4716,78 @@ TEST_F(TableScanTest, aggregationPushdownSchemaEvolution) {
       BIGINT(),
       {"min", "max", "sum", "bitwise_and_agg", "bitwise_or_agg"});
   test(REAL(), DOUBLE(), {"min", "max", "sum"});
+}
+
+TEST_F(TableScanTest, aggregationPushdownRleV1) {
+  // ORC 0.11 encodes integers with RLEv1. Spark wrote rlev1.orc as one zlib
+  // file with orc.write.format=0.11 from: SELECT id % 10 AS c0, id AS c1,
+  // id AS c2, IF(id % 7 = 0, NULL, id) AS c3, IF(id % 2 = 0, id, -id) AS c4,
+  // IF(id % 7 = 0, NULL, IF(id % 2 = 0, id, -id)) AS c5 FROM range(10000).
+  constexpr int32_t kSize = 10'000;
+  auto alternate = [](auto row) { return row % 2 == 0 ? row : -row; };
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row % 10; }),
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+      makeFlatVector<int64_t>(
+          kSize, [](auto row) { return row; }, nullEvery(7)),
+      makeFlatVector<int64_t>(kSize, alternate),
+      makeFlatVector<int64_t>(kSize, alternate, nullEvery(7)),
+  });
+  createDuckDbTable({data});
+  const auto filePath = facebook::velox::test::getDataFilePath(
+      "velox/exec/tests", "data/rlev1.orc");
+
+  // The writer stores c2 and c3 as repeat runs, and c4 and c5 as literal runs
+  // because their deltas change at every row. RleDecoderV1 passes values to
+  // the hook on separate paths for columns with and without nulls. Each value
+  // of c1 is unique, so each group has one row, and a value passed to the hook
+  // for the wrong row or for a null changes the result. The filter on c0
+  // leaves sparse rows to load. The scan reads all rows at once, or 999 rows
+  // at a time. With 999 rows, runs continue from one read to the next.
+  for (const auto* column : {"c2", "c3", "c4", "c5"}) {
+    for (const auto* function : {"sum", "max"}) {
+      for (const bool filter : {false, true}) {
+        for (const int32_t batchRows : {kSize, 999}) {
+          const auto aggregate = fmt::format("{}({})", function, column);
+          SCOPED_TRACE(
+              fmt::format(
+                  "{}, filter: {}, batchRows: {}",
+                  aggregate,
+                  filter,
+                  batchRows));
+          auto plan = PlanBuilder()
+                          .tableScan(
+                              data->rowType(),
+                              filter ? std::vector<std::string>{"c0 < 5"}
+                                     : std::vector<std::string>{})
+                          .singleAggregation({"c1"}, {aggregate})
+                          .planNode();
+          auto task =
+              AssertQueryBuilder(plan, duckDbQueryRunner_)
+                  .split(
+                      exec::test::HiveConnectorSplitBuilder(filePath)
+                          .fileFormat(dwio::common::FileFormat::ORC)
+                          .build())
+                  .config(
+                      QueryConfig::kTableScanOutputBatchRowsOverride, batchRows)
+                  .assertResults(
+                      fmt::format(
+                          "SELECT c1, {} FROM tmp {} GROUP BY 1",
+                          aggregate,
+                          filter ? "WHERE c0 < 5" : ""));
+          const auto aggregationStatistics =
+              PlanNodeStats::extract(task->taskStats(), plan->id());
+          EXPECT_EQ(
+              aggregationStatistics.customSum("loadedToValueHook"),
+              filter ? kSize / 2 : kSize);
+          EXPECT_EQ(
+              aggregationStatistics.inputVectors,
+              (kSize + batchRows - 1) / batchRows);
+        }
+      }
+    }
+  }
 }
 
 TEST_F(TableScanTest, structLazy) {
@@ -6060,11 +6205,12 @@ TEST_F(TableScanTest, rowNumberInRemainingFilter) {
                   .assignments({
                       {"c0", makeColumnHandle("c0", BIGINT(), {})},
                       {"r1",
-                       std::make_shared<HiveColumnHandle>(
+                       makeColumnHandle(
                            "r1",
-                           connector::FileColumnHandle::ColumnType::kRowIndex,
                            BIGINT(),
-                           BIGINT())},
+                           BIGINT(),
+                           {},
+                           connector::FileColumnHandle::ColumnType::kRowIndex)},
                   })
                   .endTableScan()
                   .planNode();
@@ -6094,11 +6240,12 @@ TEST_F(TableScanTest, rowIndexWithFilterOnPartitionKeyOnly) {
   auto outputType = ROW({{"row_index", BIGINT()}, {"p", INTEGER()}});
 
   connector::ColumnHandleMap assignments;
-  assignments["row_index"] = std::make_shared<HiveColumnHandle>(
+  assignments["row_index"] = makeColumnHandle(
       "row_index",
-      connector::FileColumnHandle::ColumnType::kRowIndex,
       BIGINT(),
-      BIGINT());
+      BIGINT(),
+      {},
+      connector::FileColumnHandle::ColumnType::kRowIndex);
   assignments["p"] = makeColumnHandle(
       "p",
       INTEGER(),
@@ -6156,11 +6303,12 @@ TEST_F(TableScanTest, rowIndexWithDynamicFilterOnPartitionKey) {
   auto outputType = ROW({{"row_index", BIGINT()}, {"p", INTEGER()}});
 
   connector::ColumnHandleMap assignments;
-  assignments["row_index"] = std::make_shared<HiveColumnHandle>(
+  assignments["row_index"] = makeColumnHandle(
       "row_index",
-      connector::FileColumnHandle::ColumnType::kRowIndex,
       BIGINT(),
-      BIGINT());
+      BIGINT(),
+      {},
+      connector::FileColumnHandle::ColumnType::kRowIndex);
   assignments["p"] = makeColumnHandle(
       "p",
       INTEGER(),
@@ -6238,11 +6386,12 @@ TEST_F(TableScanTest, rowId) {
   auto vector = makeRowVector({data});
   auto file = writeToFile(vector);
   auto makeRowIdColumnHandle = [&](auto& name) {
-    return std::make_shared<HiveColumnHandle>(
+    return makeColumnHandle(
         name,
-        connector::FileColumnHandle::ColumnType::kRowId,
         rowIdType,
-        rowIdType);
+        rowIdType,
+        {},
+        connector::FileColumnHandle::ColumnType::kRowId);
   };
   {
     SCOPED_TRACE("Preload");
@@ -6353,11 +6502,6 @@ RowTypePtr readRangeType() {
 core::PlanNodePtr makeReadRangeScan(
     common::SubfieldFilters filters,
     const core::TypedExprPtr& remainingFilter) {
-  auto makeHandle = [](const std::string& name,
-                       connector::FileColumnHandle::ColumnType columnType,
-                       const TypePtr& type) {
-    return std::make_shared<HiveColumnHandle>(name, columnType, type, type);
-  };
   return PlanBuilder()
       .startTableScan()
       .outputType(ROW({
@@ -6372,21 +6516,21 @@ core::PlanNodePtr makeReadRangeScan(
               "hive_table",
               ROW({"c0"}, BIGINT())))
       .assignments({
-          {"c0",
-           makeHandle(
-               "c0",
-               connector::FileColumnHandle::ColumnType::kRegular,
-               BIGINT())},
+          {"c0", HiveConnectorTestBase::regularColumn("c0", BIGINT())},
           {"row_index",
-           makeHandle(
+           HiveConnectorTestBase::makeColumnHandle(
                "row_index",
-               connector::FileColumnHandle::ColumnType::kRowIndex,
-               BIGINT())},
+               BIGINT(),
+               BIGINT(),
+               {},
+               connector::FileColumnHandle::ColumnType::kRowIndex)},
           {"read_range",
-           makeHandle(
+           HiveConnectorTestBase::makeColumnHandle(
                "read_range",
-               connector::FileColumnHandle::ColumnType::kReadRange,
-               readRangeType())},
+               readRangeType(),
+               readRangeType(),
+               {},
+               connector::FileColumnHandle::ColumnType::kReadRange)},
       })
       .endTableScan()
       .planNode();
@@ -6497,11 +6641,12 @@ TEST_F(TableScanTest, readRangeColumnMustBeRowOfBigintAndInteger) {
           .assignments({
               {"c0", regularColumn("c0", BIGINT())},
               {"read_range",
-               std::make_shared<HiveColumnHandle>(
+               makeColumnHandle(
                    "read_range",
-                   connector::FileColumnHandle::ColumnType::kReadRange,
                    type,
-                   type)},
+                   type,
+                   {},
+                   connector::FileColumnHandle::ColumnType::kReadRange)},
           })
           .endTableScan()
           .planNode();
@@ -6523,17 +6668,13 @@ TEST_F(TableScanTest, dynamicFilterWithReadRangeColumn) {
   auto buildFile = writeToFile(build);
   connector::ColumnHandleMap assignments{
       {"read_range",
-       std::make_shared<HiveColumnHandle>(
+       makeColumnHandle(
            "read_range",
-           connector::FileColumnHandle::ColumnType::kReadRange,
            readRangeType(),
-           readRangeType())},
-      {"a",
-       std::make_shared<HiveColumnHandle>(
-           "a",
-           connector::FileColumnHandle::ColumnType::kRegular,
-           BIGINT(),
-           BIGINT())},
+           readRangeType(),
+           {},
+           connector::FileColumnHandle::ColumnType::kReadRange)},
+      {"a", regularColumn("a", BIGINT())},
   };
   PlanBuilder builder;
   core::PlanNodeId probeScanId;
@@ -6593,11 +6734,12 @@ TEST_F(TableScanTest, readRangeColumnWithoutDataColumns) {
               ROW({"c0"}, BIGINT())))
           .assignments({
               {"read_range",
-               std::make_shared<HiveColumnHandle>(
+               makeColumnHandle(
                    "read_range",
-                   connector::FileColumnHandle::ColumnType::kReadRange,
                    readRangeType(),
-                   readRangeType())},
+                   readRangeType(),
+                   {},
+                   connector::FileColumnHandle::ColumnType::kReadRange)},
           })
           .endTableScan()
           .planNode();

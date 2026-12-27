@@ -13,13 +13,20 @@
 # limitations under the License.
 add_library(
   nimble_velox_selective
+  ChunkPruner.cpp
   ChunkedDecoder.cpp
   ColumnReader.cpp
+  CustomColumnDecoder.cpp
+  EncodedColumnReader.cpp
+  EncodedStreamReader.cpp
+  EncodedValuesDecoder.cpp
   FlatMapColumnReader.cpp
   FlatMapKeyNode.cpp
+  HybridFlatMapColumnReader.cpp
   IntegerColumnReader.cpp
   IntegerColumnReader_processFilter_DropValues.cpp
   IntegerColumnReader_processFilter_ExtractToReader.cpp
+  LoadedStripeStreams.cpp
   NimbleData.cpp
   ReaderBase.cpp
   RowSizeTracker.cpp
@@ -34,6 +41,7 @@ add_library(
   VariableLengthColumnReader.h
   TimestampColumnReader.h
   StructColumnReader.h
+  StripeStreams.h
   StringColumnReader.h
   SelectiveNimbleReader.h
   SelectiveNimbleIndexReader.h
@@ -42,13 +50,20 @@ add_library(
   NullColumnReader.h
   NimbleData.h
   NimbleReaderFuzzerStats.h
+  LoadedStripeStreams.h
   IntegerColumnReader.h
+  HybridFlatMapColumnReader.h
   FloatingPointColumnReader.h
   FlatMapKeyNode.h
   FlatMapColumnReader.h
+  CustomColumnDecoder.h
   ColumnReader.h
   ColumnLoader.h
+  EncodedColumnReader.h
+  EncodedStreamReader.h
+  EncodedValuesDecoder.h
   ChunkedDecoder.h
+  ChunkPruner.h
   ByteColumnReader.h
 )
 target_link_libraries(
@@ -56,8 +71,11 @@ target_link_libraries(
   nimble_tablet_reader_cache
   nimble_compression
   nimble_batch_reader
+  nimble_index_projector
   nimble_writer
   nimble_velox_common
+  nimble_velox_hybrid_flat_map
+  velox_functions_string
 )
 
 if(NIMBLE_BUILD_TESTING)

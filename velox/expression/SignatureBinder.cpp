@@ -13,7 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <boost/algorithm/string.hpp>
+#include <folly/Range.h>
+#include <folly/String.h>
+#include <algorithm>
 #include <limits>
 #include <optional>
 
@@ -24,6 +26,11 @@
 
 namespace facebook::velox::exec {
 namespace {
+
+bool equalsIgnoringAsciiCase(std::string_view lhs, std::string_view rhs) {
+  // Not '==': some custom types, such as opaque types, report lower-case names.
+  return std::ranges::equal(lhs, rhs, folly::AsciiCaseInsensitive{});
+}
 
 bool isAny(const TypeSignature& typeSignature) {
   return typeSignature.baseName() == "any";
@@ -409,9 +416,10 @@ bool SignatureBinder::tryBindVariablesWithCoercion(
   // parameters to bind are the target's.
   TypePtr boundType = actualType;
   if (!params.empty() &&
-      !boost::algorithm::iequals(baseName, actualType->name())) {
-    const auto coercion =
-        coercer_.coerce(actualType, boost::algorithm::to_upper_copy(baseName));
+      !equalsIgnoringAsciiCase(baseName, actualType->name())) {
+    auto typeName = baseName;
+    folly::toUpperAscii(typeName);
+    const auto coercion = coercer_.coerce(actualType, typeName);
     if (coercion) {
       boundType = coercion->type;
     } else if (!actualType->isUnknown()) {
@@ -466,7 +474,7 @@ bool SignatureBinderBase::tryBindToCommonType(
           varcharEnumVariablesBindings_)) {
     commonType = coercer_.leastCommonSuperType(boundType, candidateType);
     if (!commonType ||
-        !boost::algorithm::iequals(
+        !equalsIgnoringAsciiCase(
             commonType->name(), typeSignature.baseName())) {
       return false;
     }
@@ -535,8 +543,7 @@ bool SignatureBinderBase::tryBind(
 
   // Type is not a variable.
   const auto& baseName = typeSignature.baseName();
-  auto typeName = boost::algorithm::to_upper_copy(baseName);
-  if (!boost::algorithm::iequals(typeName, actualType->name())) {
+  if (!equalsIgnoringAsciiCase(baseName, actualType->name())) {
     if (allowCoercion &&
         (typeSignature.parameters().empty() || actualType->isUnknown())) {
       auto resolvedType = SignatureBinder::tryResolveType(
@@ -662,6 +669,8 @@ bool SignatureBinderBase::tryBind(
         }
       }
 
+      auto typeName = baseName;
+      folly::toUpperAscii(typeName);
       coercion.type = getType(typeName, newParams);
     }
   }
@@ -689,7 +698,8 @@ TypePtr SignatureBinder::tryResolveType(
   }
 
   // Type is not a variable.
-  auto typeName = boost::algorithm::to_upper_copy(baseName);
+  auto typeName = baseName;
+  folly::toUpperAscii(typeName);
 
   const auto& params = typeSignature.parameters();
   std::vector<TypeParameter> typeParameters;

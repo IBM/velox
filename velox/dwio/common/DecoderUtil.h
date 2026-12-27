@@ -602,8 +602,10 @@ void scatterNonNulls(
 // 'numValues' have been decoded from consecutive (dense case) or
 // non-consecutive places in the encoding. The row number in the
 // non-null space for values[numValues + i] is rows[rowIndex +i ].
-// If hook, call it on
-// all.  If no filter and no hook and no nulls, do nothing since the
+// If hook, call it on the 'numInput' values and their rows starting at
+// scatterRows[rowIndex], so 'scatterRows' must not be null. This does not
+// use or change 'numValues'.
+// If no filter and no hook and no nulls, do nothing since the
 // values are already in place. If no filter and nulls, scatter the
 // values so that there is a gap for the nulls.
 //
@@ -612,8 +614,8 @@ void scatterNonNulls(
 // are nulls, scatter the passing row numbers.
 //
 // 'numInput' is the number of new values to process. The first of these is in
-// values[numValues]. 'rowIndex' is the index of the corresponding value in
-// 'scatterRows'
+// values[numValues], or in values[0] if hook. 'rowIndex' is the index of the
+// corresponding value in 'scatterRows'
 template <
     typename T,
     bool filterOnly,
@@ -638,7 +640,7 @@ void processFixedWidthRun(
   constexpr bool hasHook = !std::is_same_v<THook, NoHook>;
   if (!hasFilter) {
     if (hasHook) {
-      hook.addValues(scatterRows + rowIndex, values, rows.size());
+      hook.addValues(scatterRows + rowIndex, values, numInput);
     } else if (scatter) {
       scatterNonNulls(rowIndex, numInput, numValues, scatterRows, values);
       numValues = scatterRows[rowIndex + numInput - 1] + 1;

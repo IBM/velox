@@ -105,6 +105,14 @@ std::unique_ptr<SeekableInputStream> CachedBufferedInput::enqueue(
   return stream;
 }
 
+uint64_t CachedBufferedInput::nextFetchSize() const {
+  uint64_t size{0};
+  for (const auto& request : requests_) {
+    size += request.size;
+  }
+  return size;
+}
+
 bool CachedBufferedInput::isBuffered(uint64_t /*offset*/, uint64_t /*length*/)
     const {
   // When preloaded, the entire file content is already in cache, so any

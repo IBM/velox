@@ -183,4 +183,26 @@ inline __device__ T inclusiveSum(T input, T* total, T* temp) {
   return sum + temp[threadIdx.x / kWarpThreads];
 }
 
+/// Replaces 'values[0, n)' by their exclusive prefix sum in one TB and
+/// returns the total. All threads of the TB must call this. 'temp' is as for
+/// exclusiveSum(). This is the second step of a grid-wide scan: the TBs of a
+/// first launch write one total each, a TB of a second launch scans the
+/// totals with this, and the consumers add the scanned total of their TB.
+template <typename T, int32_t kBlockSize>
+inline __device__ T exclusiveScanInPlace(T* values, int32_t n, T* temp) {
+  __shared__ T total;
+  T start{0};
+  for (int32_t first = 0; first < n; first += kBlockSize) {
+    const auto i = first + threadIdx.x;
+    const T value = i < n ? values[i] : 0;
+    const T sum = exclusiveSum<T, kBlockSize>(value, &total, temp);
+    if (i < n) {
+      values[i] = start + sum;
+    }
+    start += total;
+    __syncthreads();
+  }
+  return start;
+}
+
 } // namespace facebook::velox::wave

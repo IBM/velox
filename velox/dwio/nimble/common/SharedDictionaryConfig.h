@@ -37,6 +37,27 @@ struct SharedDictionaryConfig {
   bool useExternalAlphabet{false};
   /// Candidate encodings for alphabets stored in this file.
   std::vector<EncodingType> alphabetEncodings{};
+  /// Stripe scope only: an integer stream keeps the dictionary for its stripe
+  /// when the estimated distinct / non-null values of the stripe is at most
+  /// this. The stripe is evaluated once, over all of its values, and every
+  /// chunk follows the result. One chunk is too small to show repetition that
+  /// spans chunks: evaluating the opening chunk alone declines the dictionary
+  /// exactly where a shared alphabet pays, on values nearly unique within a
+  /// chunk that repeat across the stripe.
+  float integerEfficacyThreshold{0.7};
+  /// As integerEfficacyThreshold, for string and binary streams. An index
+  /// replaces far more bytes of a string than of an integer, so strings keep
+  /// the dictionary at a higher distinct fraction.
+  float stringEfficacyThreshold{0.8};
+  /// Compresses the stored alphabet with the writer's compression options.
+  ///
+  /// A shared alphabet replaces one copy per chunk, and those copies are
+  /// compressed. Storing the survivor uncompressed gives back more than the
+  /// copies cost, so sharing can enlarge a file whose duplicate alphabets it
+  /// removed. Alphabet encoding narrows to the encodings whose views
+  /// decompress, since a view that cannot is handed compressed bytes to read
+  /// entries from.
+  bool compressAlphabet{false};
 };
 
 /// Shared dictionary settings for one regular column value stream.

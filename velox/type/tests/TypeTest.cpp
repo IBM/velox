@@ -1321,6 +1321,32 @@ TEST(TypeTest, unknownArray) {
   ASSERT_EQ(0, unknownArray->elementType()->cppSizeInBytes());
 }
 
+TEST(TypeTest, containsUnknown) {
+  EXPECT_TRUE(UNKNOWN()->containsUnknown());
+  EXPECT_FALSE(BIGINT()->containsUnknown());
+
+  for (const auto& type : std::vector<TypePtr>{
+           MAP(UNKNOWN(), BIGINT()),
+           MAP(BIGINT(), UNKNOWN()),
+           ROW({{"a", BIGINT()}, {"b", UNKNOWN()}}),
+           FUNCTION({UNKNOWN()}, BIGINT()),
+           FUNCTION({BIGINT()}, UNKNOWN()),
+           ARRAY(ROW("a", MAP(BIGINT(), ARRAY(UNKNOWN()))))}) {
+    SCOPED_TRACE(type->toString());
+    EXPECT_TRUE(type->containsUnknown());
+  }
+
+  for (const auto& type : std::vector<TypePtr>{
+           ARRAY(BIGINT()),
+           MAP(BIGINT(), VARCHAR()),
+           ROW("a", BIGINT()),
+           FUNCTION({BIGINT()}, BIGINT()),
+           ARRAY(ROW("a", MAP(BIGINT(), ARRAY(VARCHAR()))))}) {
+    SCOPED_TRACE(type->toString());
+    EXPECT_FALSE(type->containsUnknown());
+  }
+}
+
 TEST(TypeTest, isVariadicType) {
   EXPECT_TRUE(isVariadicType<Variadic<int64_t>>::value);
   EXPECT_TRUE(isVariadicType<Variadic<Array<float>>>::value);

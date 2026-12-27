@@ -271,6 +271,17 @@ TEST(PaimonRoaringBitmapTest, or32) {
   }
 }
 
+// Arrays whose values do not increase, which Java never writes but which
+// deserialize as other arrays, OR as their sorted values do.
+TEST(PaimonRoaringBitmapTest, or32UnsortedArrays) {
+  using Kind = RoaringContainer::Kind;
+  EXPECT_EQ(
+      or32(
+          serializeRoaring32({{0, Kind::kArray, {5, 3, 3}}}),
+          serializeRoaring32({{0, Kind::kArray, {4}}})),
+      serializeRoaring32({{0, Kind::kArray, {3, 4, 5}}}));
+}
+
 // Containers of more than 4,096 values: Java ORs arrays into a bitmap and
 // keeps a bitmap ORed with anything a bitmap, and runOptimize then turns a
 // bitmap into runs if they take fewer bytes.
@@ -534,6 +545,83 @@ TEST(PaimonRoaringBitmapTest, serializeRoundTrip) {
             PaimonRoaringBitmap::deserialize(kType64, folly::unhexlify(bitmap))
                 ->serialize()),
         bitmap);
+  }
+}
+
+// serialize32() makes the containers that Java's RoaringBitmap.add makes of
+// ascending values, as runOptimize leaves them: arrays of up to 4,096 values,
+// bitmaps of more, and runs where they take fewer bytes.
+TEST(PaimonRoaringBitmapTest, serialize32) {
+  using Kind = RoaringContainer::Kind;
+  // Returns the values from 'begin' up to 'end' by 'step'.
+  const auto range = [](uint32_t begin, uint32_t end, uint32_t step) {
+    std::vector<uint32_t> values;
+    for (auto value = begin; value < end; value += step) {
+      values.push_back(value);
+    }
+    return values;
+  };
+  const auto lowBits = [](const std::vector<uint32_t>& values) {
+    std::vector<uint16_t> result;
+    result.reserve(values.size());
+    for (const auto value : values) {
+      result.push_back(static_cast<uint16_t>(value));
+    }
+    return result;
+  };
+  struct TestParam {
+    std::string testName;
+    std::vector<uint32_t> values;
+    std::vector<RoaringContainer> expected;
+
+    std::string debugString() const {
+      return testName;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"empty", {}, {}},
+      {"array", {0, 2, 10}, {{0, Kind::kArray, {0, 2, 10}}}},
+      // 5 values in 2 runs take 10 bytes as an array and as runs, and stay an
+      // array.
+      {"array tie", {0, 1, 2, 3, 10}, {{0, Kind::kArray, {0, 1, 2, 3, 10}}}},
+      {"contiguous values become runs",
+       {1, 2, 3, 4, 5},
+       {{0, Kind::kRun, {1, 4}}}},
+      {"arrays of 4,096 values or fewer",
+       range(0, 8'192, 2),
+       {{0, Kind::kArray, lowBits(range(0, 8'192, 2))}}},
+      {"arrays of more than 4,096 values",
+       range(0, 8'194, 2),
+       {{0, Kind::kBitmap, lowBits(range(0, 8'194, 2))}}},
+      {"a bitmap of one run",
+       range(0, 10'000, 1),
+       {{0, Kind::kRun, {0, 9'999}}}},
+      // Java orders the high 16 bits as unsigned values.
+      {"containers of the high bits",
+       {5, 65'539, 0xffff'ffff},
+       {{0, Kind::kArray, {5}},
+        {1, Kind::kArray, {3}},
+        {65'535, Kind::kArray, {65'535}}}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto bytes = PaimonRoaringBitmap::serialize32(testData.values);
+    EXPECT_EQ(
+        folly::hexlify(bytes),
+        folly::hexlify(serializeRoaring32(testData.expected)));
+    const auto bitmap = PaimonRoaringBitmap::deserialize(kType32, bytes);
+    EXPECT_EQ(bitmap->cardinality(), testData.values.size());
+    for (const auto value : testData.values) {
+      EXPECT_TRUE(bitmap->contains(value)) << value;
+    }
+    EXPECT_EQ(folly::hexlify(bitmap->serialize()), folly::hexlify(bytes));
+  }
+  for (const auto& values :
+       {std::vector<uint32_t>{2, 1}, std::vector<uint32_t>{1, 1}}) {
+    SCOPED_TRACE(folly::join(",", values));
+    VELOX_ASSERT_RUNTIME_THROW(
+        PaimonRoaringBitmap::serialize32(values),
+        "Values of a Roaring bitmap must ascend");
   }
 }
 

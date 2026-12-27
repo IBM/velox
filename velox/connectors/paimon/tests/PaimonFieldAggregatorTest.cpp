@@ -182,11 +182,134 @@ TEST_F(PaimonFieldAggregatorTest, pickFunctions) {
        "first_non_null_value",
        {set(2), add(0), add(3)},
        10},
+      {"min compares with the value of a set",
+       "min",
+       {add(0), set(3), add(2)},
+       20},
+      {"max compares with the value of a set",
+       "max",
+       {add(2), set(0), add(3)},
+       20},
+      {"a set of a null clears min", "min", {add(0), set(1), add(2)}, 30},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
     assertAggregate<int64_t>(
         testData.function, input, testData.steps, testData.expected);
+  }
+}
+
+// Inputs of other encodings, such as dictionaries, merge as their flat
+// equivalents.
+TEST_F(PaimonFieldAggregatorTest, dictionaryInputs) {
+  const auto strings = makeNullableFlatVector<std::string>(
+      {"apple", std::nullopt, "a string longer than inline", "b"});
+  const auto bigints =
+      makeNullableFlatVector<int64_t>({3, std::nullopt, 5, -2});
+  const auto arrays =
+      makeArrayVectorFromJson<int64_t>({"[1, 2]", "null", "[3]", "[2, 1]"});
+  struct TestParam {
+    std::string function;
+    VectorPtr input;
+
+    std::string debugString() const {
+      return function;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"last_value", strings},
+      {"last_non_null_value", strings},
+      {"first_non_null_value", bigints},
+      {"max", strings},
+      {"min", bigints},
+      {"sum", bigints},
+      {"listagg", strings},
+      {"collect", arrays},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    // Row i of the dictionary is row 3 - i of the flat input.
+    const auto dictionary =
+        wrapInDictionary(makeIndices({3, 2, 1, 0}), testData.input);
+    test::assertEqualVectors(
+        aggregate(
+            testData.function,
+            testData.input,
+            {add(3), add(1), add(2), add(0)}),
+        aggregate(
+            testData.function, dictionary, {add(0), add(2), add(1), add(3)}));
+  }
+}
+
+// Aggregators called directly, not through the merge stream, can get lazy
+// inputs. They merge as the loaded vectors do.
+TEST_F(PaimonFieldAggregatorTest, lazyInputs) {
+  const auto strings = makeNullableFlatVector<std::string>(
+      {"apple", std::nullopt, "a string longer than inline", "b"});
+  const auto bigints =
+      makeNullableFlatVector<int64_t>({3, std::nullopt, 5, -2});
+  const auto arrays =
+      makeArrayVectorFromJson<int64_t>({"[1, 2]", "null", "[3]", "[2, 1]"});
+  struct TestParam {
+    std::string function;
+    VectorPtr input;
+
+    std::string debugString() const {
+      return function;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"last_value", bigints},
+      {"last_value", strings},
+      {"last_non_null_value", arrays},
+      {"first_non_null_value", bigints},
+      {"max", strings},
+      {"min", bigints},
+      {"sum", bigints},
+      {"listagg", strings},
+      {"collect", arrays},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto lazy = std::make_shared<LazyVector>(
+        pool(),
+        testData.input->type(),
+        testData.input->size(),
+        std::make_unique<test::SimpleVectorLoader>(
+            [input = testData.input](RowSet /*rows*/) { return input; }));
+    const std::vector<Step> steps{add(3), add(1), add(2), add(0)};
+    test::assertEqualVectors(
+        aggregate(testData.function, testData.input, steps),
+        aggregate(testData.function, lazy, steps));
+  }
+}
+
+// The selective struct reader leaves the children of a ROW that a query does
+// not project null. Merged values leave those children null too.
+TEST_F(PaimonFieldAggregatorTest, unprojectedRowChildren) {
+  const auto rows = std::make_shared<RowVector>(
+      pool(),
+      ROW({"a", "b"}, BIGINT()),
+      nullptr,
+      3,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({1, 2, 3}), nullptr});
+  {
+    SCOPED_TRACE("last_value");
+    const auto result = aggregate("last_value", rows, {add(0), add(1)});
+    const auto* row = result->asChecked<RowVector>();
+    ASSERT_FALSE(row->isNullAt(0));
+    test::assertEqualVectors(makeFlatVector<int64_t>({2}), row->childAt(0));
+    EXPECT_EQ(row->childAt(1), nullptr);
+  }
+  {
+    SCOPED_TRACE("collect");
+    const auto arrays = makeArrayVector({0, 2}, rows);
+    const auto result = aggregate("collect", arrays, {add(0), add(1)});
+    const auto* elements =
+        result->asChecked<ArrayVector>()->elements()->asChecked<RowVector>();
+    test::assertEqualVectors(
+        makeFlatVector<int64_t>({1, 2, 3}), elements->childAt(0));
+    EXPECT_EQ(elements->childAt(1), nullptr);
   }
 }
 
@@ -2007,6 +2130,36 @@ TEST_F(PaimonFieldAggregatorTest, nestedPartialUpdate) {
   }
 }
 
+// A RowVector can have fewer children than its type, when a query does not
+// project the trailing fields. Those fields of the nested rows are null.
+TEST_F(PaimonFieldAggregatorTest, nestedPartialUpdateUnprojectedFields) {
+  auto aggregation = makeAggregation("nested_partial_update");
+  aggregation.nestedKey = {"k"};
+  const auto rows = std::make_shared<RowVector>(
+      pool(),
+      ROW({"k", "v"}, INTEGER()),
+      nullptr,
+      3,
+      std::vector<VectorPtr>{makeFlatVector<int32_t>({1, 2, 1})});
+  const auto input = makeArrayVector({0, 2}, rows);
+  const auto nullValues = [&](vector_size_t size) {
+    return makeNullableFlatVector<int32_t>(
+        std::vector<std::optional<int32_t>>(size));
+  };
+  test::assertEqualVectors(
+      makeArrayVector(
+          {0},
+          makeRowVector(
+              {"k", "v"}, {makeFlatVector<int32_t>({1, 2}), nullValues(2)})),
+      aggregate(aggregation, input, {set(0)}));
+  test::assertEqualVectors(
+      makeArrayVector(
+          {0},
+          makeRowVector(
+              {"k", "v"}, {makeFlatVector<int32_t>({1}), nullValues(1)})),
+      aggregate(aggregation, input, {add(1), add(1)}));
+}
+
 // rbm32 and rbm64 OR the bitmaps of a key with PaimonRoaringBitmap, which
 // PaimonRoaringBitmapTest tests. Expected bytes are Paimon Java 1.4.1's.
 TEST_F(PaimonFieldAggregatorTest, roaringBitmaps) {
@@ -2085,6 +2238,21 @@ TEST_F(PaimonFieldAggregatorTest, roaringBitmapNullsAndRetract) {
             "'fields.c.ignore-retract' is true",
             function));
   }
+}
+
+// An empty bitmap of 8 bytes, which a StringView holds inline, merges as other
+// bitmaps do, as the accumulator and as the input. ORing {0, 1, 2} with it
+// writes the bytes of {0, 1, 2} that Java writes.
+TEST_F(PaimonFieldAggregatorTest, roaringBitmapInlineValues) {
+  const auto bitmap =
+      folly::unhexlify("3a300000010000000000020010000000000001000200");
+  const auto input = makeFlatVector<std::string>(
+      {folly::unhexlify("3a30000000000000"), bitmap}, VARBINARY());
+  const auto expected = makeFlatVector<std::string>({bitmap}, VARBINARY());
+  test::assertEqualVectors(
+      expected, aggregate("rbm32", input, {add(0), add(1)}));
+  test::assertEqualVectors(
+      expected, aggregate("rbm32", input, {add(1), add(0)}));
 }
 
 // A bitmap that is not a bitmap fails with the error of the bitmap, and one

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/expression/SpecialFormRegistry.h"
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/Re2Functions.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/lib/UpperLower.h"
@@ -97,11 +98,10 @@ void registerStringFunctions(const std::string& prefix) {
   registerFunction<ContainsFunction, bool, Varchar, Varchar>(
       {prefix + "contains"});
   registerFunction<LocateFunction, int32_t, Varchar, Varchar, int32_t>(
-      {prefix + "locate"});
-  registerFunction<TrimSpaceFunction, Varchar, Varchar>(
-      {prefix + "trim", prefix + "btrim"});
-  registerFunction<TrimFunction, Varchar, Varchar, Varchar>(
-      {prefix + "trim", prefix + "btrim"});
+      prefixedNames(prefix, {"locate", "position"}));
+  const auto trimNames = prefixedNames(prefix, {"trim", "btrim"});
+  registerFunction<TrimSpaceFunction, Varchar, Varchar>(trimNames);
+  registerFunction<TrimFunction, Varchar, Varchar, Varchar>(trimNames);
   registerFunction<LTrimSpaceFunction, Varchar, Varchar>({prefix + "ltrim"});
   registerFunction<LTrimFunction, Varchar, Varchar, Varchar>(
       {prefix + "ltrim"});
@@ -118,7 +118,8 @@ void registerStringFunctions(const std::string& prefix) {
       {prefix + "replace"});
   registerFunction<FindInSetFunction, int32_t, Varchar, Varchar>(
       {prefix + "find_in_set"});
-  registerFunction<sparksql::ChrFunction, Varchar, int64_t>({prefix + "chr"});
+  registerFunction<sparksql::ChrFunction, Varchar, int64_t>(
+      prefixedNames(prefix, {"chr", "char"}));
   registerFunction<AsciiFunction, int32_t, Varchar>({prefix + "ascii"});
   registerFunction<sparksql::LPadFunction, Varchar, Varchar, int32_t, Varchar>(
       {prefix + "lpad"});
@@ -128,14 +129,15 @@ void registerStringFunctions(const std::string& prefix) {
       {prefix + "lpad"});
   registerFunction<sparksql::RPadFunction, Varchar, Varchar, int32_t>(
       {prefix + "rpad"});
+  const auto substringNames = prefixedNames(prefix, {"substring", "substr"});
   registerFunction<sparksql::SubstrFunction, Varchar, Varchar, int32_t>(
-      {prefix + "substring"});
+      substringNames);
   registerFunction<
       sparksql::SubstrFunction,
       Varchar,
       Varchar,
       int32_t,
-      int32_t>({prefix + "substring"});
+      int32_t>(substringNames);
   registerFunction<
       sparksql::OverlayVarcharFunction,
       Varchar,
@@ -171,7 +173,10 @@ void registerStringFunctions(const std::string& prefix) {
   exec::registerStatefulVectorFunction(
       prefix + "instr", instrSignatures(), makeInstr);
   exec::registerStatefulVectorFunction(
-      prefix + "length", lengthSignatures(), makeLength);
+      prefixedNames(
+          prefix, {"length", "char_length", "character_length", "len"}),
+      lengthSignatures(),
+      makeLength);
   registerFunction<SubstringIndexFunction, Varchar, Varchar, Varchar, int32_t>(
       {prefix + "substring_index"});
   registerFunction<Empty2NullFunction, Varchar, Varchar>(
@@ -218,17 +223,19 @@ void registerStringFunctions(const std::string& prefix) {
   using SparkUpperFunction = UpperLowerTemplateFunction<
       /*isLower=*/false,
       /*turkishCasing=*/true,
-      /*greekFinalSigma=*/true>;
+      /*greekFinalSigma=*/true,
+      /*fullCaseMapping=*/true>;
   using SparkLowerFunction = UpperLowerTemplateFunction<
       /*isLower=*/true,
       /*turkishCasing=*/true,
-      /*greekFinalSigma=*/true>;
+      /*greekFinalSigma=*/true,
+      /*fullCaseMapping=*/false>;
   exec::registerVectorFunction(
-      prefix + "upper",
+      prefixedNames(prefix, {"upper", "ucase"}),
       SparkUpperFunction::signatures(),
       std::make_unique<SparkUpperFunction>());
   exec::registerVectorFunction(
-      prefix + "lower",
+      prefixedNames(prefix, {"lower", "lcase"}),
       SparkLowerFunction::signatures(),
       std::make_unique<SparkLowerFunction>());
   registerFunction<ReadSidePaddingFunction, Varchar, Varchar, int32_t>(

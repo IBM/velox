@@ -506,6 +506,9 @@ auto withDecompressStats(io::IoCounter* counter, F&& func)
 struct DecodingStats {
   io::IoCounter decompressCPUTimeNanos;
   io::IoCounter decodeCPUTimeNanos;
+  /// Bytes the decoder copied to join input that its stream returned split
+  /// across runs, e.g. a chunk spanning two IOBuf segments.
+  io::IoCounter inputCopyBytes;
 
   /// Merges stats from another DecodingStats instance.
   void merge(const DecodingStats& other);

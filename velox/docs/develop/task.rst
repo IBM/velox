@@ -158,46 +158,8 @@ build-side rows with no match after all probe rows have been processed.
 Exchange Clients
 ----------------
 
-Exchange operator is designed to fetch a single partition of data from multiple
-remote workers. The exact mechanism of how to fetch the data is not included in
-the Velox library and expected to be provided by the application. The
-application implements an ExchangeSource and an ExchangeSource::Factory. The
-factory takes a string identifying the remote worker, a partition number, an
-instance of the ExchangeQueue and returns an instance of ExchangeSource that
-can fetch partition data from the remote workers and put that data into the
-provided queue.
-
-ExchangeClient is responsible for creating ExchangeSources and maintaining the
-queue of incoming data. Multiple Exchange operators are pulling data from a
-shared ExchangeClient, each operator receiving some subset of the data.
-
-A single Exchange operator (with driverId == 0) is responsible for fetching
-splits from the Task and initializing the shared ExchangeClient using task ID
-information found in the splits.
-
-Task is responsible for creating and storing shared ExchangeClient instances,
-one per ExchangeNode. Task is passing the reference to the shared
-ExchangeClient for the corresponding ExchangeNode when creating Exchange
-operators.
-
-The following diagram shows the first Exchange operator (driverId == 0) fetching
-splits from the Task and initializing ExchangeClient, then all Exchange
-operators fetching data from the shared ExchangeClient. For each split,
-ExchangeClient creates an ExchangeSource which pulls data for a single
-partition (#15 in the diagram) from a single upstream task. All ExchangeSources
-pull data for the same partition, but from different upstream tasks. The queue
-in ExchangeClient is used to accumulate the data for partition #15 from all the
-upstream tasks and distribute it among multiple Exchange operators allowing for
-parallel processing.
-
-.. image:: images/task-exchange.png
-    :width: 400
-    :align: center
-
-MergeExchange operator is similar to Exchange operator, but it receives sorted
-data from multiple workers and must merge the data to preserve sortedness. This
-operator must run single-threaded and therefore doesn’t require any shared
-state to be maintained in the task.
+Exchange operators running in parallel pull data from a shared exchange client,
+which Task creates and stores, one per ExchangeNode. See :doc:`exchange`.
 
 Local Exchange Queues
 ----------------------

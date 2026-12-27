@@ -16,6 +16,7 @@
 
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <limits>
@@ -25,10 +26,15 @@
 
 #include "folly/CancellationToken.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/caching/FileIds.h"
+#include "velox/common/caching/ScanTracker.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/tests/TestUtils.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/common/DirectBufferedInput.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
@@ -40,6 +46,7 @@
 
 #include <fmt/core.h>
 #include <fmt/ranges.h> // IWYU pragma: keep
+#include <algorithm>
 
 using namespace facebook::nimble;
 using namespace facebook;
@@ -50,6 +57,17 @@ enum class CreationMode { kDirect, kCached };
 
 int32_t sharedDictionaryValue(velox::vector_size_t row) {
   return row % 2 == 0 ? 0 : std::numeric_limits<int32_t>::max();
+}
+
+// Reads all bytes of 'stream'.
+std::string readAll(velox::dwio::common::SeekableInputStream& stream) {
+  std::string bytes;
+  const void* data{nullptr};
+  int32_t size{0};
+  while (stream.Next(&data, &size)) {
+    bytes.append(static_cast<const char*>(data), size);
+  }
+  return bytes;
 }
 
 // Keeps the cancellation token of the last read, so a test can check which
@@ -512,6 +530,288 @@ TEST_P(ReaderBaseTest, equivalentAcrossModes) {
       direct->tablet().tabletRowCount(), fromCache->tablet().tabletRowCount());
 }
 
+// With fileColumnNamesReadAsLowerCase, the file fields read under lowercase
+// names at every nesting level, as in the DWRF reader. Map keys are data and
+// keep their case.
+TEST_P(ReaderBaseTest, fileColumnNamesReadAsLowerCase) {
+  const auto mapValue = velox::ROW("MapValue", velox::BIGINT());
+  const auto fileType = velox::ROW({
+      {"Id", velox::BIGINT()},
+      {"Nested", velox::ROW({"InnerA", "innerB"}, velox::BIGINT())},
+      {"Items", velox::ARRAY(velox::ROW("ElementField", velox::BIGINT()))},
+      {"Props", velox::MAP(velox::VARCHAR(), mapValue)},
+  });
+  velox::test::VectorMaker vectorMaker(pool_.get());
+  const auto bigints = [&]() {
+    return vectorMaker.flatVector<int64_t>({0, 1});
+  };
+  const auto data = vectorMaker.rowVector(
+      fileType->names(),
+      {bigints(),
+       vectorMaker.rowVector({"InnerA", "innerB"}, {bigints(), bigints()}),
+       vectorMaker.arrayVector(
+           {0, 1}, vectorMaker.rowVector({"ElementField"}, {bigints()})),
+       vectorMaker.mapVector(
+           {0, 1},
+           vectorMaker.flatVector<velox::StringView>({"KeyA", "KeyB"}),
+           vectorMaker.rowVector({"MapValue"}, {bigints()}))});
+  std::string file;
+  auto writer = std::make_unique<Writer>(
+      fileType,
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *pool_,
+      WriterOptions{});
+  writer->write(data);
+  writer->close();
+
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setFileColumnNamesReadAsLowerCase(true);
+  const auto expectedType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"nested", velox::ROW({"innera", "innerb"}, velox::BIGINT())},
+      {"items", velox::ARRAY(velox::ROW("elementfield", velox::BIGINT()))},
+      {"props",
+       velox::MAP(velox::VARCHAR(), velox::ROW("mapvalue", velox::BIGINT()))},
+  });
+  EXPECT_EQ(
+      createReaderBase(file, readerOpts)->fileSchema()->toString(),
+      expectedType->toString());
+
+  // Without the option the names stay as written, also when a lowercase read
+  // used the cached tablet first.
+  EXPECT_EQ(
+      createReaderBase(file, makeReaderOptions())->fileSchema()->toString(),
+      fileType->toString());
+}
+
+// In field-ID mode, the file fields take the names of the table fields with
+// their field IDs, below every kind of Nimble node. A file field that no table
+// field has takes a name that no table field has. A file without field IDs
+// under the key is renamed by position, as in position mode.
+TEST_P(ReaderBaseTest, fieldIdColumnNames) {
+  constexpr velox::vector_size_t kSize{2};
+  const auto value = velox::ROW("q", velox::BIGINT());
+  const auto fileType = velox::ROW({
+      {"a", velox::BIGINT()},
+      {"s", velox::ROW({"x", "y"}, velox::BIGINT())},
+      {"l", velox::ARRAY(velox::ROW("p", velox::BIGINT()))},
+      // Dictionary and sliding window arrays only take scalar elements.
+      {"dl", velox::ARRAY(velox::BIGINT())},
+      {"sl", velox::ARRAY(velox::BIGINT())},
+      {"m", velox::MAP(velox::BIGINT(), value)},
+      {"fm", velox::MAP(velox::BIGINT(), value)},
+      {"dm", velox::MAP(velox::BIGINT(), value)},
+  });
+  velox::test::VectorMaker vectorMaker(pool_.get());
+  const auto bigints = [&]() {
+    return vectorMaker.flatVector<int64_t>(kSize, [](auto row) { return row; });
+  };
+  const auto map = [&]() {
+    return vectorMaker.mapVector(
+        {0, 1}, bigints(), vectorMaker.rowVector({"q"}, {bigints()}));
+  };
+  const auto data = vectorMaker.rowVector(
+      fileType->names(),
+      {bigints(),
+       vectorMaker.rowVector({"x", "y"}, {bigints(), bigints()}),
+       vectorMaker.arrayVector(
+           {0, 1}, vectorMaker.rowVector({"p"}, {bigints()})),
+       vectorMaker.arrayVector<int64_t>({{0}, {1}}),
+       vectorMaker.arrayVector<int64_t>({{0}, {1}}),
+       map(),
+       map(),
+       map()});
+
+  WriterOptions writerOptions;
+  writerOptions.dictionaryArrayColumns = {"dl"};
+  writerOptions.slidingWindowArrayColumns = {"sl"};
+  writerOptions.flatMapColumns = {{"fm", {}}};
+  writerOptions.deduplicatedMapColumns = {"dm"};
+  // Stamps field ID 100 + node ID on every node but the root.
+  const auto maxNodeId =
+      velox::dwio::common::TypeWithId::create(fileType)->maxId();
+  for (uint32_t nodeId = 1; nodeId <= maxNodeId; ++nodeId) {
+    writerOptions.schemaAttributes[nodeId] = {
+        {"paimon.id", std::to_string(100 + nodeId)}};
+  }
+  std::string file;
+  auto writer = std::make_unique<Writer>(
+      fileType,
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *pool_,
+      std::move(writerOptions));
+  writer->write(data);
+  writer->close();
+
+  // Renames every field, reorders and adds a field in the middle of s, and
+  // drops a.
+  const auto tableElement = velox::ROW("p2", velox::BIGINT());
+  const auto tableValue = velox::ROW("q2", velox::BIGINT());
+  const auto tableType = velox::ROW({
+      {"s2", velox::ROW({"y2", "w", "x2"}, velox::BIGINT())},
+      {"l2", velox::ARRAY(tableElement)},
+      {"dl2", velox::ARRAY(velox::BIGINT())},
+      {"sl2", velox::ARRAY(velox::BIGINT())},
+      {"m2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"fm2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"dm2", velox::MAP(velox::BIGINT(), tableValue)},
+  });
+  const std::vector<velox::dwio::common::FieldId> fieldIds{
+      {102, {{104, {}}, {200, {}}, {103, {}}}},
+      {105, {{106, {{107, {}}}}}},
+      {108, {{109, {}}}},
+      {110, {{111, {}}}},
+      {112, {{113, {}}, {114, {{115, {}}}}}},
+      {116, {{117, {}}, {118, {{119, {}}}}}},
+      {120, {{121, {}}, {122, {{123, {}}}}}},
+  };
+  const auto expectedType = velox::ROW({
+      {"$unmatched_1", velox::BIGINT()},
+      {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      {"l2", velox::ARRAY(tableElement)},
+      {"dl2", velox::ARRAY(velox::BIGINT())},
+      {"sl2", velox::ARRAY(velox::BIGINT())},
+      {"m2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"fm2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"dm2", velox::MAP(velox::BIGINT(), tableValue)},
+  });
+
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  readerOpts.setFileSchema(tableType);
+  readerOpts.setFieldIds(fieldIds);
+  readerOpts.setFieldIdAttributeKey("paimon.id");
+  const auto reader = createReaderBase(file, readerOpts);
+  const auto& nimbleColumns = reader->nimbleSchema()->asRow();
+  EXPECT_EQ(nimbleColumns.childAt(3)->kind(), Kind::ArrayWithOffsets);
+  EXPECT_EQ(nimbleColumns.childAt(4)->kind(), Kind::SlidingWindowArray);
+  EXPECT_EQ(nimbleColumns.childAt(6)->kind(), Kind::FlatMap);
+  EXPECT_EQ(nimbleColumns.childAt(7)->kind(), Kind::MapWithOffsets);
+  EXPECT_EQ(reader->fileSchema()->toString(), expectedType->toString());
+
+  // The file has no field IDs under iceberg.id.
+  readerOpts.setFieldIdAttributeKey("iceberg.id");
+  auto positionOpts = makeReaderOptions();
+  positionOpts.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kPosition);
+  positionOpts.setFileSchema(tableType);
+  EXPECT_EQ(
+      createReaderBase(file, readerOpts)->fileSchema()->toString(),
+      createReaderBase(file, positionOpts)->fileSchema()->toString());
+}
+
+// With required field IDs, every field of a ROW that the reader matches by
+// field ID must have one, and each table ROW must have a field ID per field.
+// Array elements and map keys and values need none, and neither do the fields
+// of a column that no table column matches.
+TEST_P(ReaderBaseTest, requireFieldIds) {
+  constexpr velox::vector_size_t kSize{2};
+  const auto fileType = velox::ROW({
+      {"a", velox::BIGINT()},
+      {"s", velox::ROW({"x", "y"}, velox::BIGINT())},
+      {"l", velox::ARRAY(velox::ROW("p", velox::BIGINT()))},
+      {"m", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+  });
+  velox::test::VectorMaker vectorMaker(pool_.get());
+  const auto bigints = [&]() {
+    return vectorMaker.flatVector<int64_t>(kSize, [](auto row) { return row; });
+  };
+  const auto data = vectorMaker.rowVector(
+      fileType->names(),
+      {bigints(),
+       vectorMaker.rowVector({"x", "y"}, {bigints(), bigints()}),
+       vectorMaker.arrayVector(
+           {0, 1}, vectorMaker.rowVector({"p"}, {bigints()})),
+       vectorMaker.mapVector({0, 1}, bigints(), bigints())});
+  WriterOptions writerOptions;
+  // Stamps field ID 100 + node ID on every node but s.y (node 4), the elements
+  // of l (node 6), and the keys and values of m (nodes 9 and 10).
+  for (const uint32_t nodeId : {1, 2, 3, 5, 7, 8}) {
+    writerOptions.schemaAttributes[nodeId] = {
+        {"paimon.id", std::to_string(100 + nodeId)}};
+  }
+  std::string file;
+  auto writer = std::make_unique<Writer>(
+      fileType,
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *pool_,
+      std::move(writerOptions));
+  writer->write(data);
+  writer->close();
+
+  const auto tableType = velox::ROW({
+      {"a2", velox::BIGINT()},
+      {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+      {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+  });
+  const std::vector<velox::dwio::common::FieldId> fieldIds{
+      {101, {}},
+      {102, {{103, {}}, {104, {}}}},
+      {105, {{106, {{107, {}}}}}},
+      {108, {{109, {}}, {110, {}}}},
+  };
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  readerOpts.setFileSchema(tableType);
+  readerOpts.setFieldIds(fieldIds);
+  readerOpts.setFieldIdAttributeKey("paimon.id");
+  readerOpts.setRequireFieldIds(true);
+  VELOX_ASSERT_USER_THROW(
+      createReaderBase(file, readerOpts),
+      "File column must have a field ID in field-ID column mapping mode: "
+      "y in <InMemoryReadFile>");
+
+  {
+    // The table drops s.
+    auto options = readerOpts;
+    options.setFileSchema(
+        velox::ROW({
+            {"a2", velox::BIGINT()},
+            {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+            {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+        }));
+    options.setFieldIds({fieldIds[0], fieldIds[2], fieldIds[3]});
+    EXPECT_EQ(
+        createReaderBase(file, options)->fileSchema()->toString(),
+        velox::ROW(
+            {
+                {"a2", velox::BIGINT()},
+                {"$unmatched_2", velox::ROW({"x", "y"}, velox::BIGINT())},
+                {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+                {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+            })
+            ->toString());
+  }
+  {
+    // The file has no field IDs under the default key, iceberg.id, so by
+    // default the reader renames its columns by position.
+    auto options = readerOpts;
+    options.setFieldIdAttributeKey("");
+    VELOX_ASSERT_USER_THROW(
+        createReaderBase(file, options),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "a in <InMemoryReadFile>");
+    options.setRequireFieldIds(false);
+    EXPECT_EQ(
+        createReaderBase(file, options)->fileSchema()->toString(),
+        tableType->toString());
+  }
+  {
+    // s2 has no field ID for y2.
+    auto missingFieldIds = fieldIds;
+    missingFieldIds[1].children.pop_back();
+    auto options = readerOpts;
+    options.setFieldIds(missingFieldIds);
+    VELOX_ASSERT_USER_THROW(
+        createReaderBase(file, options),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: <InMemoryReadFile>");
+  }
+}
+
 TEST_P(ReaderBaseTest, fileColumnStatistics) {
   const auto reader = createReaderBase(writeStatsTestFile(
       /*enableVectorizedStats=*/true, /*hybridFlatMap=*/false));
@@ -601,7 +901,7 @@ TEST_P(ReaderBaseTest, fileStatsAbsent) {
 
 TEST_P(ReaderBaseTest, locateStreams) {
   auto reader = createReaderBase();
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(0);
 
   const auto numStreams = reader->nimbleSchema()->asRow().childrenCount() + 1;
@@ -656,7 +956,7 @@ TEST_P(ReaderBaseTest, locateStreams) {
 TEST_P(ReaderBaseTest, fileDictionaryAlphabetLoader) {
   const auto fileData = writeSharedDictionaryFile(SharedDictionaryScope::File);
   auto reader = createReaderBase(fileData);
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(0);
 
   const auto& row = reader->nimbleSchema()->asRow();
@@ -688,7 +988,7 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   const auto fileData =
       writeSharedDictionaryFile(SharedDictionaryScope::Stripe);
   auto reader = createReaderBase(fileData);
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   streams.setStripe(0);
 
   const auto& row = reader->nimbleSchema()->asRow();
@@ -700,10 +1000,9 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   const auto stripeDictionaryStreamId =
       reader->tablet().stripeDictionaryStreamId(sharedStreamId);
   ASSERT_TRUE(stripeDictionaryStreamId.has_value());
-  ASSERT_TRUE(streams.hasStream(
-      static_cast<int32_t>(stripeDictionaryStreamId.value())));
+  ASSERT_TRUE(streams.hasStream(stripeDictionaryStreamId.value()));
 
-  auto valueInput = streams.enqueue(sharedStreamId);
+  auto valueInput = streams.enqueue(sharedStreamId, /*lazyColumnIo=*/false);
   ASSERT_NE(valueInput, nullptr);
   streams.load();
 
@@ -720,6 +1019,47 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
 
   auto plainLoader = streams.dictionaryAlphabetLoader(plainStreamId);
   EXPECT_FALSE(plainLoader);
+}
+
+TEST_P(ReaderBaseTest, prefetchedStripeDictionaryAlphabetLoader) {
+  const auto fileData =
+      writeSharedDictionaryFile(SharedDictionaryScope::Stripe);
+  // Keep the file out of memory so the check below sees any fallback read.
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setFilePreloadThreshold(0);
+  auto reader = createReaderBase(fileData, readerOpts);
+  const auto sharedStreamId = sharedDictionaryStreamId(*reader);
+  ASSERT_TRUE(
+      reader->tablet().stripeDictionaryStreamId(sharedStreamId).has_value());
+
+  const std::vector<uint32_t> streamIds{sharedStreamId};
+  std::weak_ptr<PrefetchedStripe> weakPrefetchedStripe;
+  DictionaryAlphabetLoader loader;
+  {
+    auto prefetchedStripe = PrefetchedStripe::load(
+        reader, reader->tablet().stripeIdentifier(0), streamIds);
+    weakPrefetchedStripe = prefetchedStripe;
+    FileStripeStreams streams(reader);
+    streams.setStripe(0);
+    streams.setPrefetchedStripe(std::move(prefetchedStripe));
+    auto valueInput = streams.enqueue(sharedStreamId, /*lazyColumnIo=*/false);
+    ASSERT_NE(valueInput, nullptr);
+    // The value and dictionary streams came from the prefetched stripe.
+    EXPECT_EQ(reader->input().nextFetchSize(), 0);
+    streams.load();
+    loader = streams.dictionaryAlphabetLoader(sharedStreamId);
+    ASSERT_TRUE(loader);
+  }
+  // The dictionary bytes were copied, so the pending alphabet loader does not
+  // keep the prefetched stripe alive.
+  EXPECT_TRUE(weakPrefetchedStripe.expired());
+  const auto alphabet = loader();
+  ASSERT_NE(alphabet, nullptr);
+  EXPECT_EQ(alphabet->entryCount(), 2);
+  EXPECT_EQ(alphabet->physicalValueAt<int32_t>(0), 0);
+  EXPECT_EQ(
+      alphabet->physicalValueAt<int32_t>(1),
+      std::numeric_limits<int32_t>::max());
 }
 
 INSTANTIATE_TEST_CASE_P(
@@ -756,7 +1096,11 @@ class StripeStreamsMultiStripeTest
     fileData_ = writeMultiStripeFile();
   }
 
-  std::string writeMultiStripeFile() {
+  // Writes 3 stripes of 'rowsPerStripe' rows. With 'scrambleValues', column
+  // 'a' holds hashed values that do not encode compactly, for long streams.
+  std::string writeMultiStripeFile(
+      velox::vector_size_t rowsPerStripe = 100,
+      bool scrambleValues = false) {
     std::string file;
     velox::test::VectorMaker vectorMaker(pool_.get());
 
@@ -775,15 +1119,22 @@ class StripeStreamsMultiStripeTest
         std::move(writerOptions));
 
     for (int stripe = 0; stripe < 3; ++stripe) {
-      const auto offset = stripe * 100;
+      const int64_t offset = stripe * rowsPerStripe;
       auto vector = vectorMaker.rowVector(
           {"a", "b"},
           {vectorMaker.flatVector<int64_t>(
-               100, [offset](auto i) { return offset + i; }),
-           vectorMaker.flatVector<velox::StringView>(100, [offset](auto i) {
-             return velox::StringView::makeInline(
-                 "v" + std::to_string(offset + i));
-           })});
+               rowsPerStripe,
+               [offset, scrambleValues](auto i) -> int64_t {
+                 return scrambleValues ? static_cast<int64_t>(
+                                             static_cast<uint64_t>(offset + i) *
+                                             0x9E3779B97F4A7C15ULL)
+                                       : offset + i;
+               }),
+           vectorMaker.flatVector<velox::StringView>(
+               rowsPerStripe, [offset](auto i) {
+                 return velox::StringView::makeInline(
+                     "v" + std::to_string(offset + i));
+               })});
       writer->write(vector);
     }
     writer->close();
@@ -799,6 +1150,68 @@ class StripeStreamsMultiStripeTest
     opts.setMetadataIoStats(metadataIoStats_);
     opts.setIndexIoStats(indexIoStats_);
     return opts;
+  }
+
+  // Reader options that keep the file out of memory, as production readers of
+  // large files do. A preloaded file is served from memory, which would hide
+  // whether a stream came from a PrefetchedStripe.
+  velox::dwio::common::ReaderOptions makeReaderOptionsNoPreload() {
+    auto opts = makeReaderOptions();
+    opts.setFilePreloadThreshold(0);
+    return opts;
+  }
+
+  // Returns a BufferedInput over 'file', or a DirectBufferedInput with
+  // 'loadQuantum', which reads a stream's bytes on its first Next().
+  std::unique_ptr<velox::dwio::common::BufferedInput> makeInput(
+      std::shared_ptr<velox::ReadFile> file,
+      bool directInput,
+      int32_t loadQuantum = velox::io::ReaderOptions::kDefaultLoadQuantum) {
+    if (!directInput) {
+      return std::make_unique<velox::dwio::common::BufferedInput>(
+          std::move(file), velox::FileIoContext{.pool = pool_.get()});
+    }
+    auto& ids = velox::fileIds();
+    velox::io::ReaderOptions ioOptions(pool_.get());
+    ioOptions.setDataIoStats(dataIoStats_);
+    ioOptions.setMetadataIoStats(metadataIoStats_);
+    ioOptions.setLoadQuantum(loadQuantum);
+    return std::make_unique<velox::dwio::common::DirectBufferedInput>(
+        std::move(file),
+        velox::dwio::common::MetricsLog::voidLog(),
+        velox::StringIdLease(ids, "prefetchTestFile"),
+        std::make_shared<velox::cache::ScanTracker>(
+            "prefetchTestTracker", nullptr, 256 << 10),
+        velox::StringIdLease(ids, "prefetchTestGroup"),
+        dataIoStats_,
+        nullptr,
+        /*executor=*/nullptr,
+        ioOptions,
+        velox::FileIoContext{.pool = pool_.get()});
+  }
+
+  // Reads 'streamIds' of 'stripe' the usual way, through a reader of its own.
+  std::vector<std::string> readStreamsOnDemand(
+      uint32_t stripe,
+      const std::vector<uint32_t>& streamIds) {
+    auto reader = ReaderBase::create(
+        makeInput(
+            std::make_shared<velox::InMemoryReadFile>(fileData_),
+            /*directInput=*/false),
+        makeReaderOptionsNoPreload());
+    FileStripeStreams streams(reader);
+    streams.setStripe(stripe);
+    std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>>
+        inputs;
+    for (const auto streamId : streamIds) {
+      inputs.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
+    }
+    streams.load();
+    std::vector<std::string> bytes;
+    for (auto& streamInput : inputs) {
+      bytes.push_back(readAll(*streamInput));
+    }
+    return bytes;
   }
 
   std::shared_ptr<velox::memory::MemoryPool> pool_;
@@ -824,7 +1237,7 @@ TEST_P(StripeStreamsMultiStripeTest, locateStreams) {
   const auto layout = FileLayout::create(readFile, pool_.get());
   ASSERT_EQ(layout.stripesInfo.size(), 3);
 
-  StripeStreams streams(reader);
+  FileStripeStreams streams(reader);
   std::vector<uint32_t> streamIds = {1, 2};
 
   for (uint32_t stripe = 0; stripe < 3; ++stripe) {
@@ -890,7 +1303,7 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
           reader->input().getInputStream()->fileIoContext().ioStats, nullptr);
     }
 
-    StripeStreams streams(reader);
+    FileStripeStreams streams(reader);
     const auto numStreams = reader->nimbleSchema()->asRow().childrenCount() + 1;
     for (uint32_t stripe = 0; stripe < kStripeCount; ++stripe) {
       streams.setStripe(stripe);
@@ -898,7 +1311,7 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
           enqueued;
       for (uint32_t streamId = 0; streamId < numStreams; ++streamId) {
         if (streams.hasStream(streamId)) {
-          enqueued.push_back(streams.enqueue(streamId));
+          enqueued.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
         }
       }
       streams.load();
@@ -909,6 +1322,187 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
 
   EXPECT_EQ(preadsReadingAllStripes(fileData_.size() + 1), 1);
   EXPECT_GE(preadsReadingAllStripes(0), kStripeCount);
+}
+
+TEST_P(StripeStreamsMultiStripeTest, enqueuedStreamIdsSkipLazyStreams) {
+  auto input = std::make_unique<velox::dwio::common::BufferedInput>(
+      std::make_shared<velox::InMemoryReadFile>(fileData_),
+      velox::FileIoContext{.pool = pool_.get()});
+  auto reader =
+      ReaderBase::create(std::move(input), makeReaderOptionsNoPreload());
+  FileStripeStreams streams(reader);
+
+  streams.setStripe(0);
+  streams.createLazyInput();
+  auto eagerInput = streams.enqueue(1, /*lazyColumnIo=*/false);
+  auto lazyInput = streams.enqueue(2, /*lazyColumnIo=*/true);
+  EXPECT_THAT(streams.enqueuedStreamIds(), testing::ElementsAre(1));
+
+  streams.setStripe(1);
+  EXPECT_THAT(streams.enqueuedStreamIds(), testing::IsEmpty());
+}
+
+TEST_P(
+    StripeStreamsMultiStripeTest,
+    prefetchedStripeServesStreamsWithoutReads) {
+  constexpr uint32_t kStripe{1};
+  const std::vector<uint32_t> streamIds{1, 2};
+  // Read the expected bytes through a separate reader, so the reader under
+  // test has nothing buffered that a fallback enqueue could reuse.
+  const auto expected = readStreamsOnDemand(kStripe, streamIds);
+
+  for (const bool directInput : {false, true}) {
+    SCOPED_TRACE(fmt::format("directInput={}", directInput));
+    auto countingFile =
+        std::make_shared<velox::tests::utils::CountingReadFile>(fileData_);
+    auto reader = ReaderBase::create(
+        makeInput(countingFile, directInput), makeReaderOptionsNoPreload());
+
+    auto prefetchedStripe = PrefetchedStripe::load(
+        reader, reader->tablet().stripeIdentifier(kStripe), streamIds);
+    const std::weak_ptr<PrefetchedStripe> weakPrefetchedStripe =
+        prefetchedStripe;
+    const auto numReadsAfterPrefetch = countingFile->numReads();
+    FileStripeStreams streams(reader);
+    streams.setStripe(kStripe);
+    streams.setPrefetchedStripe(std::move(prefetchedStripe));
+    std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>>
+        inputs;
+    for (const auto streamId : streamIds) {
+      inputs.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
+    }
+    // Nothing fell back to the reader's input.
+    EXPECT_EQ(reader->input().nextFetchSize(), 0);
+    streams.load();
+
+    // The streams keep the prefetched stripe alive after StripeStreams drops
+    // it.
+    streams.setStripe(kStripe + 1);
+    EXPECT_FALSE(weakPrefetchedStripe.expired());
+    std::vector<std::string> actual;
+    for (auto& streamInput : inputs) {
+      actual.push_back(readAll(*streamInput));
+    }
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(countingFile->numReads(), numReadsAfterPrefetch);
+    inputs.clear();
+    EXPECT_TRUE(weakPrefetchedStripe.expired());
+  }
+}
+
+TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeLongStreamsSmallQuantum) {
+  constexpr uint32_t kStripe{1};
+  // DirectBufferedInput reads ahead only the first load quantum of a stream
+  // it loads alone or last in a coalesced read; the rest is read on demand.
+  // Streams and the quantum are above DirectBufferedInput::kTinySize, which
+  // takes a different buffer path.
+  constexpr int32_t kLoadQuantum{4 << 10};
+  fileData_ =
+      writeMultiStripeFile(/*rowsPerStripe=*/2'000, /*scrambleValues=*/true);
+  const std::vector<uint32_t> streamIds{1, 2};
+  const auto expected = readStreamsOnDemand(kStripe, streamIds);
+  ASSERT_TRUE(
+      std::any_of(
+          expected.begin(), expected.end(), [](const std::string& bytes) {
+            return bytes.size() > kLoadQuantum;
+          }));
+
+  auto reader = ReaderBase::create(
+      makeInput(
+          std::make_shared<velox::InMemoryReadFile>(fileData_),
+          /*directInput=*/true,
+          kLoadQuantum),
+      makeReaderOptionsNoPreload());
+  FileStripeStreams streams(reader);
+  streams.setStripe(kStripe);
+  streams.setPrefetchedStripe(
+      PrefetchedStripe::load(
+          reader, reader->tablet().stripeIdentifier(kStripe), streamIds));
+  std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>> inputs;
+  for (const auto streamId : streamIds) {
+    inputs.push_back(streams.enqueue(streamId, /*lazyColumnIo=*/false));
+  }
+  EXPECT_EQ(reader->input().nextFetchSize(), 0);
+  streams.load();
+
+  std::vector<std::string> actual;
+  for (auto& streamInput : inputs) {
+    actual.push_back(readAll(*streamInput));
+  }
+  EXPECT_EQ(actual, expected);
+}
+
+TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeMissingStreamFallsBack) {
+  constexpr uint32_t kStripe{1};
+  const auto expected = readStreamsOnDemand(kStripe, {1, 2});
+  auto reader = ReaderBase::create(
+      makeInput(
+          std::make_shared<velox::InMemoryReadFile>(fileData_),
+          /*directInput=*/false),
+      makeReaderOptionsNoPreload());
+
+  FileStripeStreams streams(reader);
+  streams.setStripe(kStripe);
+  streams.setPrefetchedStripe(
+      PrefetchedStripe::load(
+          reader,
+          reader->tablet().stripeIdentifier(kStripe),
+          std::vector<uint32_t>{1}));
+  auto prefetchedInput = streams.enqueue(1, /*lazyColumnIo=*/false);
+  EXPECT_EQ(reader->input().nextFetchSize(), 0);
+  auto fallbackInput = streams.enqueue(2, /*lazyColumnIo=*/false);
+  EXPECT_GT(reader->input().nextFetchSize(), 0);
+  streams.load();
+
+  EXPECT_EQ(readAll(*prefetchedInput), expected[0]);
+  EXPECT_EQ(readAll(*fallbackInput), expected[1]);
+}
+
+TEST_P(StripeStreamsMultiStripeTest, setPrefetchedStripeChecks) {
+  auto reader = ReaderBase::create(
+      makeInput(
+          std::make_shared<velox::InMemoryReadFile>(fileData_),
+          /*directInput=*/false),
+      makeReaderOptionsNoPreload());
+  const std::vector<uint32_t> streamIds{1};
+  FileStripeStreams streams(reader);
+  {
+    streams.setStripe(0);
+    NIMBLE_ASSERT_THROW(
+        streams.setPrefetchedStripe(
+            PrefetchedStripe::load(
+                reader, reader->tablet().stripeIdentifier(1), streamIds)),
+        "Prefetched stripe must be the current stripe");
+  }
+  {
+    streams.setStripe(0);
+    auto input = streams.enqueue(1, /*lazyColumnIo=*/false);
+    NIMBLE_ASSERT_THROW(
+        streams.setPrefetchedStripe(
+            PrefetchedStripe::load(
+                reader, reader->tablet().stripeIdentifier(0), streamIds)),
+        "Prefetched stripe must be set before enqueueing streams");
+  }
+}
+
+TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeIoSize) {
+  auto input = std::make_unique<velox::dwio::common::BufferedInput>(
+      std::make_shared<velox::InMemoryReadFile>(fileData_),
+      velox::FileIoContext{.pool = pool_.get()});
+  auto reader = ReaderBase::create(std::move(input), makeReaderOptions());
+  const auto& tablet = reader->tablet();
+  constexpr uint32_t kStripe{2};
+  const std::vector<uint32_t> streamIds{1, 2};
+
+  const auto stripeIdentifier = tablet.stripeIdentifier(kStripe);
+  uint64_t expectedSize{0};
+  for (const auto streamId : streamIds) {
+    ASSERT_FALSE(tablet.stripeDictionaryStreamId(streamId).has_value());
+    expectedSize += tablet.streamSize(stripeIdentifier, streamId);
+  }
+  EXPECT_EQ(
+      PrefetchedStripe::ioSize(*reader, stripeIdentifier, streamIds),
+      expectedSize);
 }
 
 TEST_P(StripeStreamsMultiStripeTest, preloadKeepsQueryCancellation) {

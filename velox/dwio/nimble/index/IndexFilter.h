@@ -15,7 +15,9 @@
  */
 #pragma once
 
+#include <functional>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "velox/common/memory/MemoryPool.h"
@@ -90,5 +92,35 @@ std::optional<FilterToIndexBoundsResult> convertFilterToIndexBounds(
     const velox::RowTypePtr& rowType,
     velox::common::ScanSpec& scanSpec,
     velox::memory::MemoryPool* pool);
+
+/// Minimum number of bounded chunks for which findPassingChunkRun() is
+/// guaranteed to run fewer tests than testing each chunk one by one:
+/// 3 + 2 * ceil(log2(12 - 1)) = 11 < 12.
+constexpr uint32_t kMinChunksForBinarySearch{12};
+
+/// Returns whether 'filter' passes a single range of non-null values, so on
+/// sorted chunk bounds the chunks that could hold a passing value are
+/// consecutive. Covers BigintRange, DoubleRange, FloatRange, BytesRange,
+/// single-value BytesValues, IsNotNull and AlwaysFalse.
+bool isSingleRangeFilter(const velox::common::Filter& filter);
+
+/// Finds the first and last chunk that could hold a value passing a one-range
+/// filter, or std::nullopt when none could, given chunks whose bounds are
+/// sorted, rising or falling. On sorted bounds those chunks are consecutive. A
+/// test of chunks 0 through i passes once i reaches the first of them, so a
+/// binary search finds it, and a second binary search on tests of chunks i
+/// through the last finds the last of them. Testing the first and the last
+/// chunk alone before searching settles a side in one test when the run reaches
+/// it, as for "x >= 35". Takes at most 3 + 2 * ceil(log2(numChunks - 1)) tests
+/// for numChunks >= 2, and 1 test for numChunks == 1.
+///
+/// @param numChunks Number of chunks to search. Must be at least 1.
+/// @param couldPass Returns whether a value of chunks 'first' through 'last'
+///                  could pass the filter (indexes count only searched chunks).
+/// @return Inclusive [first, last] chunk indexes that could pass, or
+///         std::nullopt when no chunk could pass.
+std::optional<std::pair<uint32_t, uint32_t>> findPassingChunkRun(
+    uint32_t numChunks,
+    const std::function<bool(uint32_t first, uint32_t last)>& couldPass);
 
 } // namespace facebook::nimble

@@ -16,9 +16,10 @@
 
 #include <gtest/gtest.h>
 
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/SchemaTypes.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/reader/FieldIdResolver.h"
 #include "velox/type/Type.h"
 
@@ -71,10 +72,16 @@ Attrs icebergId(int32_t id) {
 // the NIMBLE reader wires into the generic FieldIdResolver.
 std::optional<FieldIdSchemaResolution> resolveByFieldId(
     const RowTypePtr& requestedSchema,
-    const std::vector<dwio::common::ParquetFieldId>& requestedFieldIds,
-    const facebook::nimble::Type& fileSchema) {
+    const std::vector<dwio::common::FieldId>& requestedFieldIds,
+    const facebook::nimble::Type& fileSchema,
+    bool requireFieldIds) {
   return resolveSchema(
-      requestedSchema, requestedFieldIds, fileSchema, "iceberg.id");
+      requestedSchema,
+      requestedFieldIds,
+      fileSchema,
+      "iceberg.id",
+      requireFieldIds,
+      "test.nimble");
 }
 
 // Anonymous-namespace synonyms for nimble Type subclasses, so the test
@@ -134,10 +141,10 @@ std::shared_ptr<const Type> fileSchema(
   return rowWithoutId(std::move(names), std::move(children));
 }
 
-dwio::common::ParquetFieldId pf(
+dwio::common::FieldId pf(
     int32_t fieldId,
-    std::vector<dwio::common::ParquetFieldId> children = {}) {
-  return dwio::common::ParquetFieldId{
+    std::vector<dwio::common::FieldId> children = {}) {
+  return dwio::common::FieldId{
       .fieldId = fieldId, .children = std::move(children)};
 }
 
@@ -152,8 +159,11 @@ TEST_F(FieldIdResolverTest, topLevelRename) {
   auto file = fileSchema(
       {"renamed_a", "b"}, {scalar(/*icebergFieldId=*/100), scalar(200)});
   auto requested = ROW({"a", "b"}, {BIGINT(), BIGINT()});
-  auto resolved =
-      resolveByFieldId(requested, {pf(/*fieldId=*/100), pf(200)}, *file);
+  auto resolved = resolveByFieldId(
+      requested,
+      {pf(/*fieldId=*/100), pf(200)},
+      *file,
+      /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->names(),
@@ -176,8 +186,11 @@ TEST_F(FieldIdResolverTest, nestedStructFieldRename) {
           {scalar(101), scalar(102)})});
   auto requested =
       ROW({"user"}, {ROW({"name", "age"}, {VARCHAR(), INTEGER()})});
-  auto resolved =
-      resolveByFieldId(requested, {pf(100, {pf(101), pf(102)})}, *file);
+  auto resolved = resolveByFieldId(
+      requested,
+      {pf(100, {pf(101), pf(102)})},
+      *file,
+      /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->childAt(0)->asRow().names(),
@@ -200,7 +213,10 @@ TEST_F(FieldIdResolverTest, arrayOfRowWithRenamedElementField) {
   auto requested =
       ROW({"items"}, {ARRAY(ROW({"label", "count"}, {VARCHAR(), INTEGER()}))});
   auto resolved = resolveByFieldId(
-      requested, {pf(100, {pf(101, {pf(102), pf(103)})})}, *file);
+      requested,
+      {pf(100, {pf(101, {pf(102), pf(103)})})},
+      *file,
+      /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   const auto& exposedElement =
       resolved->tableNamedSchema->childAt(0)->asArray().elementType()->asRow();
@@ -230,7 +246,10 @@ TEST_F(FieldIdResolverTest, mapIntToRowWithRenamedValueField) {
       ROW({"scores"},
           {MAP(INTEGER(), ROW({"score", "units"}, {DOUBLE(), VARCHAR()}))});
   auto resolved = resolveByFieldId(
-      requested, {pf(100, {pf(101), pf(102, {pf(103), pf(104)})})}, *file);
+      requested,
+      {pf(100, {pf(101), pf(102, {pf(103), pf(104)})})},
+      *file,
+      /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   const auto& exposedValue =
       resolved->tableNamedSchema->childAt(0)->asMap().valueType()->asRow();
@@ -255,7 +274,10 @@ TEST_F(FieldIdResolverTest, twoLevelArrayOfRowOfArray) {
   auto file = fileSchema({"outer"}, {std::move(outerArray)});
   auto requested = ROW({"outer"}, {ARRAY(ROW({"inner"}, {ARRAY(BIGINT())}))});
   auto resolved = resolveByFieldId(
-      requested, {pf(101, {pf(102, {pf(103, {pf(104)})})})}, *file);
+      requested,
+      {pf(101, {pf(102, {pf(103, {pf(104)})})})},
+      *file,
+      /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   const auto& exposedInner =
       resolved->tableNamedSchema->childAt(0)->asArray().elementType()->asRow();
@@ -273,7 +295,8 @@ TEST_F(FieldIdResolverTest, twoLevelArrayOfRowOfArray) {
 TEST_F(FieldIdResolverTest, addColumnTopLevel) {
   auto file = fileSchema({"a", "b"}, {scalar(1), scalar(2)});
   auto requested = ROW({"a", "b", "c"}, {BIGINT(), BIGINT(), INTEGER()});
-  auto resolved = resolveByFieldId(requested, {pf(1), pf(2), pf(3)}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(1), pf(2), pf(3)}, *file, /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->names(),
@@ -289,8 +312,11 @@ TEST_F(FieldIdResolverTest, addColumnNested) {
   auto file =
       fileSchema({"user"}, {row(/*icebergFieldId=*/100, {"a"}, {scalar(101)})});
   auto requested = ROW({"user"}, {ROW({"a", "b"}, {INTEGER(), INTEGER()})});
-  auto resolved =
-      resolveByFieldId(requested, {pf(100, {pf(101), pf(102)})}, *file);
+  auto resolved = resolveByFieldId(
+      requested,
+      {pf(100, {pf(101), pf(102)})},
+      *file,
+      /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->childAt(0)->asRow().names(),
@@ -306,7 +332,8 @@ TEST_F(FieldIdResolverTest, addColumnNested) {
 TEST_F(FieldIdResolverTest, dropColumnRetainsFileColumn) {
   auto file = fileSchema({"a", "b", "c"}, {scalar(1), scalar(2), scalar(3)});
   auto requested = ROW({"a", "c"}, {BIGINT(), BIGINT()});
-  auto resolved = resolveByFieldId(requested, {pf(1), pf(3)}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(1), pf(3)}, *file, /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->names(),
@@ -325,7 +352,8 @@ TEST_F(FieldIdResolverTest, dropColumnRetainsFileColumn) {
 TEST_F(FieldIdResolverTest, dropReaddColumnSameName) {
   auto file = fileSchema({"c"}, {scalar(1)});
   auto requested = ROW({"c"}, {INTEGER()});
-  auto resolved = resolveByFieldId(requested, {pf(9)}, *file);
+  auto resolved =
+      resolveByFieldId(requested, {pf(9)}, *file, /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->names(),
@@ -341,7 +369,8 @@ TEST_F(FieldIdResolverTest, dropReaddColumnSameName) {
 TEST_F(FieldIdResolverTest, renameAndAddCombined) {
   auto file = fileSchema({"old_a", "b"}, {scalar(1), scalar(2)});
   auto requested = ROW({"a", "b", "c"}, {BIGINT(), BIGINT(), INTEGER()});
-  auto resolved = resolveByFieldId(requested, {pf(1), pf(2), pf(3)}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(1), pf(2), pf(3)}, *file, /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->names(),
@@ -361,7 +390,8 @@ TEST_F(FieldIdResolverTest, addRenameDropAllAtOnce) {
   auto file =
       fileSchema({"old_a", "dropped", "c"}, {scalar(1), scalar(2), scalar(3)});
   auto requested = ROW({"a", "c", "d"}, {BIGINT(), BIGINT(), INTEGER()});
-  auto resolved = resolveByFieldId(requested, {pf(1), pf(3), pf(4)}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(1), pf(3), pf(4)}, *file, /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->names(),
@@ -377,8 +407,19 @@ TEST_F(FieldIdResolverTest, addRenameDropAllAtOnce) {
 TEST_F(FieldIdResolverTest, kindMismatchReturnsNullopt) {
   auto file = fileSchema({"renamed_a"}, {scalar(/*icebergFieldId=*/100)});
   auto requested = ROW({"a"}, {ROW({"x"}, {BIGINT()})});
-  auto resolved = resolveByFieldId(requested, {pf(100, {pf(101)})}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(100, {pf(101)})}, *file, /*requireFieldIds=*/false);
   EXPECT_FALSE(resolved.has_value());
+}
+
+// With required field ids, a kind mismatch fails instead of falling back.
+TEST_F(FieldIdResolverTest, kindMismatchRequired) {
+  auto file = fileSchema({"renamed_a"}, {scalar(/*icebergFieldId=*/100)});
+  auto requested = ROW({"a"}, {ROW({"x"}, {BIGINT()})});
+  NIMBLE_ASSERT_USER_THROW(
+      resolveByFieldId(
+          requested, {pf(100, {pf(101)})}, *file, /*requireFieldIds=*/true),
+      "File schema must match the table schema by field ID: test.nimble");
 }
 
 // A file column without an `iceberg.id` cannot be matched by field-id, so
@@ -389,7 +430,8 @@ TEST_F(FieldIdResolverTest, kindMismatchReturnsNullopt) {
 TEST_F(FieldIdResolverTest, fileColumnWithoutIcebergIdKept) {
   auto file = fileSchema({"a"}, {scalarWithoutId()});
   auto requested = ROW({"a"}, {BIGINT()});
-  auto resolved = resolveByFieldId(requested, {pf(/*fieldId=*/100)}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(/*fieldId=*/100)}, *file, /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->names(), std::vector<std::string>({"a"}));
@@ -407,34 +449,116 @@ TEST_F(FieldIdResolverTest, nestedFileColumnWithoutIcebergIdKept) {
            {scalarWithoutId(), scalar(102)})});
   auto requested =
       ROW({"user"}, {ROW({"name", "age"}, {VARCHAR(), INTEGER()})});
-  auto resolved =
-      resolveByFieldId(requested, {pf(100, {pf(101), pf(102)})}, *file);
+  auto resolved = resolveByFieldId(
+      requested,
+      {pf(100, {pf(101), pf(102)})},
+      *file,
+      /*requireFieldIds=*/false);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(
       resolved->tableNamedSchema->childAt(0)->asRow().names(),
       std::vector<std::string>({"name", "age"}));
 }
 
-// ParquetFieldId children count mismatch at MAP level: a MAP must have
+// With required field ids, a top-level or nested file column without an
+// `iceberg.id` fails instead of being kept. Array elements and map keys and
+// values need no id.
+TEST_F(FieldIdResolverTest, fileColumnWithoutIcebergIdRequired) {
+  {
+    auto file = fileSchema({"a"}, {scalarWithoutId()});
+    auto requested = ROW({"a"}, {BIGINT()});
+    NIMBLE_ASSERT_USER_THROW(
+        resolveByFieldId(
+            requested, {pf(/*fieldId=*/100)}, *file, /*requireFieldIds=*/true),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "a in test.nimble");
+  }
+  {
+    auto file = fileSchema(
+        {"user"},
+        {row(/*icebergFieldId=*/100,
+             {"name", "age"},
+             {scalarWithoutId(), scalar(102)})});
+    auto requested =
+        ROW({"user"}, {ROW({"name", "age"}, {VARCHAR(), INTEGER()})});
+    NIMBLE_ASSERT_USER_THROW(
+        resolveByFieldId(
+            requested,
+            {pf(100, {pf(101), pf(102)})},
+            *file,
+            /*requireFieldIds=*/true),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "name in test.nimble");
+  }
+  {
+    auto file = fileSchema(
+        {"items", "scores"},
+        {array(/*icebergFieldId=*/100, scalarWithoutId()),
+         map(/*icebergFieldId=*/200, scalarWithoutId(), scalarWithoutId())});
+    auto requested =
+        ROW({{"items", ARRAY(BIGINT())}, {"scores", MAP(BIGINT(), BIGINT())}});
+    auto resolved = resolveByFieldId(
+        requested,
+        {pf(100, {pf(101)}), pf(200, {pf(201), pf(202)})},
+        *file,
+        /*requireFieldIds=*/true);
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(
+        resolved->tableNamedSchema->names(),
+        std::vector<std::string>({"items", "scores"}));
+  }
+}
+
+// FieldId children count mismatch at MAP level: a MAP must have
 // exactly two children in [key, value] order. Anything else bails.
 TEST_F(FieldIdResolverTest, mapFieldIdChildrenCountMismatch) {
   auto file = fileSchema(
       {"scores"}, {map(/*icebergFieldId=*/100, scalar(101), scalar(102))});
   auto requested = ROW({"scores"}, {MAP(INTEGER(), BIGINT())});
   // Only 1 child instead of [key, value]. Walk bails.
-  auto resolved = resolveByFieldId(requested, {pf(100, {pf(101)})}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(100, {pf(101)})}, *file, /*requireFieldIds=*/false);
   EXPECT_FALSE(resolved.has_value());
 }
 
 // Requested schema / fieldId count mismatch at the top level. Top-level
-// is wrapped in a synthesized ParquetFieldId, so the size check happens
+// is wrapped in a synthesized FieldId, so the size check happens
 // inside the Row dispatch arm against `requestedRow.size()`.
 TEST_F(FieldIdResolverTest, topLevelChildrenCountMismatch) {
   auto file = fileSchema({"a", "b"}, {scalar(100), scalar(200)});
   auto requested = ROW({"a", "b"}, {BIGINT(), BIGINT()});
   // Only one fieldId supplied for two requested columns.
-  auto resolved = resolveByFieldId(requested, {pf(/*fieldId=*/100)}, *file);
+  auto resolved = resolveByFieldId(
+      requested, {pf(/*fieldId=*/100)}, *file, /*requireFieldIds=*/false);
   EXPECT_FALSE(resolved.has_value());
+}
+
+// With required field ids, a requested Row without a field id per field fails
+// instead of falling back, at the top level and nested.
+TEST_F(FieldIdResolverTest, childrenCountMismatchRequired) {
+  {
+    auto file = fileSchema({"a", "b"}, {scalar(100), scalar(200)});
+    auto requested = ROW({"a", "b"}, {BIGINT(), BIGINT()});
+    NIMBLE_ASSERT_USER_THROW(
+        resolveByFieldId(
+            requested, {pf(/*fieldId=*/100)}, *file, /*requireFieldIds=*/true),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: test.nimble");
+  }
+  {
+    auto file = fileSchema(
+        {"user"},
+        {row(/*icebergFieldId=*/100,
+             {"name", "age"},
+             {scalar(101), scalar(102)})});
+    auto requested =
+        ROW({"user"}, {ROW({"name", "age"}, {VARCHAR(), INTEGER()})});
+    NIMBLE_ASSERT_USER_THROW(
+        resolveByFieldId(
+            requested, {pf(100, {pf(101)})}, *file, /*requireFieldIds=*/true),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: test.nimble");
+  }
 }
 
 } // namespace

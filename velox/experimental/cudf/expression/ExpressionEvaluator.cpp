@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -243,6 +244,12 @@ getCudfFunctionRegistry() {
   return registry;
 }
 
+std::unordered_map<std::string, CudfSpecialFormSpec>&
+getCudfSpecialFormRegistry() {
+  static std::unordered_map<std::string, CudfSpecialFormSpec> registry;
+  return registry;
+}
+
 static bool matchCallAgainstSignatures(
     const core::TypedExprPtr& call,
     const std::vector<exec::FunctionSignaturePtr>& sigs) {
@@ -335,12 +342,17 @@ const CudfExpressionEvaluatorEntry* findBestEvaluator(
   return best;
 }
 
-// Returns true if the tree holds a CAST from VARCHAR, which fails on a string
-// that spells no value of the target type; a TRY_CAST gives NULL instead.
-bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
-  if (expr->isCastKind() &&
+// A CAST from VARCHAR fails on a string that spells no value of the target
+// type; a TRY_CAST gives NULL instead.
+bool isFailingCastFromVarchar(const core::TypedExprPtr& expr) {
+  return expr->isCastKind() &&
       !expr->asUnchecked<core::CastTypedExpr>()->isTryCast() &&
-      !expr->inputs().empty() && expr->inputs()[0]->type()->isVarchar()) {
+      !expr->inputs().empty() && expr->inputs()[0]->type()->isVarchar();
+}
+
+// Returns true if the tree holds a failing CAST from VARCHAR.
+bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
+  if (isFailingCastFromVarchar(expr)) {
     return true;
   }
   for (const auto& input : expr->inputs()) {
@@ -2909,13 +2921,18 @@ bool registerCudfFunction(
     CudfFunctionFactory factory,
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite,
-    CudfCanEvaluate canEvaluate) {
+    CudfCanEvaluate canEvaluate,
+    CudfFailsOnInvalidRow failsOnInvalidRow) {
   auto& registry = getCudfFunctionRegistry();
   if (!overwrite && !registry[name].empty()) {
     return false;
   }
   registry[name].push_back(
-      CudfFunctionSpec{std::move(factory), signatures, std::move(canEvaluate)});
+      CudfFunctionSpec{
+          std::move(factory),
+          signatures,
+          std::move(canEvaluate),
+          std::move(failsOnInvalidRow)});
   return true;
 }
 
@@ -2924,9 +2941,11 @@ void registerCudfFunctions(
     CudfFunctionFactory factory,
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite,
-    CudfCanEvaluate canEvaluate) {
+    CudfCanEvaluate canEvaluate,
+    CudfFailsOnInvalidRow failsOnInvalidRow) {
   for (const auto& name : aliases) {
-    registerCudfFunction(name, factory, signatures, overwrite, canEvaluate);
+    registerCudfFunction(
+        name, factory, signatures, overwrite, canEvaluate, failsOnInvalidRow);
   }
 }
 
@@ -3027,6 +3046,10 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("boolean")
            .variableArity("boolean")
            .build()});
+
+  registerCudfSpecialForm(
+      {"and", "or"},
+      {.create = ConjunctExpression::create, .operandsCommute = true});
 
   registerCudfFunction(
       "not",
@@ -3298,7 +3321,14 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("varchar")
            .argumentType("varchar")
            .constantArgumentType("varchar")
-           .build()});
+           .build()},
+      /*overwrite=*/true,
+      /*canEvaluate=*/nullptr,
+      // A pattern column row that misuses the escape character.
+      [](const core::TypedExprPtr& expr) {
+        return expr->inputs().size() == 3 &&
+            !expr->inputs()[1]->isConstantKind();
+      });
 
   registerCudfFunction(
       prefix + "startswith",
@@ -3393,6 +3423,11 @@ bool registerBuiltinFunctions(const std::string& prefix) {
         return !expr->inputs()[0]->isConstantKind();
       });
 
+  registerCudfSpecialForm(
+      {"switch", "if"},
+      {.create = ConditionalExpression::create,
+       .canEvaluate = ConditionalExpression::canEvaluate});
+
   registerCudfFunctions(
       // No signatures required for cast and try_cast. They are special forms.
       {"try_cast", "cast"},
@@ -3404,6 +3439,14 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       },
       {
           // Cast needs special handling dynamically using cudf.
+      },
+      /*overwrite=*/true,
+      /*canEvaluate=*/nullptr,
+      [](const core::TypedExprPtr& expr) {
+        return isFailingCastFromVarchar(expr) ||
+            (expr->isCastKind() && !expr->inputs().empty() &&
+             isTemporalToVarcharCastEnabled(
+                 expr->inputs()[0]->type(), expr->type()));
       });
 
   //
@@ -3440,7 +3483,13 @@ bool registerBuiltinFunctions(const std::string& prefix) {
              .argumentType("double")
              .argumentType("double")
              .build(),
-         decimalBinarySignature()});
+         decimalBinarySignature()},
+        /*overwrite=*/true,
+        /*canEvaluate=*/nullptr,
+        // DECIMAL division by zero and overflow.
+        [](const core::TypedExprPtr& expr) {
+          return expr->type()->isDecimal();
+        });
   };
 
   registerBinaryOp(
@@ -3763,80 +3812,204 @@ std::unique_ptr<cudf::column> FunctionExpression::makeStructChildColumn(
 
 namespace {
 
-/// True for the special forms registered as SwitchFunction.
-bool isConditionalFunction(const core::TypedExprPtr& expr) {
-  if (expr->kind() != core::ExprKind::kCall) {
-    return false;
-  }
-  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
-  return name == "switch" || name == "if";
-}
-
-/// Maps each entry of subexpressions_ back to its expr_->inputs() index.
-/// create() drops constant children, so `if(c, x, 1)` yields {0, 1}.
-std::vector<size_t> conditionalOperandIndex(const core::TypedExprPtr& expr) {
-  std::vector<size_t> indices;
-  indices.reserve(expr->inputs().size());
-  for (size_t input = 0; input < expr->inputs().size(); ++input) {
-    const auto& child = expr->inputs()[input];
-    if (!child->isConstantKind() && !child->isInputKind()) {
-      indices.push_back(input);
+// Returns true if a node in 'expr' calls a function whose registration
+// declares that, for that call, its kernel fails the whole batch on one row's
+// value; see CudfFailsOnInvalidRow.
+bool hasFailFastSubexpr(const core::TypedExprPtr& expr) {
+  if (expr->isCallKind() || expr->isCastKind()) {
+    const auto& registry = getCudfFunctionRegistry();
+    // Any registration whose signature the call matches may be the one picked,
+    // so count the call as failing if any of them can fail.
+    if (auto it = registry.find(exprRegistryName(expr)); it != registry.end()) {
+      for (const auto& spec : it->second) {
+        if (spec.failsOnInvalidRow &&
+            (spec.signatures.empty() ||
+             matchCallAgainstSignatures(expr, spec.signatures)) &&
+            spec.failsOnInvalidRow(expr)) {
+          return true;
+        }
+      }
     }
   }
-  return indices;
+  return std::any_of(
+      expr->inputs().begin(), expr->inputs().end(), hasFailFastSubexpr);
 }
 
-/// Rows where copy_if_else takes the branch chosen by \p takeWhenTrue. It
-/// selects `(valid(i) and condition[i]) ? then : else`, so a null condition row
-/// belongs to the else branch alone.
-cuda::device_buffer<cudf::bitmask_type> makeBranchRowMask(
-    const cudf::column_view& condition,
-    bool takeWhenTrue,
-    cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
-  // bools_to_mask clears false and null alike, already the then branch's set.
-  if (takeWhenTrue) {
-    auto [mask, unusedUnsetCount] =
-        cudf::bools_to_mask(condition, stream, withTempMr(mr));
-    return std::move(*mask);
+// The columns of 'inputRowSchema' that 'operand' reads if it can fail on a
+// row, else none: an operand that cannot fail gives the same result on the
+// rows its special form takes from it whether or not it sees the others.
+std::vector<cudf::size_type> columnsToMask(
+    const core::TypedExprPtr& operand,
+    const RowTypePtr& inputRowSchema) {
+  std::vector<cudf::size_type> columns;
+  if (!hasFailFastSubexpr(operand)) {
+    return columns;
   }
-  // The else branch also owns the null rows, and NOT maps null to null.
-  auto negated = cudf::unary_operation(
-      condition, cudf::unary_operator::NOT, stream, withTempMr(mr));
-  std::unique_ptr<cudf::column> elseCondition;
-  if (negated->view().has_nulls()) {
-    const cudf::numeric_scalar<bool> nullsTakeElse(
-        true, true, stream, withTempMr(mr));
-    elseCondition = cudf::replace_nulls(
-        negated->view(), nullsTakeElse, stream, withTempMr(mr));
+  for (const auto& name : referencedInputFields(operand)) {
+    if (const auto index = inputRowSchema->getChildIdxIfExists(name)) {
+      columns.push_back(static_cast<cudf::size_type>(*index));
+    }
   }
-  auto [mask, unusedUnsetCount] = cudf::bools_to_mask(
-      elseCondition ? elseCondition->view() : negated->view(),
-      stream,
-      withTempMr(mr));
-  return std::move(*mask);
+  std::sort(columns.begin(), columns.end());
+  return columns;
 }
 
-/// Views over \p inputs' data with \p rowMask ANDed into every null mask, so a
-/// branch subtree sees the rows its conditional discards as null. The masks
-/// travel with the views because the views only borrow them, and a subtree
-/// result can itself be a view (e.g. a bare field reference).
-struct MaskedInputs {
-  std::vector<cudf::column_view> views;
-  std::vector<cuda::device_buffer<cudf::bitmask_type>> masks;
+// A row mask and its count of unset bits. Shared, because the views over the
+// inputs it masks can borrow it.
+struct RowMask {
+  std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>> bits;
+  cudf::size_type unsetCount{0};
+
+  const cudf::bitmask_type* data() const {
+    return reinterpret_cast<const cudf::bitmask_type*>(bits->data());
+  }
 };
 
+// Rows where 'condition' is anything but a valid 'value', nulls included.
+RowMask makeRowMaskExcept(
+    const cudf::column_view& condition,
+    bool value,
+    cuda::stream_ref stream) {
+  // bools_to_mask keeps valid true rows alone, so negate to exclude true
+  // instead, and turn nulls true to keep them. NOT maps null to null.
+  std::unique_ptr<cudf::column> negated;
+  if (value) {
+    negated = cudf::unary_operation(
+        condition, cudf::unary_operator::NOT, stream, tempMrs());
+  }
+  const auto selector = negated ? negated->view() : condition;
+  std::unique_ptr<cudf::column> nullsKept;
+  if (selector.has_nulls()) {
+    const cudf::numeric_scalar<bool> keepNulls(true, true, stream, tempMrs());
+    nullsKept = cudf::replace_nulls(selector, keepNulls, stream, tempMrs());
+  }
+  auto [mask, unsetCount] = cudf::bools_to_mask(
+      nullsKept ? nullsKept->view() : selector, stream, tempMrs());
+  return {std::move(mask), unsetCount};
+}
+
+// Rows where copy_if_else takes the branch chosen by 'takeWhenTrue'. It
+// selects `(valid(i) and condition[i]) ? then : else`, so a null condition row
+// belongs to the else branch alone.
+RowMask makeBranchRowMask(
+    const cudf::column_view& condition,
+    bool takeWhenTrue,
+    cuda::stream_ref stream) {
+  // bools_to_mask clears false and null alike, already the then branch's set.
+  if (takeWhenTrue) {
+    auto [mask, unsetCount] = cudf::bools_to_mask(condition, stream, tempMrs());
+    return {std::move(mask), unsetCount};
+  }
+  // The else branch also owns the null rows.
+  return makeRowMaskExcept(condition, /*value=*/true, stream);
+}
+
+// Rows set in both 'left' and 'right', each 'size' bits long.
+RowMask intersectRowMasks(
+    const RowMask& left,
+    const RowMask& right,
+    cudf::size_type size,
+    cuda::stream_ref stream) {
+  const std::vector<const cudf::bitmask_type*> masks{left.data(), right.data()};
+  const std::vector<cudf::size_type> beginBits{0, 0};
+  auto [bits, unsetCount] =
+      cudf::bitmask_and(masks, beginBits, size, stream, tempMrs());
+  return {
+      std::make_shared<cuda::device_buffer<cudf::bitmask_type>>(
+          std::move(bits)),
+      unsetCount};
+}
+
+// Inputs with a row mask ANDed into some null masks. Owns the masks, which
+// the views and any view-valued subtree result borrow.
+struct MaskedInputs {
+  std::vector<cudf::column_view> views;
+  std::vector<std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>>> masks;
+};
+
+// Queues {rowMask, null mask} segments for 'column' and its ROW fields. A
+// field needs no parent mask: cuDF already ANDs struct nulls into fields.
+void appendNullMaskSegments(
+    const cudf::column_view& column,
+    const RowMask& rowMask,
+    std::vector<const cudf::bitmask_type*>& segmentMasks,
+    std::vector<cudf::size_type>& segmentOffsets) {
+  if (column.has_nulls()) {
+    segmentMasks.push_back(rowMask.data());
+    segmentMasks.push_back(column.null_mask());
+    segmentOffsets.push_back(static_cast<cudf::size_type>(segmentMasks.size()));
+  }
+  if (column.type().id() != cudf::type_id::STRUCT) {
+    return;
+  }
+  for (cudf::size_type field = 0; field < column.num_children(); ++field) {
+    const auto child = column.child(field);
+    VELOX_CHECK(
+        child.offset() == 0 && child.size() == column.size(),
+        "ROW field not aligned with its parent in row masking");
+    appendNullMaskSegments(child, rowMask, segmentMasks, segmentOffsets);
+  }
+}
+
+// Rebuilds 'column', and the fields of a ROW, over the masks
+// appendNullMaskSegments queued for them, taken in the same order from
+// 'combined' starting at 'next'. A column with no null takes 'rowMask' itself.
+cudf::column_view maskColumnRows(
+    const cudf::column_view& column,
+    const RowMask& rowMask,
+    const MaskedInputs& combined,
+    const std::vector<cudf::size_type>& nullCounts,
+    size_t& next,
+    bool& borrowsRowMask) {
+  const cudf::bitmask_type* nullMask = rowMask.data();
+  cudf::size_type nullCount = rowMask.unsetCount;
+  if (column.has_nulls()) {
+    nullMask = reinterpret_cast<const cudf::bitmask_type*>(
+        combined.masks[next]->data());
+    nullCount = nullCounts[next];
+    ++next;
+  } else {
+    borrowsRowMask = true;
+  }
+  const bool isRow = column.type().id() == cudf::type_id::STRUCT;
+  std::vector<cudf::column_view> children;
+  children.reserve(column.num_children());
+  for (cudf::size_type child = 0; child < column.num_children(); ++child) {
+    children.push_back(
+        isRow ? maskColumnRows(
+                    column.child(child),
+                    rowMask,
+                    combined,
+                    nullCounts,
+                    next,
+                    borrowsRowMask)
+              : column.child(child));
+  }
+  return cudf::column_view(
+      column.type(),
+      column.size(),
+      column.head<void>(),
+      nullMask,
+      nullCount,
+      0,
+      children);
+}
+
+// 'inputs' with 'rowMask' ANDed into the null masks of the columns at
+// 'columns'. A column with no null takes 'rowMask' as is, and the ones with
+// nulls share one segmented_bitmask_and.
 MaskedInputs maskInputRows(
     const std::vector<cudf::column_view>& inputs,
-    const cudf::bitmask_type* rowMask,
-    cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
-  MaskedInputs masked;
-  masked.views.reserve(inputs.size());
-  masked.masks.reserve(inputs.size());
-  for (const auto& input : inputs) {
+    const std::vector<cudf::size_type>& columns,
+    const RowMask& rowMask,
+    cuda::stream_ref stream) {
+  MaskedInputs masked{inputs, {}};
+  std::vector<const cudf::bitmask_type*> segmentMasks;
+  std::vector<cudf::size_type> segmentOffsets{0};
+  cudf::size_type rowCount = 0;
+  for (const auto column : columns) {
+    const auto& input = inputs[column];
     if (input.size() == 0) {
-      masked.views.push_back(input);
       continue;
     }
     // rowMask is indexed from row 0, so a view carrying its own offset would
@@ -3850,29 +4023,31 @@ MaskedInputs maskInputRows(
     VELOX_CHECK_EQ(
         input.offset(),
         0,
-        "Non-zero column_view offset not yet supported in branch masking");
-    std::vector<const cudf::bitmask_type*> masks{rowMask};
-    std::vector<cudf::size_type> beginBits{0};
-    if (input.nullable()) {
-      masks.push_back(input.null_mask());
-      beginBits.push_back(0);
+        "Non-zero column_view offset not yet supported in row masking");
+    rowCount = input.size();
+    appendNullMaskSegments(input, rowMask, segmentMasks, segmentOffsets);
+  }
+
+  std::vector<cudf::size_type> nullCounts;
+  if (!segmentMasks.empty()) {
+    auto [combined, unsetCounts] = cudf::segmented_bitmask_and(
+        segmentMasks, segmentOffsets, rowCount, stream, tempMrs());
+    for (auto& mask : combined) {
+      masked.masks.emplace_back(std::move(mask));
     }
-    auto [combined, nullCount] = cudf::bitmask_and(
-        masks, beginBits, input.size(), stream, withTempMr(mr));
-    std::vector<cudf::column_view> children;
-    children.reserve(input.num_children());
-    for (cudf::size_type child = 0; child < input.num_children(); ++child) {
-      children.push_back(input.child(child));
+    nullCounts = std::move(unsetCounts);
+  }
+
+  size_t next = 0;
+  bool borrowsRowMask = false;
+  for (const auto column : columns) {
+    if (inputs[column].size() > 0) {
+      masked.views[column] = maskColumnRows(
+          inputs[column], rowMask, masked, nullCounts, next, borrowsRowMask);
     }
-    masked.masks.push_back(std::move(combined));
-    masked.views.emplace_back(
-        input.type(),
-        input.size(),
-        input.head<void>(),
-        reinterpret_cast<const cudf::bitmask_type*>(masked.masks.back().data()),
-        nullCount,
-        0,
-        children);
+  }
+  if (borrowsRowMask) {
+    masked.masks.push_back(rowMask.bits);
   }
   return masked;
 }
@@ -3925,52 +4100,8 @@ ColumnOrView FunctionExpression::eval(
   if (function_) {
     std::vector<ColumnOrView> subexprResults;
     subexprResults.reserve(subexpressions_.size());
-
-    // Borrowed by the masked views until after function_->eval.
-    std::vector<MaskedInputs> branchInputs;
-    std::vector<cuda::device_buffer<cudf::bitmask_type>> branchRowMasks;
-
-    // Operand 0 is the condition, 1 and 2 the branches. Not positionally
-    // aligned with subexpressions_, which omits constant branches.
-    const auto operandIndex = isConditionalFunction(expr_)
-        ? conditionalOperandIndex(expr_)
-        : std::vector<size_t>{};
-
-    const bool maskBranches = operandIndex.size() == subexpressions_.size() &&
-        !operandIndex.empty() && operandIndex.front() == 0;
-
-    if (maskBranches) {
-      // Branches are materialized over every row before copy_if_else selects,
-      // so a fail-fast kernel in one would abort the batch over rows the
-      // conditional discards. Hand each branch inputs whose null mask excludes
-      // the rows it does not supply; the kernels already skip null rows. Velox
-      // CPU narrows a SelectivityVector per branch instead.
-      auto condition = subexpressions_[0]->eval(inputColumnViews, stream, mr);
-      const auto conditionView = asView(condition);
-      subexprResults.push_back(std::move(condition));
-
-      branchInputs.reserve(subexpressions_.size() - 1);
-      branchRowMasks.reserve(subexpressions_.size() - 1);
-      for (size_t branch = 1; branch < subexpressions_.size(); ++branch) {
-        branchRowMasks.push_back(makeBranchRowMask(
-            conditionView,
-            /*takeWhenTrue=*/operandIndex[branch] == 1,
-            stream,
-            mr));
-        branchInputs.push_back(maskInputRows(
-            inputColumnViews,
-            reinterpret_cast<const cudf::bitmask_type*>(
-                branchRowMasks.back().data()),
-            stream,
-            mr));
-        subexprResults.push_back(
-            subexpressions_[branch]->eval(
-                branchInputs.back().views, stream, mr));
-      }
-    } else {
-      for (const auto& subexpr : subexpressions_) {
-        subexprResults.push_back(subexpr->eval(inputColumnViews, stream, mr));
-      }
+    for (const auto& subexpr : subexpressions_) {
+      subexprResults.push_back(subexpr->eval(inputColumnViews, stream, mr));
     }
 
     auto result = function_->eval(subexprResults, stream, mr);
@@ -3992,6 +4123,212 @@ ColumnOrView FunctionExpression::eval(
 void FunctionExpression::close() {
   function_.reset();
   subexpressions_.clear();
+}
+
+std::shared_ptr<ConjunctExpression> ConjunctExpression::create(
+    const core::TypedExprPtr& expr,
+    const RowTypePtr& inputRowSchema,
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config) {
+  auto node = std::make_shared<ConjunctExpression>();
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  node->isAnd_ = name == "and";
+  // The operands that cannot fail go first, keeping their written order, so
+  // they narrow the rest. LogicalFunction matches its constants to operands
+  // by position, so it is built from the reordered call too.
+  auto inputs = expr->inputs();
+  std::stable_partition(
+      inputs.begin(), inputs.end(), [](const core::TypedExprPtr& input) {
+        return !hasFailFastSubexpr(input);
+      });
+  const auto reordered =
+      std::make_shared<core::CallTypedExpr>(expr->type(), inputs, name);
+  node->function_ = createCudfFunction(name, reordered, pool, config);
+  VELOX_CHECK_NOT_NULL(
+      node->function_, "No cuDF function for {}", expr->toString());
+  for (const auto& input : inputs) {
+    if (!input->isConstantKind()) {
+      node->subexpressions_.push_back(
+          createCudfExpression(input, inputRowSchema, pool, config));
+      node->maskedColumns_.push_back(columnsToMask(input, inputRowSchema));
+    }
+  }
+  return node;
+}
+
+ColumnOrView ConjunctExpression::eval(
+    std::vector<cudf::column_view> inputColumnViews,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    bool /*finalize*/) {
+  std::vector<ColumnOrView> operandResults;
+  operandResults.reserve(subexpressions_.size());
+  // Inputs that a view in operandResults borrows, kept until function_->eval.
+  std::vector<MaskedInputs> borrowedInputs;
+
+  // Hiding a decided row cannot change its result: false AND null is false,
+  // and true OR null is true.
+  std::optional<RowMask> undecided;
+  for (size_t operand = 0; operand < subexpressions_.size(); ++operand) {
+    const auto& columns = maskedColumns_[operand];
+    if (!undecided.has_value() || undecided->unsetCount == 0 ||
+        columns.empty()) {
+      operandResults.push_back(
+          subexpressions_[operand]->eval(inputColumnViews, stream, mr));
+    } else {
+      auto masked =
+          maskInputRows(inputColumnViews, columns, *undecided, stream);
+      operandResults.push_back(
+          subexpressions_[operand]->eval(masked.views, stream, mr));
+      if (std::holds_alternative<cudf::column_view>(operandResults.back())) {
+        borrowedInputs.push_back(std::move(masked));
+      }
+    }
+    if (operand + 1 == subexpressions_.size()) {
+      break;
+    }
+    // A false decides AND and a true decides OR. Rows hidden from this
+    // operand may have evaluated to anything, so only the rows it saw can stay
+    // undecided.
+    const auto result = asView(operandResults.back());
+    auto stillUndecided = makeRowMaskExcept(result, /*value=*/!isAnd_, stream);
+    undecided = undecided.has_value()
+        ? intersectRowMasks(*undecided, stillUndecided, result.size(), stream)
+        : std::move(stillUndecided);
+    if (undecided->unsetCount == result.size()) {
+      // Every row is false for AND or true for OR, whatever the rest give.
+      const cudf::numeric_scalar<bool> decided(
+          !isAnd_, true, stream, tempMrs());
+      return cudf::make_column_from_scalar(
+          decided, result.size(), stream, withTempMr(mr));
+    }
+  }
+  return function_->eval(operandResults, stream, mr);
+}
+
+void ConjunctExpression::close() {
+  function_.reset();
+  subexpressions_.clear();
+}
+
+std::shared_ptr<ConditionalExpression> ConditionalExpression::create(
+    const core::TypedExprPtr& expr,
+    const RowTypePtr& inputRowSchema,
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config) {
+  auto node = std::make_shared<ConditionalExpression>();
+  node->expr_ = expr;
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  node->function_ = createCudfFunction(name, expr, pool, config);
+  VELOX_CHECK_NOT_NULL(
+      node->function_, "No cuDF function for {}", expr->toString());
+  const auto& inputs = expr->inputs();
+  VELOX_CHECK(
+      !inputs[0]->isConstantKind() && !inputs[0]->isInputKind(),
+      "The condition should be computed: {}",
+      expr->toString());
+  for (size_t input = 0; input < inputs.size(); ++input) {
+    if (inputs[input]->isConstantKind() || inputs[input]->isInputKind()) {
+      continue;
+    }
+    node->subexpressions_.push_back(
+        createCudfExpression(inputs[input], inputRowSchema, pool, config));
+    if (input > 0) {
+      node->isThenBranch_.push_back(input == 1);
+      node->maskedColumns_.push_back(
+          columnsToMask(inputs[input], inputRowSchema));
+    }
+  }
+  return node;
+}
+
+ColumnOrView ConditionalExpression::eval(
+    std::vector<cudf::column_view> inputColumnViews,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    bool finalize) {
+  std::vector<ColumnOrView> operandResults;
+  operandResults.reserve(subexpressions_.size());
+  // Inputs that a view in operandResults borrows, kept until function_->eval.
+  std::vector<MaskedInputs> borrowedInputs;
+
+  auto condition = subexpressions_[0]->eval(inputColumnViews, stream, mr);
+  const auto conditionView = asView(condition);
+  operandResults.push_back(std::move(condition));
+
+  // Each branch that can fail sees the rows it does not supply as null, and
+  // its kernels already skip null rows.
+  for (size_t branch = 0; branch < isThenBranch_.size(); ++branch) {
+    const auto& columns = maskedColumns_[branch];
+    if (columns.empty()) {
+      operandResults.push_back(
+          subexpressions_[branch + 1]->eval(inputColumnViews, stream, mr));
+      continue;
+    }
+    auto masked = maskInputRows(
+        inputColumnViews,
+        columns,
+        makeBranchRowMask(
+            conditionView, /*takeWhenTrue=*/isThenBranch_[branch], stream),
+        stream);
+    operandResults.push_back(
+        subexpressions_[branch + 1]->eval(masked.views, stream, mr));
+    if (std::holds_alternative<cudf::column_view>(operandResults.back())) {
+      borrowedInputs.push_back(std::move(masked));
+    }
+  }
+
+  auto result = function_->eval(operandResults, stream, mr);
+  if (finalize) {
+    const auto requestedType = cudf_velox::veloxToCudfDataType(expr_->type());
+    auto resultView = asView(result);
+    if (resultView.type() != requestedType) {
+      return cudf::cast(resultView, requestedType, stream, withTempMr(mr));
+    }
+  }
+  return result;
+}
+
+void ConditionalExpression::close() {
+  function_.reset();
+  subexpressions_.clear();
+}
+
+bool ConditionalExpression::canEvaluate(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& /*config*/) {
+  return !expr->inputs().empty() && !expr->inputs()[0]->isConstantKind() &&
+      !expr->inputs()[0]->isInputKind();
+}
+
+void registerCudfSpecialForm(
+    const std::vector<std::string>& names,
+    CudfSpecialFormSpec spec) {
+  auto& registry = getCudfSpecialFormRegistry();
+  for (const auto& name : names) {
+    registry[name] = spec;
+  }
+}
+
+bool canEvaluateSpecialForm(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config) {
+  if (!needsOperandNarrowing(expr)) {
+    return false;
+  }
+  const auto& spec = getCudfSpecialFormRegistry().at(exprRegistryName(expr));
+  return (!spec.canEvaluate || spec.canEvaluate(expr, config)) &&
+      FunctionExpression::canEvaluate(expr, config);
+}
+
+std::shared_ptr<CudfExpression> createSpecialFormExpression(
+    const core::TypedExprPtr& expr,
+    const RowTypePtr& inputRowSchema,
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config) {
+  return getCudfSpecialFormRegistry()
+      .at(exprRegistryName(expr))
+      .create(expr, inputRowSchema, pool, config);
 }
 
 bool FunctionExpression::canEvaluate(
@@ -4253,6 +4590,22 @@ bool containsTimestampToVarcharCast(const core::TypedExprPtr& expr) {
   return false;
 }
 
+bool needsOperandNarrowing(const core::TypedExprPtr& expr) {
+  if (!expr->isCallKind() || expr->inputs().size() < 2) {
+    return false;
+  }
+  const auto& registry = getCudfSpecialFormRegistry();
+  const auto it = registry.find(exprRegistryName(expr));
+  if (it == registry.end()) {
+    return false;
+  }
+  const auto& inputs = expr->inputs();
+  return std::any_of(
+      it->second.operandsCommute ? inputs.begin() : inputs.begin() + 1,
+      inputs.end(),
+      hasFailFastSubexpr);
+}
+
 bool canExprRunOnGpu(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
@@ -4291,6 +4644,7 @@ std::shared_ptr<CudfExpression> createCudfExpression(
 void unregisterFunctions() {
   auto& registry = getCudfFunctionRegistry();
   registry.clear();
+  getCudfSpecialFormRegistry().clear();
   prestoCastEnabled = false;
 }
 

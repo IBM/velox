@@ -108,6 +108,10 @@ class NimbleUnit : public velox::dwio::common::LoadUnit {
   // Number of bytes that the IO will read
   uint64_t getIoSize() override;
 
+  const std::optional<StripeIdentifier>& stripeIdentifier() const {
+    return stripeIdentifier_;
+  }
+
   std::vector<std::unique_ptr<StreamLoader>> extractStreamLoaders() {
     return std::move(streamLoaders_);
   }
@@ -433,6 +437,11 @@ void BatchReader::loadNextStripe() {
       rowsRemainingInStripe_ = nimbleUnit->getNumRows();
       metrics = nimbleUnit->getMetrics();
       metrics.totalStreamSize = nimbleUnit->getIoSize();
+      if (parameters_.retainCurrentStripeGroupMetadata) {
+        // Keep the old reference until the new unit has acquired its metadata.
+        // The unit loader can still unload the old stripe's data first.
+        retainedStripeMetadata_ = nimbleUnit->stripeIdentifier();
+      }
 
       auto streams = nimbleUnit->extractStreamLoaders();
       const auto& dictionaryStreamIds = nimbleUnit->dictionaryStreamIds();

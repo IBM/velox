@@ -18,24 +18,22 @@
 #include <folly/String.h>
 #include <folly/container/F14Set.h>
 #include <algorithm>
-#include <array>
-#include <cstring>
 #include <iterator>
 #include <optional>
 #include <string_view>
 
-#include "velox/common/base/BitUtil.h"
+#include "velox/connectors/paimon/PaimonBinaryRow.h"
 #include "velox/connectors/paimon/PaimonHashMap.h"
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
-#include "velox/type/DecimalUtil.h"
+#include "velox/functions/lib/Utf8Utils.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::connector::paimon::aggregate {
 namespace {
 
-// Keys that are values of one type that javaHashCode() takes, which are all
+// Keys that are values of one type that JavaValueType takes, which are all
 // Comparable.
 class ValueKeys final : public PaimonHashMap::Keys {
  public:
@@ -48,6 +46,13 @@ class ValueKeys final : public PaimonHashMap::Keys {
     return static_cast<int32_t>(values_.size()) - 1;
   }
 
+  // Removes the last key, which no node of a map may hold, such as a key that
+  // only looked a value up.
+  void removeLast() {
+    VELOX_CHECK(!values_.empty());
+    values_.pop_back();
+  }
+
   // Returns the value of key 'key'.
   const ValueRef& valueOf(int32_t key) const {
     return values_[key];
@@ -58,11 +63,11 @@ class ValueKeys final : public PaimonHashMap::Keys {
   }
 
   int32_t hashCode(int32_t key) const override {
-    return javaHashCode(type_, valueOf(key));
+    return type_.hashCode(valueOf(key));
   }
 
   bool equals(int32_t left, int32_t right) const override {
-    return javaEquals(type_, valueOf(left), valueOf(right));
+    return type_.equals(valueOf(left), valueOf(right));
   }
 
   bool comparable() const override {
@@ -80,7 +85,7 @@ class ValueKeys final : public PaimonHashMap::Keys {
   }
 
  private:
-  const Type& type_;
+  const JavaValueType type_;
   // Values of the keys by index.
   std::vector<ValueRef> values_;
 };
@@ -112,6 +117,8 @@ class JavaValueMap {
     if (inserted) {
       values_.push_back(value);
     } else {
+      // The node keeps its key, as Java's HashMap.put keeps the old key.
+      keys_.removeLast();
       values_[node] = value;
     }
   }
@@ -125,6 +132,7 @@ class JavaValueMap {
       return;
     }
     map_.remove(addKey(key));
+    keys_.removeLast();
   }
 
   // HashMap.containsKey.
@@ -132,7 +140,9 @@ class JavaValueMap {
     if (byIdentity_) {
       return findNullKey(key) != identityEntries_.end();
     }
-    return map_.get(addKey(key)) != PaimonHashMap::kNoNode;
+    const auto node = map_.get(addKey(key));
+    keys_.removeLast();
+    return node != PaimonHashMap::kNoNode;
   }
 
   // HashMap.get: the value of 'key', or nullopt if 'key' has none. Java
@@ -144,6 +154,7 @@ class JavaValueMap {
                                           : std::optional(it->value);
     }
     const auto node = map_.get(addKey(key));
+    keys_.removeLast();
     return node == PaimonHashMap::kNoNode ? std::nullopt
                                           : std::optional(values_[node]);
   }
@@ -162,7 +173,7 @@ class JavaValueMap {
 
  private:
   // Adds 'key' to the keys of the map, which refers to keys by index, and
-  // fails for a key that Java cannot hash.
+  // fails for a key that Java cannot hash. A lookup removes the key it adds.
   int32_t addKey(const ValueRef& key) {
     if (!key.isNull() && !isHashable(keyType_)) {
       VELOX_USER_FAIL(
@@ -187,7 +198,7 @@ class JavaValueMap {
   const Type& keyType_;
   const std::string_view function_;
   const bool byIdentity_;
-  // Keys the map refers to, including those of lookups.
+  // Keys of the nodes of the map.
   ValueKeys keys_;
   PaimonHashMap map_;
   // Values by node.
@@ -204,6 +215,13 @@ class BinaryRowKeys final : public PaimonHashMap::Keys {
   int32_t add(std::string row) {
     rows_.push_back(std::move(row));
     return static_cast<int32_t>(rows_.size()) - 1;
+  }
+
+  // Removes the last key, which no node of a map may hold, such as a key that
+  // only looked a row up.
+  void removeLast() {
+    VELOX_CHECK(!rows_.empty());
+    rows_.pop_back();
   }
 
   bool isNull(int32_t /*key*/) const override {
@@ -237,98 +255,73 @@ class BinaryRowKeys final : public PaimonHashMap::Keys {
   std::vector<std::string> rows_;
 };
 
+// The type of a nested key field, with its decimal kind resolved once for the
+// rows of a column, as Type::isDecimal() costs a dynamic_cast.
+struct NestedKeyType {
+  explicit NestedKeyType(TypePtr type)
+      : type(std::move(type)),
+        shortDecimal(this->type->isShortDecimal()),
+        longDecimal(this->type->isLongDecimal()) {}
+
+  const TypePtr type;
+  const bool shortDecimal;
+  const bool longDecimal;
+};
+
 // Writes 'fields' of types 'types' as the BinaryRow that Paimon Java's
 // generated projection writes for a nested key: a header byte and null bits,
 // an 8-byte slot of each field, and after the slots, padded to 8 bytes, the
 // strings and binaries longer than 7 bytes and the decimals wider than 18
 // digits.
 std::string writeBinaryRow(
-    const std::vector<TypePtr>& types,
+    const std::vector<NestedKeyType>& types,
     const std::vector<ValueRef>& fields) {
-  const auto numFields = fields.size();
-  const auto nullBitsSize = (numFields + 63 + 8) / 64 * 8;
-  std::string bytes(nullBitsSize + 8 * numFields, '\0');
-  const auto slot = [&](size_t field) { return nullBitsSize + 8 * field; };
-  const auto putLong = [&](size_t offset, uint64_t value) {
-    std::memcpy(bytes.data() + offset, &value, sizeof(value));
-  };
-  // Appends 'data' in 'size' zeroed bytes, and puts its offset and length in
-  // the slot of 'field'.
-  const auto appendVariable = [&](size_t field,
-                                  std::string_view data,
-                                  size_t size) {
-    const auto offset = bytes.size();
-    bytes.resize(offset + size, '\0');
-    std::copy(
-        data.begin(),
-        data.end(),
-        bytes.begin() + static_cast<std::ptrdiff_t>(offset));
-    putLong(slot(field), (static_cast<uint64_t>(offset) << 32) | data.size());
-  };
-  for (size_t i = 0; i < numFields; ++i) {
-    const auto& type = *types[i];
+  auto writer = PaimonBinaryWriter::row(static_cast<int32_t>(fields.size()));
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const auto pos = static_cast<int32_t>(i);
+    const auto& keyType = types[i];
+    const auto& type = *keyType.type;
     const auto& field = fields[i];
     if (field.isNull()) {
-      const auto bit = i + 8;
-      bytes[bit / 8] = static_cast<char>(bytes[bit / 8] | (1 << (bit % 8)));
-      if (type.isLongDecimal()) {
-        // Java writes a null wide decimal with its 16 bytes.
-        appendVariable(i, {}, 16);
-      }
+      writer.setNullField(pos, type, /*timestampPrecision=*/0);
       continue;
     }
-    if (type.isShortDecimal()) {
-      putLong(slot(i), valueAt<int64_t>(field));
+    if (keyType.longDecimal) {
+      writer.writeDecimal(
+          pos, valueAt<int128_t>(field), getDecimalPrecisionScale(type).first);
       continue;
     }
-    if (type.isLongDecimal()) {
-      // The bytes of BigInteger.toByteArray of the unscaled value.
-      std::array<char, sizeof(int128_t)> unscaled{};
-      const auto size =
-          DecimalUtil::toByteArray(valueAt<int128_t>(field), unscaled.data());
-      appendVariable(i, std::string_view(unscaled.data(), size), 16);
+    if (keyType.shortDecimal) {
+      writer.writeDecimal(
+          pos, valueAt<int64_t>(field), getDecimalPrecisionScale(type).first);
       continue;
     }
     switch (type.kind()) {
       case TypeKind::BOOLEAN:
-        bytes[slot(i)] = valueAt<bool>(field) ? 1 : 0;
+        writer.writeBoolean(pos, valueAt<bool>(field));
         break;
       case TypeKind::TINYINT:
-        bytes[slot(i)] = static_cast<char>(valueAt<int8_t>(field));
+        writer.writeByte(pos, valueAt<int8_t>(field));
         break;
-      case TypeKind::SMALLINT: {
-        const auto value = valueAt<int16_t>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::SMALLINT:
+        writer.writeShort(pos, valueAt<int16_t>(field));
         break;
-      }
-      case TypeKind::INTEGER: {
-        const auto value = valueAt<int32_t>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::INTEGER:
+        writer.writeInt(pos, valueAt<int32_t>(field));
         break;
-      }
       case TypeKind::BIGINT:
-        putLong(slot(i), valueAt<int64_t>(field));
+        writer.writeLong(pos, valueAt<int64_t>(field));
         break;
-      case TypeKind::REAL: {
-        const auto value = valueAt<float>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::REAL:
+        writer.writeFloat(pos, valueAt<float>(field));
         break;
-      }
-      case TypeKind::DOUBLE: {
-        const auto value = valueAt<double>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::DOUBLE:
+        writer.writeDouble(pos, valueAt<double>(field));
         break;
-      }
       case TypeKind::VARCHAR:
       case TypeKind::VARBINARY: {
         const auto value = valueAt<StringView>(field);
-        if (value.size() <= 7) {
-          // The bytes, then the length with the top bit set in the last byte.
-          std::memcpy(bytes.data() + slot(i), value.data(), value.size());
-          bytes[slot(i) + 7] = static_cast<char>(0x80 | value.size());
-        } else {
-          appendVariable(i, value, bits::roundUp(value.size(), 8));
-        }
+        writer.writeBinary(pos, std::string_view(value.data(), value.size()));
         break;
       }
       case TypeKind::TIMESTAMP:
@@ -348,7 +341,7 @@ std::string writeBinaryRow(
         VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type.kind()));
     }
   }
-  return bytes;
+  return std::string(writer.complete());
 }
 
 // Java HashMaps from the nested keys of rows, which Paimon Java's nested
@@ -358,23 +351,32 @@ std::string writeBinaryRow(
 // (s1, milk). Rows of equal keys are the same row of the nested table.
 class NestedKeyMap {
  public:
-  explicit NestedKeyMap(const std::vector<TypePtr>& keyTypes)
+  explicit NestedKeyMap(const std::vector<NestedKeyType>& keyTypes)
       : keyTypes_(keyTypes), map_(keys_) {}
 
   // HashMap.put. Returns the node of 'key' and whether 'key' is new.
   std::pair<int32_t, bool> put(const std::vector<ValueRef>& key) {
-    return map_.put(addKey(key));
+    const auto result = map_.put(addKey(key));
+    if (!result.second) {
+      keys_.removeLast();
+    }
+    return result;
   }
 
   // HashMap.computeIfAbsent. Returns the node of 'key' and whether 'key' is
   // new.
   std::pair<int32_t, bool> computeIfAbsent(const std::vector<ValueRef>& key) {
-    return map_.computeIfAbsent(addKey(key));
+    const auto result = map_.computeIfAbsent(addKey(key));
+    if (!result.second) {
+      keys_.removeLast();
+    }
+    return result;
   }
 
   // HashMap.remove.
   void remove(const std::vector<ValueRef>& key) {
     map_.remove(addKey(key));
+    keys_.removeLast();
   }
 
   // Returns the nodes in Java's iteration order. Nodes are numbered in the
@@ -391,9 +393,9 @@ class NestedKeyMap {
   }
 
   // Types of the nested key fields, which the BinaryRows of keys follow.
-  const std::vector<TypePtr>& keyTypes_;
-  // BinaryRows of the keys the map refers to, including those of lookups,
-  // which it hashes and compares as Java does BinaryRows.
+  const std::vector<NestedKeyType>& keyTypes_;
+  // BinaryRows of the keys of the nodes, which the map hashes and compares as
+  // Java does BinaryRows.
   BinaryRowKeys keys_;
   PaimonHashMap map_;
 };
@@ -402,7 +404,7 @@ class NestedKeyMap {
 std::optional<std::vector<ValueRef>> readArray(
     const BaseVector& input,
     vector_size_t row) {
-  if (input.isNullAt(row)) {
+  if (isNullAt(input, row)) {
     return std::nullopt;
   }
   return arrayElements({&input, row});
@@ -430,15 +432,37 @@ class ListAggAggregator final : public PaimonFieldAggregator {
         distinct_(distinct) {}
 
   void reset() override {
-    value_.reset();
+    hasValue_ = false;
   }
 
   void add(const BaseVector& input, vector_size_t row) override {
-    value_ = merge(std::move(value_), read(input, row));
+    if (isNullAt(input, row)) {
+      return;
+    }
+    const auto text = valueAt<StringView>(input, row);
+    if (!hasValue_) {
+      setValue(text);
+      return;
+    }
+    merge(value_, text);
   }
 
   void addReversed(const BaseVector& input, vector_size_t row) override {
-    value_ = merge(read(input, row), std::move(value_));
+    if (isNullAt(input, row)) {
+      return;
+    }
+    const auto text = valueAt<StringView>(input, row);
+    if (!hasValue_) {
+      setValue(text);
+      return;
+    }
+    // An empty input keeps the accumulator, so it needs no copy.
+    if (text.empty()) {
+      return;
+    }
+    std::string result(text);
+    merge(result, value_);
+    value_ = std::move(result);
   }
 
   void retract(const BaseVector& /*input*/, vector_size_t /*row*/) override {
@@ -446,45 +470,42 @@ class ListAggAggregator final : public PaimonFieldAggregator {
   }
 
   void set(const BaseVector& input, vector_size_t row) override {
-    value_ = read(input, row);
+    if (isNullAt(input, row)) {
+      hasValue_ = false;
+      return;
+    }
+    const auto text = valueAt<StringView>(input, row);
+    setValue(text);
   }
 
   void write(vector_size_t row, BaseVector& output) const override {
-    auto* flatOutput = output.asChecked<FlatVector<StringView>>();
-    if (!value_.has_value()) {
+    auto* flatOutput = output.asUnchecked<FlatVector<StringView>>();
+    if (!hasValue_) {
       flatOutput->setNull(row, true);
       return;
     }
-    flatOutput->set(row, StringView(*value_));
+    flatOutput->set(row, StringView(value_));
   }
 
  private:
-  static std::optional<std::string> read(
-      const BaseVector& input,
-      vector_size_t row) {
-    if (input.isNullAt(row)) {
-      return std::nullopt;
-    }
-    return std::string(
-        input.asUnchecked<SimpleVector<StringView>>()->valueAt(row));
+  void setValue(std::string_view text) {
+    value_.assign(text);
+    hasValue_ = true;
   }
 
-  // FieldListaggAgg.agg.
-  std::optional<std::string> merge(
-      std::optional<std::string> accumulator,
-      std::optional<std::string> input) const {
-    if (!accumulator.has_value() || !input.has_value()) {
-      return accumulator.has_value() ? std::move(accumulator)
-                                     : std::move(input);
+  // FieldListaggAgg.agg of 'accumulator' and 'input', which are not null, in
+  // place of 'accumulator'.
+  void merge(std::string& accumulator, std::string_view input) const {
+    if (input.empty()) {
+      return;
     }
-    if (input->empty()) {
-      return accumulator;
-    }
-    if (accumulator->empty()) {
-      return input;
+    if (accumulator.empty()) {
+      accumulator.assign(input);
+      return;
     }
     if (!distinct_) {
-      return *accumulator + delimiter_ + *input;
+      accumulator.append(delimiter_).append(input);
+      return;
     }
     // BinaryStringUtils.splitByWholeSeparatorPreserveAllTokens splits at a
     // space for an empty delimiter, and keeps empty tokens as folly::split
@@ -493,26 +514,30 @@ class ListAggAggregator final : public PaimonFieldAggregator {
     const auto separator = delimiter_.empty() ? folly::StringPiece(" ")
                                               : folly::StringPiece(delimiter_);
     std::vector<std::string_view> accumulatorTokens;
-    folly::split(separator, *accumulator, accumulatorTokens);
+    folly::split(separator, accumulator, accumulatorTokens);
     std::vector<std::string_view> inputTokens;
-    folly::split(separator, *input, inputTokens);
+    folly::split(separator, input, inputTokens);
     folly::F14FastSet<std::string_view> tokens(
         accumulatorTokens.begin(), accumulatorTokens.end());
-    std::string result = *accumulator;
+    // Appending moves the tokens of 'accumulator' that 'tokens' refers to, so
+    // the new tokens are appended after the lookups.
+    std::vector<std::string_view> newTokens;
     for (const auto token : inputTokens) {
-      if (token.empty() || !tokens.insert(token).second) {
-        continue;
+      if (!token.empty() && tokens.insert(token).second) {
+        newTokens.push_back(token);
       }
-      result.append(delimiter_);
-      result.append(token);
     }
-    return result;
+    for (const auto token : newTokens) {
+      accumulator.append(delimiter_).append(token);
+    }
   }
 
   const std::string column_;
   const std::string delimiter_;
   const bool distinct_;
-  std::optional<std::string> value_;
+  // The accumulator unless it is null. Keeps its memory across keys.
+  std::string value_;
+  bool hasValue_{false};
 };
 
 // FieldCollectAgg: collects the elements of arrays. With distinct, it keeps
@@ -536,18 +561,29 @@ class CollectAggregator final : public PaimonFieldAggregator {
             elementType_->kind() == TypeKind::ROW) {}
 
   void reset() override {
-    elements_.reset();
+    setNull();
   }
 
   void add(const BaseVector& input, vector_size_t row) override {
-    elements_ = merge(elements_, readArray(input, row));
+    if (!distinct_) {
+      appendArray(input, row, /*front=*/false);
+      return;
+    }
+    const auto array = readArray(input, row);
+    assign(mergeDistinct(accumulator(), array.has_value() ? &*array : nullptr));
   }
 
   void addReversed(const BaseVector& input, vector_size_t row) override {
+    if (!distinct_) {
+      appendArray(input, row, /*front=*/reverseSwapsInputs_);
+      return;
+    }
+    const auto array = readArray(input, row);
+    const auto* inputElements = array.has_value() ? &*array : nullptr;
     if (reverseSwapsInputs_) {
-      elements_ = merge(readArray(input, row), elements_);
+      assign(mergeDistinct(inputElements, accumulator()));
     } else {
-      elements_ = merge(elements_, readArray(input, row));
+      assign(mergeDistinct(accumulator(), inputElements));
     }
   }
 
@@ -555,13 +591,12 @@ class CollectAggregator final : public PaimonFieldAggregator {
   // element.
   void retract(const BaseVector& input, vector_size_t row) override {
     const auto retracted = readArray(input, row);
-    if (!elements_.has_value() || !retracted.has_value() ||
-        retracted->empty()) {
+    if (!hasElements_ || !retracted.has_value() || retracted->empty()) {
       return;
     }
     auto remaining = *retracted;
     std::vector<ValueRef> elements;
-    for (const auto& element : *elements_) {
+    for (const auto& element : elements_) {
       const auto it = std::find_if(
           remaining.begin(), remaining.end(), [&](const ValueRef& value) {
             return retractEquals(value, element);
@@ -579,39 +614,77 @@ class CollectAggregator final : public PaimonFieldAggregator {
   }
 
   void set(const BaseVector& input, vector_size_t row) override {
-    elements_ = readArray(input, row);
+    assign(readArray(input, row));
   }
 
   void write(vector_size_t row, BaseVector& output) const override {
-    if (!elements_.has_value()) {
+    if (!hasElements_) {
       output.setNull(row, true);
       return;
     }
-    writeArray(*elements_, row, output);
+    writeArray(elements_, row, output);
   }
 
  private:
-  // FieldCollectAgg.agg.
-  std::optional<std::vector<ValueRef>> merge(
-      const std::optional<std::vector<ValueRef>>& accumulator,
-      const std::optional<std::vector<ValueRef>>& input) const {
-    if (!accumulator.has_value() && !input.has_value()) {
+  // Returns the elements of the accumulator, or nullptr for a null
+  // accumulator.
+  const std::vector<ValueRef>* accumulator() const {
+    return hasElements_ ? &elements_ : nullptr;
+  }
+
+  void setNull() {
+    elements_.clear();
+    hasElements_ = false;
+  }
+
+  // Makes 'elements' the accumulator, or a null accumulator for nullopt.
+  void assign(std::optional<std::vector<ValueRef>> elements) {
+    if (!elements.has_value()) {
+      setNull();
+      return;
+    }
+    elements_ = std::move(*elements);
+    hasElements_ = true;
+  }
+
+  // FieldCollectAgg.agg without distinct, in place: appends the elements of
+  // the array at row 'row' of 'input' to the accumulator, or puts them first
+  // if 'front'. A null array leaves the accumulator as it is.
+  void appendArray(const BaseVector& input, vector_size_t row, bool front) {
+    if (isNullAt(input, row)) {
+      return;
+    }
+    const auto* array = input.wrappedVector()->asUnchecked<ArrayVector>();
+    const auto index = input.wrappedIndex(row);
+    const auto offset = array->offsetAt(index);
+    const auto size = array->sizeAt(index);
+    const auto* elements = array->elements().get();
+    const auto position = front ? 0 : elements_.size();
+    elements_.insert(
+        elements_.begin() + static_cast<std::ptrdiff_t>(position),
+        size,
+        ValueRef{});
+    for (vector_size_t i = 0; i < size; ++i) {
+      elements_[position + i] = {elements, offset + i};
+    }
+    hasElements_ = true;
+  }
+
+  // FieldCollectAgg.agg with distinct of 'accumulator' and 'input', where
+  // nullptr stands for a null array.
+  std::optional<std::vector<ValueRef>> mergeDistinct(
+      const std::vector<ValueRef>* accumulator,
+      const std::vector<ValueRef>* input) const {
+    if (accumulator == nullptr && input == nullptr) {
       return std::nullopt;
     }
-    if (!distinct_ && (!accumulator.has_value() || !input.has_value())) {
-      return accumulator.has_value() ? accumulator : input;
-    }
     std::vector<ValueRef> elements;
-    if (accumulator.has_value()) {
+    if (accumulator != nullptr) {
       elements = *accumulator;
-    }
-    if (!distinct_) {
-      elements.insert(elements.end(), input->begin(), input->end());
-      return elements;
     }
     if (constructed_) {
       // Keeps every element of the accumulator.
-      if (input.has_value()) {
+      if (input != nullptr) {
         for (const auto& element : *input) {
           if (!containsEqual(elements, element)) {
             elements.push_back(element);
@@ -620,7 +693,7 @@ class CollectAggregator final : public PaimonFieldAggregator {
       }
       return elements;
     }
-    if (input.has_value()) {
+    if (input != nullptr) {
       elements.insert(elements.end(), input->begin(), input->end());
     }
     return distinctElements(elements);
@@ -725,15 +798,17 @@ class CollectAggregator final : public PaimonFieldAggregator {
   // Whether the elements are arrays, maps or rows, which distinct compares
   // with the generated RecordEqualiser.
   const bool constructed_;
-  // Elements of the accumulator, or nullopt for a null accumulator.
-  std::optional<std::vector<ValueRef>> elements_;
+  // Elements of the accumulator unless it is null. Keeps its memory across
+  // keys.
+  std::vector<ValueRef> elements_;
+  bool hasElements_{false};
 };
 
 // Returns the map at row 'row' of 'input', or nullopt for a null.
 std::optional<std::vector<MapEntry>> readMap(
     const BaseVector& input,
     vector_size_t row) {
-  if (input.isNullAt(row)) {
+  if (isNullAt(input, row)) {
     return std::nullopt;
   }
   return mapEntries({&input, row});
@@ -841,60 +916,10 @@ class MergeMapAggregator final : public MapAggregator {
 // one U+FFFD the longest prefix of a character that is cut short, a byte that
 // starts no character, and a 3-byte character that encodes a surrogate.
 char32_t nextCodePoint(std::string_view text, size_t& position) {
-  constexpr char32_t kReplacement{0xFFFD};
-  const auto byteAt = [&](size_t index) {
-    return static_cast<uint8_t>(text[index]);
-  };
-  const auto lead = byteAt(position);
-  if (lead < 0x80) {
-    ++position;
-    return lead;
-  }
-  size_t length;
-  // Bounds of the second byte, which exclude overlong encodings and code
-  // points above U+10FFFF.
-  uint8_t secondMin{0x80};
-  uint8_t secondMax{0xBF};
-  if (lead >= 0xC2 && lead <= 0xDF) {
-    length = 2;
-  } else if (lead >= 0xE0 && lead <= 0xEF) {
-    length = 3;
-    if (lead == 0xE0) {
-      secondMin = 0xA0;
-    }
-  } else if (lead >= 0xF0 && lead <= 0xF4) {
-    length = 4;
-    if (lead == 0xF0) {
-      secondMin = 0x90;
-    } else if (lead == 0xF4) {
-      secondMax = 0x8F;
-    }
-  } else {
-    ++position;
-    return kReplacement;
-  }
-  // Counts the bytes after the lead byte that continue the character.
-  size_t numContinuations{0};
-  while (numContinuations + 1 < length &&
-         position + numContinuations + 1 < text.size()) {
-    const auto byte = byteAt(position + numContinuations + 1);
-    const auto min = numContinuations == 0 ? secondMin : uint8_t{0x80};
-    const auto max = numContinuations == 0 ? secondMax : uint8_t{0xBF};
-    if (byte < min || byte > max) {
-      break;
-    }
-    ++numContinuations;
-  }
-  if (numContinuations + 1 < length) {
-    position += numContinuations + 1;
-    return kReplacement;
-  }
-  char32_t codePoint = lead & (0x7F >> length);
-  for (size_t i = 1; i < length; ++i) {
-    codePoint = (codePoint << 6) | (byteAt(position + i) & 0x3F);
-  }
-  position += length;
-  return codePoint >= 0xD800 && codePoint <= 0xDFFF ? kReplacement : codePoint;
+  int32_t codePoint;
+  position += functions::decodeUtf8CodePointOrReplacement(
+      text.data() + position, text.size() - position, codePoint);
+  return codePoint;
 }
 
 // Compares UTF-8 strings as Java's String.compareTo compares the strings that
@@ -1009,7 +1034,7 @@ class NestedUpdateAggregator final : public PaimonFieldAggregator {
   NestedUpdateAggregator(
       RowTypePtr rowType,
       std::vector<column_index_t> keyFields,
-      std::vector<TypePtr> keyTypes,
+      std::vector<NestedKeyType> keyTypes,
       int32_t countLimit)
       : rowType_(std::move(rowType)),
         keyFields_(std::move(keyFields)),
@@ -1045,8 +1070,10 @@ class NestedUpdateAggregator final : public PaimonFieldAggregator {
     }
     NestedKeyMap map(keyTypes_);
     std::vector<ValueRef> rows;
+    std::vector<ValueRef> key;
     for (const auto& value : nonNullValues(*rows_)) {
-      const auto [node, inserted] = map.put(keyOf(value));
+      keyOf(value, key);
+      const auto [node, inserted] = map.put(key);
       if (inserted) {
         rows.push_back(value);
       } else {
@@ -1054,7 +1081,8 @@ class NestedUpdateAggregator final : public PaimonFieldAggregator {
       }
     }
     for (const auto& retractedRow : nonNullValues(*retracted)) {
-      map.remove(keyOf(retractedRow));
+      keyOf(retractedRow, key);
+      map.remove(key);
     }
     rows_ = inOrder(map, rows);
   }
@@ -1072,15 +1100,13 @@ class NestedUpdateAggregator final : public PaimonFieldAggregator {
   }
 
  private:
-  // Returns the nested key of the row 'row' of the nested table: the values
-  // of its nested key fields.
-  std::vector<ValueRef> keyOf(const ValueRef& row) const {
-    std::vector<ValueRef> key;
-    key.reserve(keyFields_.size());
+  // Sets 'key' to the nested key of the row 'row' of the nested table: the
+  // values of its nested key fields.
+  void keyOf(const ValueRef& row, std::vector<ValueRef>& key) const {
+    key.clear();
     for (const auto field : keyFields_) {
       key.push_back(rowField(row, field));
     }
-    return key;
   }
 
   // Returns 'rows', the row of each node of 'map', in Java's order of 'map'.
@@ -1124,8 +1150,10 @@ class NestedUpdateAggregator final : public PaimonFieldAggregator {
     }
     NestedKeyMap map(keyTypes_);
     std::vector<ValueRef> latest;
+    std::vector<ValueRef> key;
     for (const auto& value : rows) {
-      const auto [node, inserted] = map.put(keyOf(value));
+      keyOf(value, key);
+      const auto [node, inserted] = map.put(key);
       if (inserted) {
         latest.push_back(value);
       } else {
@@ -1141,7 +1169,7 @@ class NestedUpdateAggregator final : public PaimonFieldAggregator {
   // key.
   const std::vector<column_index_t> keyFields_;
   // Types of the nested key fields.
-  const std::vector<TypePtr> keyTypes_;
+  const std::vector<NestedKeyType> keyTypes_;
   // Number of rows of the nested table from which merging takes no more.
   const int64_t countLimit_;
   // Rows of the accumulator, or nullopt for a null accumulator.
@@ -1158,7 +1186,7 @@ class NestedPartialUpdateAggregator final : public PaimonFieldAggregator {
   NestedPartialUpdateAggregator(
       std::string column,
       std::vector<column_index_t> keyFields,
-      std::vector<TypePtr> keyTypes)
+      std::vector<NestedKeyType> keyTypes)
       : column_(std::move(column)),
         keyFields_(std::move(keyFields)),
         keyTypes_(std::move(keyTypes)) {}
@@ -1188,21 +1216,24 @@ class NestedPartialUpdateAggregator final : public PaimonFieldAggregator {
       output.setNull(row, true);
       return;
     }
-    auto* array = output.asChecked<ArrayVector>();
-    auto* elements = array->elements()->asChecked<RowVector>();
+    auto* array = output.asUnchecked<ArrayVector>();
+    auto* elements = array->elements()->asUnchecked<RowVector>();
     const auto offset = elements->size();
-    const auto numRows = static_cast<vector_size_t>(rows_->size());
+    const auto& rows = *rows_;
+    const auto numRows = static_cast<vector_size_t>(rows.size());
     elements->resize(offset + numRows);
     for (vector_size_t i = 0; i < numRows; ++i) {
-      const auto& nestedRow = (*rows_)[i];
-      if (!nestedRow.has_value()) {
-        elements->setNull(offset + i, true);
-        continue;
-      }
-      elements->setNull(offset + i, false);
-      for (column_index_t field = 0; field < nestedRow->size(); ++field) {
-        copyValue((*nestedRow)[field], offset + i, *elements->childAt(field));
-      }
+      elements->setNull(offset + i, !rows[i].has_value());
+    }
+    // Copies each field of the rows. The fields of a null row are null.
+    for (column_index_t field = 0; field < elements->childrenSize(); ++field) {
+      copyValues(
+          numRows,
+          [&](vector_size_t i) -> ValueRef {
+            return rows[i].has_value() ? (*rows[i])[field] : ValueRef{};
+          },
+          offset,
+          *elements->childAt(field));
     }
     array->setOffsetAndSize(row, offset, numRows);
     array->setNull(row, false);
@@ -1245,13 +1276,13 @@ class NestedPartialUpdateAggregator final : public PaimonFieldAggregator {
     NestedKeyMap map(keyTypes_);
     // Merged rows by node.
     std::vector<std::vector<ValueRef>> merged;
+    std::vector<ValueRef> key;
     for (const auto* rows : {&*accumulator, &*input}) {
       for (const auto& nestedRow : *rows) {
         if (!nestedRow.has_value()) {
           continue;
         }
-        std::vector<ValueRef> key;
-        key.reserve(keyFields_.size());
+        key.clear();
         for (const auto field : keyFields_) {
           key.push_back((*nestedRow)[field]);
         }
@@ -1278,7 +1309,7 @@ class NestedPartialUpdateAggregator final : public PaimonFieldAggregator {
   // Indices of the nested key fields in the rows of the nested table.
   const std::vector<column_index_t> keyFields_;
   // Types of the nested key fields.
-  const std::vector<TypePtr> keyTypes_;
+  const std::vector<NestedKeyType> keyTypes_;
   // Rows of the accumulator, or nullopt for a null accumulator.
   std::optional<std::vector<NestedRow>> rows_;
 };
@@ -1343,13 +1374,13 @@ std::vector<column_index_t> nestedKeyFields(
   return fields;
 }
 
-std::vector<TypePtr> fieldTypes(
+std::vector<NestedKeyType> fieldTypes(
     const RowType& rowType,
     const std::vector<column_index_t>& fields) {
-  std::vector<TypePtr> types;
+  std::vector<NestedKeyType> types;
   types.reserve(fields.size());
   for (const auto field : fields) {
-    types.push_back(rowType.childAt(field));
+    types.emplace_back(rowType.childAt(field));
   }
   return types;
 }
@@ -1364,12 +1395,26 @@ std::unique_ptr<PaimonFieldAggregator> createCollectionAggregator(
   // Java also rejects CHAR and VARCHAR(n), which Velox types cannot tell
   // apart.
   if (function == PaimonAggregateFunction::kListAgg) {
-    checkType(type->kind() == TypeKind::VARCHAR, function, column, type);
+    VELOX_USER_CHECK_EQ(
+        type->kind(),
+        TypeKind::VARCHAR,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     return std::make_unique<ListAggAggregator>(
         column, aggregation.listAggDelimiter, aggregation.distinct);
   }
   if (function == PaimonAggregateFunction::kCollect) {
-    checkType(type->kind() == TypeKind::ARRAY, function, column, type);
+    VELOX_USER_CHECK_EQ(
+        type->kind(),
+        TypeKind::ARRAY,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     return std::make_unique<CollectAggregator>(
         column,
         type->childAt(0),
@@ -1377,14 +1422,41 @@ std::unique_ptr<PaimonFieldAggregator> createCollectionAggregator(
         /*reverseSwapsInputs=*/aggregation.ignoreRetract);
   }
   if (function == PaimonAggregateFunction::kMergeMap) {
-    checkType(type->kind() == TypeKind::MAP, function, column, type);
+    VELOX_USER_CHECK_EQ(
+        type->kind(),
+        TypeKind::MAP,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     return std::make_unique<MergeMapAggregator>(column, type);
   }
   if (function == PaimonAggregateFunction::kMergeMapWithKeyTime) {
-    checkType(type->kind() == TypeKind::MAP, function, column, type);
-    checkType(
-        type->childAt(1)->kind() == TypeKind::ROW, function, column, type);
-    checkType(type->childAt(1)->size() >= 2, function, column, type);
+    VELOX_USER_CHECK_EQ(
+        type->kind(),
+        TypeKind::MAP,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
+    VELOX_USER_CHECK_EQ(
+        type->childAt(1)->kind(),
+        TypeKind::ROW,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
+    VELOX_USER_CHECK_GE(
+        type->childAt(1)->size(),
+        2u,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     const auto& valueType = type->childAt(1)->asRow();
     // The last field, unless 'ts-field' names one.
     auto timestampField = static_cast<column_index_t>(valueType.size() - 1);
@@ -1412,9 +1484,22 @@ std::unique_ptr<PaimonFieldAggregator> createCollectionAggregator(
     }
     // The column is a nested table, an array of rows, and the nested key
     // names fields of these rows.
-    checkType(type->kind() == TypeKind::ARRAY, function, column, type);
-    checkType(
-        type->childAt(0)->kind() == TypeKind::ROW, function, column, type);
+    VELOX_USER_CHECK_EQ(
+        type->kind(),
+        TypeKind::ARRAY,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
+    VELOX_USER_CHECK_EQ(
+        type->childAt(0)->kind(),
+        TypeKind::ROW,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     const auto rowType = asRowType(type->childAt(0));
     auto keyFields =
         nestedKeyFields(function, column, *rowType, aggregation.nestedKey);

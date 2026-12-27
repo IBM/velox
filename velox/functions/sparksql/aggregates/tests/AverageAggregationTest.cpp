@@ -197,6 +197,13 @@ TEST_F(AverageAggregationTest, avgTinyint) {
   assertQuery(plan, "SELECT c0, c1, avg(c1) OVER (PARTITION BY c0) FROM tmp");
 }
 
+TEST_F(AverageAggregationTest, alias) {
+  AggregationTester(*this)
+      .inputs(makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 6})}))
+      .aggregates({"spark_mean(c0)"})
+      .assertResults(makeRowVector({makeFlatVector<double>({3.0})}));
+}
+
 TEST_F(AverageAggregationTest, avgDecimal) {
   const int64_t kRescale = DecimalUtil::kPowersOfTen[4];
   // Short decimal aggregation.
@@ -484,6 +491,70 @@ TEST_F(AverageAggregationTest, abandonPartialAggregation) {
           .customSum(
               exec::HashAggregationStatNames::kToIntermediateFastPathCalls),
       2);
+}
+
+// After partial aggregation is abandoned, masked-out rows need the
+// intermediate result of an empty group, (0, 0), as before abandonment.
+// Spark merges the fields of the intermediate result separately, so a null
+// row would reach the merge as a null count.
+TEST_F(AverageAggregationTest, decimalAbandonPartialAggregationMask) {
+  constexpr vector_size_t kBatchSize = 10;
+  constexpr vector_size_t kNumRows = 3 * kBatchSize;
+  // The first batch is aggregated before abandonment. The mask is mixed in the
+  // second batch and false for all rows of the third batch.
+  auto maskedIn = [](vector_size_t row) {
+    return row < 2 * kBatchSize && row % 2 == 0;
+  };
+  auto isNullAt = [](vector_size_t row) { return row % 3 == 0; };
+  auto hasInput = [&](vector_size_t row) {
+    return maskedIn(row) && !isNullAt(row);
+  };
+  std::vector<RowVectorPtr> data;
+  for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
+    data.push_back(makeRowVector(
+        {"k", "d", "m"},
+        {makeFlatVector<int64_t>(
+             kBatchSize, [&](auto row) { return offset + row; }),
+         makeFlatVector<int64_t>(
+             kBatchSize,
+             [&](auto row) { return offset + row; },
+             [&](auto row) { return isNullAt(offset + row); },
+             DECIMAL(12, 1)),
+         makeFlatVector<bool>(
+             kBatchSize, [&](auto row) { return maskedIn(offset + row); })}));
+  }
+
+  core::PlanNodeId partialNodeId;
+  auto plan = PlanBuilder()
+                  .values(data)
+                  .partialAggregation({"k"}, {"spark_avg(d)"}, {"m"})
+                  .capturePlanNodeId(partialNodeId)
+                  .planNode();
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, std::identity{}),
+      makeRowVector({
+          makeFlatVector<int128_t>(
+              kNumRows,
+              [&](auto row) { return hasInput(row) ? row : 0; },
+              nullptr,
+              DECIMAL(22, 1)),
+          makeFlatVector<int64_t>(
+              kNumRows, [&](auto row) { return hasInput(row) ? 1 : 0; }),
+      }),
+  });
+  auto task =
+      AssertQueryBuilder(plan)
+          .maxDrivers(1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
+          .assertResults(expected);
+
+  // The second and third batches go through toIntermediate().
+  EXPECT_EQ(
+      2,
+      exec::PlanNodeStats::extract(task->taskStats(), partialNodeId)
+          .customSum(
+              exec::HashAggregationStatNames::kToIntermediateFastPathCalls));
 }
 
 } // namespace

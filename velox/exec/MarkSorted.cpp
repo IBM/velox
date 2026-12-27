@@ -46,10 +46,7 @@ MarkSorted::MarkSorted(
   const auto& sortingKeys = planNode->sortingKeys();
   const auto& sortingOrders = planNode->sortingOrders();
 
-  // Set all input columns as identity projection.
-  for (auto i = 0; i < inputType->size(); ++i) {
-    identityProjections_.emplace_back(i, i);
-  }
+  identityProjections_ = IdentityProjection::passThrough(inputType->size());
 
   // Map the marker result (results_[0]) to the last column position in output,
   // immediately after all input columns.

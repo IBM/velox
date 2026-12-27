@@ -365,8 +365,7 @@ void FixedPointLoop::addSplit(
   // running it, held until that sub-task exists.
   // finish() stores the terminal phase before it takes splitsMutex_ to release
   // the splits held, so a split it does not find is released here.
-  if (const Phase phase = phase_; phase == Phase::kFinalized ||
-      phase == Phase::kFailed || phase == Phase::kAbandoned) {
+  if (finished()) {
     releaseRemoteSplitLocked(planNodeId, split);
     return;
   }
@@ -451,6 +450,12 @@ void FixedPointLoop::abandon() {
   if (leaveCreated(Phase::kAbandoned) == Phase::kCreated) {
     finish(Phase::kAbandoned);
   }
+}
+
+bool FixedPointLoop::finished() const {
+  const Phase phase = phase_;
+  return phase == Phase::kFinalized || phase == Phase::kFailed ||
+      phase == Phase::kAbandoned;
 }
 
 FixedPointLoop::Phase FixedPointLoop::leaveCreated(Phase next) {

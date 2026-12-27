@@ -222,11 +222,13 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
       TypeKind kind,
       bool providesCustomComparison,
       bool isPrimitiveType,
-      bool isFixedWidth)
+      bool isFixedWidth,
+      bool containsUnknown)
       : kind_{kind},
         providesCustomComparison_{providesCustomComparison},
         isPrimitiveType_{isPrimitiveType},
-        isFixedWidth_{isFixedWidth} {}
+        isFixedWidth_{isFixedWidth},
+        containsUnknown_{containsUnknown} {}
 
   TypeKind kind() const {
     return kind_;
@@ -384,7 +386,10 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
 
   bool isDate() const;
 
-  bool containsUnknown() const;
+  /// Returns true if this type or a type nested in it at any depth is UNKNOWN.
+  bool containsUnknown() const {
+    return containsUnknown_;
+  }
 
   template <typename T>
   std::string valueToString(T value) const;
@@ -414,6 +419,9 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
   // not need a virtual call.
   const bool isPrimitiveType_;
   const bool isFixedWidth_;
+  // Determined by the kind and the children. It is stored so that the accessor
+  // does not walk the children.
+  const bool containsUnknown_;
 };
 
 #undef VELOX_FLUENT_CAST
@@ -442,14 +450,16 @@ class TypeBase : public Type {
             KIND,
             false,
             TypeTraits<KIND>::isPrimitiveType,
-            TypeTraits<KIND>::isFixedWidth} {}
+            TypeTraits<KIND>::isFixedWidth,
+            KIND == TypeKind::UNKNOWN} {}
 
   constexpr explicit TypeBase(ProvideCustomComparison tag)
       : Type{
             KIND,
             true,
             TypeTraits<KIND>::isPrimitiveType,
-            TypeTraits<KIND>::isFixedWidth} {
+            TypeTraits<KIND>::isFixedWidth,
+            KIND == TypeKind::UNKNOWN} {
     static_assert(
         kindCanProvideCustomComparison<KIND>::value,
         "Custom comparisons are only supported for primitive types that are fixed width.");
@@ -474,6 +484,16 @@ class TypeBase : public Type {
   std::span<const TypeParameter> parameters() const override {
     return {};
   }
+
+ protected:
+  // For complex types, whose children decide 'containsUnknown'.
+  constexpr explicit TypeBase(bool containsUnknown)
+      : Type{
+            KIND,
+            false,
+            TypeTraits<KIND>::isPrimitiveType,
+            TypeTraits<KIND>::isFixedWidth,
+            containsUnknown} {}
 };
 
 template <TypeKind KIND>

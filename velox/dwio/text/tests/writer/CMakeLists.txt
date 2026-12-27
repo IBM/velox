@@ -39,3 +39,25 @@ target_link_libraries(
   GTest::gtest
   fmt::fmt
 )
+
+add_executable(velox_text_writer_arbitration_test TextWriterArbitrationTest.cpp)
+
+add_test(
+  NAME velox_text_writer_arbitration_test
+  COMMAND velox_text_writer_arbitration_test
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(
+  velox_text_writer_arbitration_test
+  velox_dwio_text_writer
+  velox_dwio_text_writer_register
+  velox_exec
+  velox_memory
+  velox_link_libs
+  Folly::folly
+  ${TEST_LINK_LIBS}
+  GTest::gtest
+  GTest::gtest_main
+  fmt::fmt
+)

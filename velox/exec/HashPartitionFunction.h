@@ -89,6 +89,12 @@ class HashPartitionFunctionSpec : public core::PartitionFunctionSpec {
 
   std::string toString() const override;
 
+  /// Returns the channels of the keys in the input type, with
+  /// 'kConstantChannel' for a constant key.
+  const std::vector<column_index_t>& keyChannels() const {
+    return keyChannels_;
+  }
+
   folly::dynamic serialize() const override;
 
   static core::PartitionFunctionSpecPtr deserialize(

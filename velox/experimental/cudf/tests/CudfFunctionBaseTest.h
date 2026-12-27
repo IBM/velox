@@ -100,12 +100,7 @@ class CudfFunctionBaseTest : public velox::functions::test::FunctionBaseTest {
     // the cuDF result back through Arrow.
     auto outputType = ROW({"c0"}, {optimized->type()});
     auto result = velox::cudf_velox::with_arrow::toVeloxColumn(
-        resultTable,
-        pool_.get(),
-        outputType,
-        "",
-        stream,
-        cudf::get_current_device_resource_ref());
+        resultTable, pool_.get(), outputType, "", stream, mr);
     result->setType(outputType);
     return result->childAt(0);
   }

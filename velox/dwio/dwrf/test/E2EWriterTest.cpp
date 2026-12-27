@@ -285,9 +285,10 @@ class E2EWriterTest : public testing::Test {
   std::shared_ptr<MemoryPool> leafPool_;
 };
 
-// Writes a DWRF file with 'fileSchema' and per-node iceberg.id attributes, then
+// Writes a DWRF file with 'fileSchema' and per-node field id attributes, then
 // opens it with ColumnMappingMode::kFieldId against 'tableSchema'/'fieldIds'
-// and returns the reader's (field-id-renamed) row type.
+// and the field id attribute 'fieldIdAttributeKey', requiring field ids if
+// 'requireFieldIds', and returns the reader's (field-id-renamed) row type.
 RowTypePtr readWithFieldIds(
     memory::MemoryPool* rootPool,
     memory::MemoryPool* leafPool,
@@ -296,7 +297,9 @@ RowTypePtr readWithFieldIds(
         uint32_t,
         std::vector<std::pair<std::string, std::string>>>& schemaAttributes,
     const RowTypePtr& tableSchema,
-    const std::vector<dwio::common::ParquetFieldId>& fieldIds) {
+    const std::vector<dwio::common::FieldId>& fieldIds,
+    const std::string& fieldIdAttributeKey,
+    bool requireFieldIds) {
   auto sink = std::make_unique<MemorySink>(
       16 * 1024 * 1024, dwio::common::FileSink::Options{.pool = leafPool});
   auto* sinkPtr = sink.get();
@@ -316,6 +319,8 @@ RowTypePtr readWithFieldIds(
   readerOpts.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
   readerOpts.setFileSchema(tableSchema);
   readerOpts.setFieldIds(fieldIds);
+  readerOpts.setFieldIdAttributeKey(fieldIdAttributeKey);
+  readerOpts.setRequireFieldIds(requireFieldIds);
   std::string_view data(sinkPtr->data(), sinkPtr->size());
   auto reader = std::make_unique<dwrf::DwrfReader>(
       readerOpts,
@@ -339,13 +344,15 @@ TEST_F(E2EWriterTest, fieldIdMappingRenameReorderDrop) {
        {2, {{"iceberg.id", "2"}}},
        {3, {{"iceberg.id", "3"}}}},
       tableSchema,
-      {{3, {}}, {1, {}}, {9, {}}});
+      {{3, {}}, {1, {}}, {9, {}}},
+      /*fieldIdAttributeKey=*/"",
+      /*requireFieldIds=*/false);
 
   // File order is preserved; matched columns take the requested name, the
   // dropped column (id 2) gets a non-colliding sentinel name.
   ASSERT_EQ(rowType->size(), 3);
   EXPECT_EQ(rowType->nameOf(0), "a");
-  EXPECT_EQ(rowType->nameOf(1), "$dwrf_unmatched_2");
+  EXPECT_EQ(rowType->nameOf(1), "$unmatched_2");
   EXPECT_EQ(rowType->nameOf(2), "c2");
 }
 
@@ -372,10 +379,12 @@ TEST_F(E2EWriterTest, fieldIdMappingDropReaddSameName) {
       fileSchema,
       {{1, {{"iceberg.id", "5"}}}},
       tableSchema,
-      {{9, {}}});
+      {{9, {}}},
+      /*fieldIdAttributeKey=*/"",
+      /*requireFieldIds=*/false);
 
   ASSERT_EQ(rowType->size(), 1);
-  EXPECT_EQ(rowType->nameOf(0), "$dwrf_unmatched_1");
+  EXPECT_EQ(rowType->nameOf(0), "$unmatched_1");
 }
 
 TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
@@ -384,8 +393,7 @@ TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
   // Requested struct reorders children and renames y->y2; ids: s=10, x=11,
   // y=12.
   auto tableSchema = ROW({"s"}, {ROW({"y2", "x"}, {INTEGER(), INTEGER()})});
-  std::vector<dwio::common::ParquetFieldId> fieldIds{
-      {10, {{12, {}}, {11, {}}}}};
+  std::vector<dwio::common::FieldId> fieldIds{{10, {{12, {}}, {11, {}}}}};
   auto rowType = readWithFieldIds(
       rootPool_.get(),
       leafPool_.get(),
@@ -394,7 +402,9 @@ TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
        {2, {{"iceberg.id", "11"}}},
        {3, {{"iceberg.id", "12"}}}},
       tableSchema,
-      fieldIds);
+      fieldIds,
+      /*fieldIdAttributeKey=*/"",
+      /*requireFieldIds=*/false);
 
   // Nested children keep file order but take the requested names matched by id.
   ASSERT_EQ(rowType->size(), 1);
@@ -402,6 +412,153 @@ TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
   ASSERT_EQ(nested.size(), 2);
   EXPECT_EQ(nested.nameOf(0), "x");
   EXPECT_EQ(nested.nameOf(1), "y2");
+}
+
+TEST_F(E2EWriterTest, fieldIdMappingAttributeKey) {
+  // File node ids: 0=root, 1=a, 2=b. Paimon writes its field ids in the
+  // 'paimon.id' attribute.
+  auto fileSchema = ROW({{"a", INTEGER()}, {"b", BIGINT()}});
+  // Requested: b renamed to b2 and reordered first.
+  auto tableSchema = ROW({{"b2", BIGINT()}, {"a", INTEGER()}});
+  const decltype(dwrf::DwrfWriterOptions::schemaAttributes) schemaAttributes{
+      {1, {{"paimon.id", "1"}}}, {2, {{"paimon.id", "2"}}}};
+  {
+    auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        schemaAttributes,
+        tableSchema,
+        {{2, {}}, {1, {}}},
+        "paimon.id",
+        /*requireFieldIds=*/false);
+    ASSERT_EQ(rowType->size(), 2);
+    EXPECT_EQ(rowType->nameOf(0), "a");
+    EXPECT_EQ(rowType->nameOf(1), "b2");
+  }
+  {
+    // Without a key, the reader reads the 'iceberg.id' attribute and finds no
+    // field id, so it matches the columns by position, as for a file without
+    // attributes.
+    auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        schemaAttributes,
+        tableSchema,
+        {{2, {}}, {1, {}}},
+        /*fieldIdAttributeKey=*/"",
+        /*requireFieldIds=*/false);
+    ASSERT_EQ(rowType->size(), 2);
+    EXPECT_EQ(rowType->nameOf(0), "b2");
+    EXPECT_EQ(rowType->nameOf(1), "a");
+  }
+}
+
+TEST_F(E2EWriterTest, fieldIdMappingRequireFieldIds) {
+  // File node ids: 0=root, 1=a, 2=s, 3=s.x, 4=s.y, 5=l, 6=l's elements, 7=p,
+  // 8=m, 9=m's keys, 10=m's values.
+  const auto fileSchema = ROW({
+      {"a", INTEGER()},
+      {"s", ROW({"x", "y"}, INTEGER())},
+      {"l", ARRAY(ROW("p", INTEGER()))},
+      {"m", MAP(INTEGER(), INTEGER())},
+  });
+  const auto tableSchema = ROW({
+      {"a2", INTEGER()},
+      {"s2", ROW({"x2", "y2"}, INTEGER())},
+      {"l2", ARRAY(ROW("p2", INTEGER()))},
+      {"m2", MAP(INTEGER(), INTEGER())},
+  });
+  const std::vector<dwio::common::FieldId> fieldIds{
+      {1, {}},
+      {2, {{3, {}}, {4, {}}}},
+      {5, {{6, {{7, {}}}}}},
+      {8, {{9, {}}, {10, {}}}},
+  };
+  // Every field of a ROW has a field id, but the elements of l and the keys
+  // and values of m have none.
+  const decltype(dwrf::DwrfWriterOptions::schemaAttributes) schemaAttributes{
+      {1, {{"iceberg.id", "1"}}},
+      {2, {{"iceberg.id", "2"}}},
+      {3, {{"iceberg.id", "3"}}},
+      {4, {{"iceberg.id", "4"}}},
+      {5, {{"iceberg.id", "5"}}},
+      {7, {{"iceberg.id", "7"}}},
+      {8, {{"iceberg.id", "8"}}},
+  };
+  {
+    const auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        schemaAttributes,
+        tableSchema,
+        fieldIds,
+        /*fieldIdAttributeKey=*/"",
+        /*requireFieldIds=*/true);
+    EXPECT_EQ(rowType->toString(), tableSchema->toString());
+  }
+  {
+    // s.y has no field id.
+    auto attributes = schemaAttributes;
+    attributes.erase(4);
+    VELOX_ASSERT_USER_THROW(
+        readWithFieldIds(
+            rootPool_.get(),
+            leafPool_.get(),
+            fileSchema,
+            attributes,
+            tableSchema,
+            fieldIds,
+            /*fieldIdAttributeKey=*/"",
+            /*requireFieldIds=*/true),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "y in <InMemoryReadFile>");
+  }
+  {
+    // The file has no field ids, so by default the reader renames its columns
+    // by position.
+    VELOX_ASSERT_USER_THROW(
+        readWithFieldIds(
+            rootPool_.get(),
+            leafPool_.get(),
+            fileSchema,
+            /*schemaAttributes=*/{},
+            tableSchema,
+            fieldIds,
+            /*fieldIdAttributeKey=*/"",
+            /*requireFieldIds=*/true),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "a in <InMemoryReadFile>");
+    const auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        /*schemaAttributes=*/{},
+        tableSchema,
+        fieldIds,
+        /*fieldIdAttributeKey=*/"",
+        /*requireFieldIds=*/false);
+    EXPECT_EQ(rowType->toString(), tableSchema->toString());
+  }
+  {
+    // s2 has no field id for y2.
+    auto missingFieldIds = fieldIds;
+    missingFieldIds[1].children.pop_back();
+    VELOX_ASSERT_USER_THROW(
+        readWithFieldIds(
+            rootPool_.get(),
+            leafPool_.get(),
+            fileSchema,
+            schemaAttributes,
+            tableSchema,
+            missingFieldIds,
+            /*fieldIdAttributeKey=*/"",
+            /*requireFieldIds=*/true),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: <InMemoryReadFile>");
+  }
 }
 
 // This test can be run to generate test files. Run it with following command
@@ -915,6 +1072,22 @@ TEST_F(E2EWriterTest, flatMapVectorIntoMapColumn) {
       BaseVector::wrapInDictionary(nullptr, indices, map->size(), flatMap),
       BaseVector::wrapInDictionary(nullptr, indices, map->size(), map),
       false);
+  testRoundTrip(
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), flatMap),
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), map),
+      true);
+
+  auto noNullsMap =
+      maker.mapVector({0, 2, 2, 4, 4, 5}, map->mapKeys(), map->mapValues());
+  auto noNullsFlatMap = FlatMapVector::fromMapVector(*noNullsMap);
+  for (const auto flatColumn : {false, true}) {
+    testRoundTrip(
+        BaseVector::wrapInDictionary(
+            nullptr, indices, noNullsMap->size(), noNullsFlatMap),
+        BaseVector::wrapInDictionary(
+            nullptr, indices, noNullsMap->size(), noNullsMap),
+        flatColumn);
+  }
 }
 
 TEST_F(E2EWriterTest, flatMapConfigSingleColumn) {

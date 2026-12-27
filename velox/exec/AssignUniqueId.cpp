@@ -42,10 +42,7 @@ AssignUniqueId::AssignUniqueId(
   uniqueValueMask_ = static_cast<int64_t>(uniqueTaskId) << 40;
 
   const auto numColumns = planNode->outputType()->size();
-  identityProjections_.reserve(numColumns - 1);
-  for (column_index_t i = 0; i < numColumns - 1; ++i) {
-    identityProjections_.emplace_back(i, i);
-  }
+  identityProjections_ = IdentityProjection::passThrough(numColumns - 1);
 
   resultProjections_.emplace_back(0, numColumns - 1);
   results_.resize(1);

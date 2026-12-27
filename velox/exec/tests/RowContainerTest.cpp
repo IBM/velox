@@ -3027,6 +3027,101 @@ TEST_F(RowContainerTest, setAllNull) {
   ASSERT_FALSE(isInitialized());
 }
 
+TEST_F(RowContainerTest, extractStringView) {
+  const std::string singleChunkText(40, 's');
+  const std::string multiChunkText(200, 'm');
+  RowContainer container({VARCHAR()}, {}, pool_.get());
+  const auto strInput =
+      makeFlatVector<std::string>({"z", singleChunkText, multiChunkText});
+  const DecodedVector strDecoded(*strInput);
+  const std::vector<char*> rows{
+      container.newRow(), container.newRow(), container.newRow()};
+  for (vector_size_t i{0}; i < strInput->size(); ++i) {
+    container.store(strDecoded, i, rows[i], 0);
+  }
+
+  // Fragment the allocator so 'multiChunkText' spans multiple chunks (< 64B
+  // first chunk).
+  auto& allocator = container.stringAllocator();
+  std::vector<HashStringAllocator::Header*> blocks;
+  blocks.reserve(16);
+  for (int i{0}; i < 16; ++i) {
+    blocks.push_back(allocator.allocate(56));
+  }
+  for (size_t i{0}; i < blocks.size(); i += 2) {
+    allocator.free(blocks[i]);
+  }
+  ByteOutputStream stream(&allocator);
+  const auto position = allocator.newWrite(stream);
+  stream.appendStringView(StringView(multiChunkText));
+  allocator.finishWrite(stream, 0);
+  const StringView inPieces(
+      reinterpret_cast<char*>(position.position),
+      static_cast<int32_t>(multiChunkText.size()));
+  ASSERT_LT(HashStringAllocator::headerOf(inPieces.data())->size(), 64);
+  const auto strCol = container.columnAt(0);
+  *reinterpret_cast<StringView*>(rows[2] + strCol.offset()) = inPieces;
+
+  BufferPtr storage;
+  bool truncated{true};
+  // Inline and single-chunk strings return zero-copy views without allocating
+  // 'storage'.
+  const auto inlineView =
+      container.extractStringView(rows[0], strCol, storage, truncated, 16);
+  EXPECT_EQ(inlineView.str(), "z");
+  EXPECT_FALSE(truncated);
+  EXPECT_EQ(storage, nullptr);
+
+  truncated = true;
+  const auto singleChunkView =
+      container.extractStringView(rows[1], strCol, storage, truncated, 16);
+  EXPECT_EQ(singleChunkView.str(), singleChunkText);
+  EXPECT_FALSE(truncated);
+  EXPECT_EQ(storage, nullptr);
+
+  // Multi-chunk string: truncated to 16B, grown to 64B, reused for 32B without
+  // reallocation, then extracted in full (both bounded and std::nullopt).
+  const auto prefix16 =
+      container.extractStringView(rows[2], strCol, storage, truncated, 16);
+  EXPECT_EQ(prefix16.str(), multiChunkText.substr(0, 16));
+  EXPECT_TRUE(truncated);
+  ASSERT_NE(storage, nullptr);
+  EXPECT_EQ(storage->size(), 16);
+
+  const auto prefix64 =
+      container.extractStringView(rows[2], strCol, storage, truncated, 64);
+  EXPECT_EQ(prefix64.str(), multiChunkText.substr(0, 64));
+  EXPECT_TRUE(truncated);
+  EXPECT_EQ(storage->size(), 64);
+
+  const auto* bufferPtrBeforeReuse = storage.get();
+  const auto prefix32 =
+      container.extractStringView(rows[2], strCol, storage, truncated, 32);
+  EXPECT_EQ(prefix32.str(), multiChunkText.substr(0, 32));
+  EXPECT_TRUE(truncated);
+  EXPECT_EQ(storage.get(), bufferPtrBeforeReuse);
+  EXPECT_EQ(storage->size(), 32);
+
+  const auto fullView =
+      container.extractStringView(rows[2], strCol, storage, truncated, 300);
+  EXPECT_EQ(fullView.str(), multiChunkText);
+  EXPECT_FALSE(truncated);
+  EXPECT_EQ(storage->size(), multiChunkText.size());
+
+  const auto unboundedView =
+      container.extractStringView(rows[2], strCol, storage, truncated);
+  EXPECT_EQ(unboundedView.str(), multiChunkText);
+  EXPECT_FALSE(truncated);
+  EXPECT_EQ(storage->size(), multiChunkText.size());
+
+  VELOX_ASSERT_THROW(
+      container.extractStringView(rows[0], strCol, storage, truncated, 0),
+      "maxBytes must be positive");
+  VELOX_ASSERT_THROW(
+      container.extractStringView(rows[2], strCol, storage, truncated, 0),
+      "maxBytes must be positive");
+}
+
 VELOX_INSTANTIATE_TEST_SUITE_P(
     RowContainerTest,
     RowContainerTest,

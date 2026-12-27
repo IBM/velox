@@ -160,7 +160,7 @@ TEST(ConnectorTest, builderPreservesConfiguredFields) {
   auto queryCtx = core::QueryCtx::Builder().pool(connectorPool).build();
   config::ConfigBase sessionProperties({});
   common::SpillConfig spillConfig{};
-  const common::PrefixSortConfig prefixSortConfig{64, 16, 8};
+  const common::PrefixSortConfig prefixSortConfig{64, 16, 8, true};
   auto evaluator = std::make_unique<exec::SimpleExpressionEvaluator>(
       queryCtx.get(), operatorPool.get());
   auto* evaluatorPtr = evaluator.get();
@@ -194,6 +194,7 @@ TEST(ConnectorTest, builderPreservesConfiguredFields) {
   EXPECT_EQ(connectorQueryCtx->prefixSortConfig().maxNormalizedKeyBytes, 64);
   EXPECT_EQ(connectorQueryCtx->prefixSortConfig().minNumRows, 16);
   EXPECT_EQ(connectorQueryCtx->prefixSortConfig().maxStringPrefixLength, 8);
+  EXPECT_TRUE(connectorQueryCtx->prefixSortConfig().packedPrefixEnabled);
   EXPECT_EQ(connectorQueryCtx->expressionEvaluator(), evaluatorPtr);
   EXPECT_EQ(connectorQueryCtx->cache(), &cache);
   EXPECT_EQ(connectorQueryCtx->queryId(), "query");

@@ -97,8 +97,8 @@ struct ArrayContainsFunction {
 
   bool callNullable(
       bool& out,
-      const arg_type<Array<Generic<T1>>>* array,
-      const arg_type<Generic<T1>>* element) {
+      const arg_type<Array<Comparable<T1>>>* array,
+      const arg_type<Comparable<T1>>* element) {
     if (array == nullptr) {
       return false;
     }
@@ -113,15 +113,15 @@ struct ArraysOverlapFunction {
 
   bool callNullable(
       bool& out,
-      const arg_type<Array<Generic<T1>>>* left,
-      const arg_type<Array<Generic<T1>>>* right) {
+      const arg_type<Array<Comparable<T1>>>* left,
+      const arg_type<Array<Comparable<T1>>>* right) {
     if (left == nullptr || right == nullptr) {
       return false;
     }
     out = std::any_of(right->begin(), right->end(), [&](const auto& entry) {
       if (!entry.has_value()) {
         return containsNullAsValue(
-            *left, static_cast<const arg_type<Generic<T1>>*>(nullptr));
+            *left, static_cast<const arg_type<Comparable<T1>>*>(nullptr));
       }
       const auto element = entry.value();
       return containsNullAsValue(*left, &element);
@@ -149,13 +149,13 @@ void registerFunctions(std::string_view prefix) {
   registerFunction<
       ArrayContainsFunction,
       bool,
-      Array<Generic<T1>>,
-      Generic<T1>>({name + "array_contains"});
+      Array<Comparable<T1>>,
+      Comparable<T1>>({name + "array_contains"});
   registerFunction<
       ArraysOverlapFunction,
       bool,
-      Array<Generic<T1>>,
-      Array<Generic<T1>>>({name + "arrays_overlap"});
+      Array<Comparable<T1>>,
+      Array<Comparable<T1>>>({name + "arrays_overlap"});
 }
 
 } // namespace facebook::velox::functions::axiom

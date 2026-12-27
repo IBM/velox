@@ -382,6 +382,7 @@ RowVectorPtr JoinFuzzer::execute(
             << plan.plan->toString(true, true);
 
   test::AssertQueryBuilder builder(plan.plan);
+  builder.configs(test::randomPrefixSortConfigs(rng_, /*logConfigs=*/true));
   for (const auto& [planNodeId, nodeSplits] : plan.splits) {
     builder.splits(planNodeId, nodeSplits);
   }

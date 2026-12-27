@@ -156,6 +156,14 @@ BlockingReason NestedLoopJoinProbe::isBlocked(ContinueFuture* future) {
       }
 
       setState(ProbeOperatorState::kRunning);
+      // An inner join with no build rows produces nothing: with early finish
+      // enabled, the probe side is not read.
+      if (isBuildSideEmpty() && isInnerJoin(joinType_) &&
+          operatorCtx_->driverCtx()
+              ->queryConfig()
+              .nestedLoopJoinFinishEarlyOnEmptyBuild()) {
+        noMoreInput();
+      }
       return BlockingReason::kNotBlocked;
     }
     default:

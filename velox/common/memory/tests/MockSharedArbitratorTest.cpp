@@ -791,43 +791,67 @@ TEST_F(MockSharedArbitrationTest, extraConfigs) {
 
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::reservedCapacity(configs),
-      "Invalid capacity string 'invalid'");
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kReservedCapacity));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolInitialCapacity(configs),
-      "Invalid capacity string 'invalid'");
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolInitialCapacity));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolReservedCapacity(configs),
-      "Invalid capacity string 'invalid'");
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolReservedCapacity));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::maxMemoryArbitrationTimeNs(configs),
       "Invalid duration 'invalid'");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationEnabled(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationEnabled));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::checkUsageLeak(configs),
-      "Failed while parsing SharedArbitrator configs");
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kCheckUsageLeak));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolMinReclaimBytes(configs),
-      "Invalid capacity string 'invalid'");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolMinReclaimBytes));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolMinReclaimPct(configs),
-      "Failed while parsing SharedArbitrator configs");
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kMemoryPoolMinReclaimPct));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolAbortCapacityLimit(configs),
-      "Invalid capacity string 'invalid'");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolAbortCapacityLimit));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationMemoryReclaimPct(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationMemoryReclaimPct));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::memoryReclaimThreadsHwMultiplier(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kMemoryReclaimThreadsHwMultiplier));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationWithoutSpill(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationWithoutSpill));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationAbortTimeRatio(configs),
-      "Failed while parsing SharedArbitrator configs");
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationAbortTimeRatio));
   // Invalid memory reclaim executor hw multiplier.
   VELOX_ASSERT_THROW(
       setupMemory({.memoryReclaimThreadsHwMultiplier = -1}),

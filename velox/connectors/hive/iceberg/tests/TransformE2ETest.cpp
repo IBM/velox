@@ -735,14 +735,14 @@ TEST_F(TransformE2ETest, dateIdentityPartitionWithFilter) {
            "c_date",
            connector::FileColumnHandle::ColumnType::kPartitionKey,
            DATE(),
-           parquet::ParquetFieldId{1, {}},
+           dwio::common::FieldId{1, {}},
            std::vector<common::Subfield>{})},
       {"c_value",
        std::make_shared<IcebergColumnHandle>(
            "c_value",
            connector::FileColumnHandle::ColumnType::kRegular,
            INTEGER(),
-           parquet::ParquetFieldId{2, {}})},
+           dwio::common::FieldId{2, {}})},
   };
 
   test::IcebergPlanBuilder planBuilder;

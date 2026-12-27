@@ -154,7 +154,7 @@ void WaveVector::toOperand(Operand* operand) const {
   }
 }
 
-void WaveVector::ensureFields() {
+void WaveVector::ensureFields(bool withOverrides) {
   VELOX_CHECK_EQ(kind_, TypeKind::ROW);
   const auto& rowType = type_->asRow();
   if (children_.empty()) {
@@ -165,9 +165,11 @@ void WaveVector::ensureFields() {
   for (auto& child : children_) {
     child->resize(size_, true);
     if (child->kind_ == TypeKind::ARRAY || child->kind_ == TypeKind::MAP) {
-      child->ensureOverrides();
+      if (withOverrides) {
+        child->ensureOverrides();
+      }
     } else if (child->kind_ == TypeKind::ROW) {
-      child->ensureFields();
+      child->ensureFields(withOverrides);
     }
   }
 }
@@ -857,8 +859,10 @@ VectorPtr WaveVector::toVeloxBase(
     case TypeKind::ROW: {
       std::vector<VectorPtr> children;
       children.reserve(children_.size());
+      // The fields have the rows of the struct. Rows that are not selected,
+      // e.g. that a filter in a scan dropped, may not be written.
       for (auto& child : children_) {
-        children.push_back(child->toVeloxBase(pool, size));
+        children.push_back(child->toVeloxBase(pool, size, selected));
       }
       return std::make_shared<RowVector>(
           pool, type_, veloxNulls(size), size, std::move(children));

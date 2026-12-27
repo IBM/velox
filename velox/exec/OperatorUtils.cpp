@@ -86,13 +86,36 @@ void complexGatherCopy(
     const std::vector<const RowVector*>& sources,
     const std::vector<vector_size_t>& sourceIndices,
     column_index_t sourceChannel) {
-  for (int i = 0; i < count; ++i) {
-    target->copy(
-        sources[i]->childAt(sourceChannel).get(),
-        targetIndex + i,
-        sourceIndices[i],
-        1);
+  // Copies each run of consecutive rows of one source with one range, and all
+  // the ranges of one source with one copyRanges(), which costs about as much
+  // as a copy of a single row.
+  std::vector<BaseVector::CopyRange> ranges;
+  const BaseVector* source{nullptr};
+  const auto flush = [&] {
+    if (!ranges.empty()) {
+      target->copyRanges(source, ranges);
+      ranges.clear();
+    }
+  };
+  for (vector_size_t i = 0; i < count; ++i) {
+    const auto* rowSource = sources[i]->childAt(sourceChannel).get();
+    if (rowSource != source) {
+      flush();
+      source = rowSource;
+    }
+    const auto sourceIndex = sourceIndices[i];
+    if (!ranges.empty() &&
+        ranges.back().sourceIndex + ranges.back().count == sourceIndex) {
+      ++ranges.back().count;
+      continue;
+    }
+    ranges.push_back({
+        .sourceIndex = sourceIndex,
+        .targetIndex = targetIndex + i,
+        .count = 1,
+    });
   }
+  flush();
 }
 
 void gatherCopy(

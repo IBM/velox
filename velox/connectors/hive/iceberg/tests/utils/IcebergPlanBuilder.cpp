@@ -39,7 +39,7 @@ connector::ColumnHandlePtr IcebergTableScanBuilder::buildConnectorColumnHandle(
       name,
       FileColumnHandle::ColumnType::kRegular,
       type,
-      parquet::ParquetFieldId{fieldId, {}});
+      dwio::common::FieldId{fieldId, {}});
 }
 
 namespace {
@@ -103,7 +103,7 @@ IcebergTableScanBuilder::buildConnectorTableHandle(
               columnName,
               FileColumnHandle::ColumnType::kRegular,
               dataColumns->childAt(i),
-              parquet::ParquetFieldId{fieldId, {}}));
+              dwio::common::FieldId{fieldId, {}}));
     }
   }
 

@@ -26,6 +26,8 @@
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/VectorTypeUtils.h"
 
+#include <string_view>
+
 namespace facebook::velox::exec {
 
 class Aggregate;
@@ -435,6 +437,11 @@ class RowContainer {
     return layout_.countOffset != 0;
   }
 
+  /// Whether rows have a probed flag, for right and full outer joins.
+  bool hasProbedFlag() const {
+    return layout_.probedFlagOffset != 0;
+  }
+
   /// The allocator of the variable-width data of rows: strings and complex
   /// type values of columns, and the variable-width state of accumulators.
   HashStringAllocator& stringAllocator() {
@@ -515,6 +522,10 @@ class RowContainer {
       const FlatVector<StringView>& vector,
       vector_size_t index,
       char* row);
+
+  /// Copies serialized row bytes produced by 'extractSerializedRows' into the
+  /// container.
+  void storeSerializedRow(std::string_view serialized, char* row);
 
   // Reading values.
 
@@ -633,6 +644,31 @@ class RowContainer {
       return false;
     }
     return std::isnan(valueAt<T>(row, rowColumn.offset()));
+  }
+
+  /// Returns a contiguous view of the non-null string stored at 'rowColumn' in
+  /// 'row'. Returns the full stored StringView directly when the string is
+  /// inline or in a single chunk; otherwise copies up to 'maxBytes' (if set,
+  /// must be > 0; otherwise the full string) bytes into the reusable 'storage'
+  /// buffer (allocating or growing it from this container's memory pool as
+  /// needed) and returns a view into 'storage'. Sets 'truncated' to true when
+  /// the returned view is shorter than the stored string.
+  FOLLY_ALWAYS_INLINE StringView extractStringView(
+      const char* row,
+      const RowColumn& rowColumn,
+      BufferPtr& storage,
+      bool& truncated,
+      std::optional<uint32_t> maxBytes = std::nullopt) const {
+    if (FOLLY_UNLIKELY(maxBytes.has_value() && *maxBytes == 0)) {
+      VELOX_FAIL("maxBytes must be positive");
+    }
+    truncated = false;
+    const auto value = valueAt<StringView>(row, rowColumn.offset());
+    if (value.isInline() ||
+        HashStringAllocator::headerOf(value.data())->size() >= value.size()) {
+      return value;
+    }
+    return extractMultiChunkStringView(value, storage, truncated, maxBytes);
   }
 
   /// Returns the per row size of a fixed size column.
@@ -790,6 +826,12 @@ class RowContainer {
   /// transitioned from false to true.
   FOLLY_DISABLE_THREAD_SANITIZER
   bool testAndSetProbedFlag(char* row);
+
+  /// Clears the 'probed' flag of a single non-null row.
+  void clearProbedFlag(char* row) const {
+    VELOX_DCHECK_NE(layout_.probedFlagOffset, 0);
+    bits::clearBit(row, layout_.probedFlagOffset);
+  }
 
   /// Writes the probed flags of 'rows' into 'result',
   /// which must be a flat BOOLEAN vector. Used by right semi project joins,
@@ -1316,6 +1358,14 @@ class RowContainer {
   uint64_t allocatedRowSize() const {
     return layout_.fixedRowSize + normalizedKeySize_;
   }
+
+  // Copies up to 'maxBytes' (or all bytes if unset) of a multi-chunk
+  // HashStringAllocator string 'value' into 'storage' and sets 'truncated'.
+  StringView extractMultiChunkStringView(
+      StringView value,
+      BufferPtr& storage,
+      bool& truncated,
+      std::optional<uint32_t> maxBytes) const;
 
   // Frees the memory the accumulators of 'rows' hold outside the rows.
   void freeAggregates(std::span<char*> rows);

@@ -27,6 +27,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/partitioning.hpp>
 
+#include <algorithm>
 #include <limits>
 
 namespace facebook::velox::cudf_velox {
@@ -56,8 +57,17 @@ int64_t retainedBytes(const CudfVector& vector) {
 bool CudfLocalPartition::shouldReplace(
     const std::shared_ptr<const core::LocalPartitionNode>& planNode) {
   // Only replace for Hash, Round Robin, and Round Robin Row-Wise Partitioning.
+  if (auto* hashFunctionSpec =
+          dynamic_cast<const exec::HashPartitionFunctionSpec*>(
+              &planNode->partitionFunctionSpec())) {
+    // A constant key has no input column to hash. Without keys the CPU
+    // operator sends every row to the first partition, which this operator
+    // does not implement.
+    const auto& keyChannels = hashFunctionSpec->keyChannels();
+    return !keyChannels.empty() &&
+        std::ranges::find(keyChannels, kConstantChannel) == keyChannels.end();
+  }
   if (isAnyOf<
-          exec::HashPartitionFunctionSpec,
           exec::RoundRobinPartitionFunctionSpec,
           core::GatherPartitionFunctionSpec>(
           &planNode->partitionFunctionSpec())) {
@@ -88,52 +98,19 @@ CudfLocalPartition::CudfLocalPartition(
       queues_{
           ctx->task->getLocalExchangeQueues(ctx->splitGroupId, planNode->id())},
       numPartitions_{queues_.size()} {
-  // Following is IMO a hacky way to get the partition key indices. It is to
-  // workaround the fact that the partition spec constructs the hash function
-  // directly and has no public methods to get the partition key indices.
-
-  // When the operator is of type kRepartition, the partition spec is a string
-  // in the format "HASH(key1, key2, ...)"
-  // We're going to extract the keys between HASH( and ) and find their indices
-  // in the output row type.
-
   // When operator is of type kGather, we don't need to store any partition key
   // indices because we're going to merge all the incoming streams together.
-
-  // Get partition function specification string
   std::string spec = planNode->partitionFunctionSpec().toString();
   auto* hashFunctionSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
       &planNode->partitionFunctionSpec());
 
-  // Only parse keys if it's a hash function
   if (hashFunctionSpec) {
-    // Extract keys between HASH( and )
-    size_t start = spec.find("HASH(") + 5;
-    size_t end = spec.find(")", start);
-    if (start != std::string::npos && end != std::string::npos) {
-      std::string keysStr = spec.substr(start, end - start);
-
-      // Split by comma to get individual keys.
-      std::vector<std::string> keys;
-      size_t pos = 0;
-      while ((pos = keysStr.find(",")) != std::string::npos) {
-        std::string key = keysStr.substr(0, pos);
-        keys.push_back(key);
-        keysStr.erase(0, pos + 1);
-      }
-      keys.push_back(keysStr); // Add the last key.
-
-      // Find field indices for each key.
-      const auto& rowType = planNode->outputType();
-      for (const auto& key : keys) {
-        auto trimmedKey = key;
-        // Trim whitespace
-        trimmedKey.erase(0, trimmedKey.find_first_not_of(" "));
-        trimmedKey.erase(trimmedKey.find_last_not_of(" ") + 1);
-
-        auto fieldIndex = rowType->getChildIdx(trimmedKey);
-        partitionKeyIndices_.push_back(fieldIndex);
-      }
+    partitionKeyIndices_ = hashFunctionSpec->keyChannels();
+    for (const auto channel : partitionKeyIndices_) {
+      VELOX_CHECK_NE(
+          channel,
+          kConstantChannel,
+          "CudfLocalPartition does not support a constant hash key");
     }
     partitionFunctionType_ = PartitionFunctionType::kHash;
   } else if (
@@ -208,6 +185,30 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
       const auto partition = counter_ % numPartitions_;
       ++counter_;
       enqueuePartition(partition, cudfVector);
+      return;
+    }
+    if (partitionFunctionType_ == PartitionFunctionType::kRoundRobinRow &&
+        outputType_->size() == 0) {
+      // A cuDF table without columns has no rows to partition, so the row
+      // count is spread instead. Row r goes to partition
+      // (counter_ + r) % numPartitions_, as in cudf::round_robin_partition.
+      const size_t numRows = cudfVector->size();
+      for (size_t i = 0; i < numPartitions_; ++i) {
+        const size_t numPartitionRows =
+            numRows / numPartitions_ + (i < numRows % numPartitions_ ? 1 : 0);
+        if (numPartitionRows == 0) {
+          break;
+        }
+        enqueuePartition(
+            (counter_ + i) % numPartitions_,
+            std::make_shared<CudfVector>(
+                pool(),
+                outputType_,
+                numPartitionRows,
+                std::make_unique<cudf::table>(),
+                stream));
+      }
+      counter_ = (counter_ + numRows) % numPartitions_;
       return;
     }
     auto [partitionedTable, partitionOffsets] = [&]() {

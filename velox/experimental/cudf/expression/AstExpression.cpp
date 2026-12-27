@@ -143,7 +143,7 @@ ColumnOrView ASTExpression::eval(
 bool ASTExpression::canEvaluate(const core::TypedExprPtr& expr) {
   // Keep this in sync with pushExprToTree(); otherwise unsupported field types
   // can recursively select AST/JIT while trying to precompute themselves.
-  return detail::isAstExprSupported(expr);
+  return detail::isAstExprSupported(expr, /*narrowOperands=*/true);
 }
 
 void registerAstEvaluator(int priority) {

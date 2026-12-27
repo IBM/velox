@@ -33,9 +33,11 @@ class PeerGroupComputation {
     bool previousRowConsumed;
   };
 
-  /// Computes peer start and end bounds for rows in [start, end). If the
-  /// previous row is consumed, the result sets previousRowConsumed=true and the
-  /// caller remains responsible for clearing or releasing that state.
+  /// Computes peer start and end bounds for rows in [start, end).
+  /// 'prevPeerStart' and 'prevPeerEnd' must be the peer bounds returned by the
+  /// preceding sequential call (or have prevPeerEnd <= start). If the previous
+  /// row is consumed, the result sets previousRowConsumed=true and the caller
+  /// remains responsible for clearing or releasing that state.
   template <WindowPartitionAccessor Rows>
   static Result compute(
       const Rows& rows,
@@ -47,29 +49,26 @@ class PeerGroupComputation {
       vector_size_t* rawPeerEnds) {
     VELOX_CHECK_LE(start, rows.partitionEnd());
     VELOX_CHECK_LE(end, rows.partitionEnd());
+    VELOX_CHECK_LE(prevPeerEnd, rows.partitionEnd());
 
     auto peerStart = prevPeerStart;
     auto peerEnd = prevPeerEnd;
-    vector_size_t next = start;
-    vector_size_t index = 0;
     bool previousRowConsumed = false;
 
     if (rows.hasPreviousRow() && start < end) {
-      const auto samePeer = rows.previousRowEquals(start);
       previousRowConsumed = true;
-      if (samePeer) {
-        peerEnd = findEnd(rows, start, rows.partitionEnd());
-        for (; next < std::min(end, peerEnd); ++next, ++index) {
-          rawPeerStarts[index] = peerStart;
-          rawPeerEnds[index] = peerEnd - 1;
-        }
+      if (start < peerEnd || rows.previousRowEquals(start)) {
+        // The cached interval is already known to tie. If it ended at the
+        // old buffer boundary, only newly available rows can extend it.
+        peerEnd = findEnd(rows, start, std::max(start + 1, peerEnd));
       }
     }
 
-    for (; next < end; ++next, ++index) {
+    vector_size_t index = 0;
+    for (vector_size_t next = start; next < end; ++next, ++index) {
       if (next == 0 || next >= peerEnd) {
         peerStart = next;
-        peerEnd = findEnd(rows, peerStart, rows.partitionEnd());
+        peerEnd = findEnd(rows, peerStart, peerStart + 1);
       }
 
       rawPeerStarts[index] = peerStart;
@@ -81,12 +80,16 @@ class PeerGroupComputation {
   }
 
  private:
+  // Finds the exclusive end of the peer group containing 'peerStart'. Starts
+  // comparing at 'firstUnknownRow'; rows in [peerStart, firstUnknownRow) must
+  // already be known peers.
   template <WindowPartitionAccessor Rows>
   static vector_size_t findEnd(
       const Rows& rows,
       vector_size_t peerStart,
-      vector_size_t partitionEnd) {
-    auto peerEnd = peerStart + 1;
+      vector_size_t firstUnknownRow) {
+    const auto partitionEnd = rows.partitionEnd();
+    auto peerEnd = firstUnknownRow;
     while (peerEnd < partitionEnd && rows.rowsEqual(peerStart, peerEnd)) {
       ++peerEnd;
     }

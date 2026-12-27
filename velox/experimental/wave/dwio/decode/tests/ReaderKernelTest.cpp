@@ -146,10 +146,10 @@ TEST(ReaderKernelTest, signatureNormalization) {
 TEST(ReaderKernelTest, prepareOps) {
   auto prepare = [](const std::string& function, WaveFilterKind filter) {
     GpuDecode op;
-    op.step = DecodeStep::kNimblePrepare;
-    op.encoding = DecodeStep::kNimble;
+    op.step = DecodeStep::kEncodedPrepare;
+    op.encoding = DecodeStep::kEncoded;
     op.filterKind = filter;
-    op.data.nimble.column.accessorsId = accessorListId(function);
+    op.data.encoded.column.accessorsId = accessorListId(function);
     return op;
   };
   const std::string alphabet =
@@ -202,10 +202,10 @@ TEST(ReaderKernelTest, prepareOps) {
 TEST(ReaderKernelTest, runFilterAndDeltaOps) {
   auto prepare = [](const std::string& function, WaveFilterKind filter) {
     GpuDecode op;
-    op.step = DecodeStep::kNimblePrepare;
-    op.encoding = DecodeStep::kNimble;
+    op.step = DecodeStep::kEncodedPrepare;
+    op.encoding = DecodeStep::kEncoded;
     op.filterKind = filter;
-    op.data.nimble.column.accessorsId = accessorListId(function);
+    op.data.encoded.column.accessorsId = accessorListId(function);
     return op;
   };
   const std::string strings =

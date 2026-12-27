@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace facebook::velox {
 
@@ -35,6 +36,10 @@ struct IdentityProjection {
 
   /// Identifies the destination column.
   uint32_t outputChannel{0};
+
+  /// Returns projections that map each of the first 'numColumns' input channels
+  /// to the same output channel.
+  static std::vector<IdentityProjection> passThrough(uint32_t numColumns);
 };
 
 } // namespace facebook::velox

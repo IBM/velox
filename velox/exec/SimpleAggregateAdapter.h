@@ -239,12 +239,14 @@ concept NonDefaultNullAccumulator =
 ///   behavior, where rows with a null argument produce null without a call;
 ///   otherwise optional_arg_type<T1>, ....
 /// - static fillEmptyIntermediate(out): writes the intermediate result of a
-///   group that received no input, which the merge companion uses for
-///   masked-out and null rows when it abandons partial aggregation. Returns
-///   bool, false for a null result, or void when the result is never null.
+///   group that received no input, which toIntermediate uses for masked-out
+///   rows, and the merge companion for masked-out and null rows, when they
+///   abandon partial aggregation. Returns bool, false for a null result, or
+///   void when the result is never null.
 ///   Only functions that set default_null_behavior_ to false define it,
-///   because the adapter writes null for the others. Without it, the merge
-///   companion falls back to creating fake groups.
+///   because the adapter writes null for the others. Those that define
+///   toIntermediate must define it. Without it, the merge companion falls
+///   back to creating fake groups.
 ///
 /// Optional members of AccumulatorType:
 /// - is_fixed_size_ (default true): false when the accumulator allocates from
@@ -416,6 +418,13 @@ class SimpleAggregateAdapter : public Aggregate {
       !(aggregate_default_null_behavior_ && support_fill_empty_intermediate_),
       "Functions with default null behavior must not define "
       "fillEmptyIntermediate, because the adapter writes null for them.");
+
+  static_assert(
+      aggregate_default_null_behavior_ || !support_to_intermediate_ ||
+          support_fill_empty_intermediate_,
+      "Functions without default null behavior that define toIntermediate "
+      "must define fillEmptyIntermediate, which toIntermediate uses for "
+      "masked-out rows.");
 
   static constexpr bool support_initialize_ = support_initialize<FUNC>::value;
 
@@ -876,6 +885,15 @@ class SimpleAggregateAdapter : public Aggregate {
       toIntermediateWithReaders(rows, writer, readers...);
     });
     writer.finish();
+
+    // Masked-out rows need the intermediate result of an empty group, which is
+    // not always null without default null behavior, e.g. (0, true) for Spark
+    // decimal sum.
+    if constexpr (support_fill_empty_intermediate_) {
+      if (!rows.isAllSelected()) {
+        fillEmptyIntermediate(rows.complement(), result);
+      }
+    }
   }
 
   template <typename... TReader>

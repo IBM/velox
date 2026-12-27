@@ -21,8 +21,9 @@
 
 namespace facebook::velox::connector::paimon {
 
-/// Connector for Paimon table scans. Creates PaimonDataSource and reuses the
-/// common File scan pipeline and DWIO readers for physical file access.
+/// Connector for Paimon table scans and writes. Creates PaimonDataSource, which
+/// reuses the common File scan pipeline and DWIO readers for physical file
+/// access, and PaimonDataSink.
 class PaimonConnector final : public connector::FileConnector {
  public:
   PaimonConnector(
@@ -54,14 +55,14 @@ class PaimonConnector final : public connector::FileConnector {
     return false;
   }
 
-  /// Paimon writes are not supported.
+  /// Creates a PaimonDataSink for writing to a Paimon table.
   std::unique_ptr<DataSink> createDataSink(
       RowTypePtr inputType,
       ConnectorInsertTableHandlePtr connectorInsertTableHandle,
       ConnectorQueryCtx* connectorQueryCtx,
       CommitStrategy commitStrategy) override;
 
-  /// Registers serde for Paimon table, column and split handles.
+  /// Registers serde for Paimon table, insert table, column and split handles.
   /// Callers must register type, filter and expression serde separately.
   static void registerSerDe();
 

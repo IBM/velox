@@ -21,6 +21,7 @@
 #include <gmock/gmock.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -80,8 +81,9 @@ class TransformKeysTest : public SparkFunctionBaseTest {
         }),
         makeNullableFlatVector<int64_t>({std::nullopt, 7}),
     });
-    VELOX_ASSERT_USER_THROW(
+    VELOX_ASSERT_USER_THROW_CODE(
         evaluate("transform_keys(c0, (k, v) -> c1)", data),
+        spark_error_code::kNullMapKey,
         "Cannot use null as map key!");
   }
 

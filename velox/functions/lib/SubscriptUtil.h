@@ -211,14 +211,16 @@ class MapSubscript {
 /// - allowNegativeIndices: if allowed, negative indices accesses elements
 /// from
 ///   last to the first; otherwise, throws.
-/// - nullOnNegativeIndices: returns NULL for negative indices instead of the
-///   behavior described above.
+/// - nullOnIndicesBelowStart: returns NULL for indices below the first valid
+///   index instead of the behavior described above. Covers negative indices,
+///   and index 0 when indexStartsAtOne is set. Only takes effect when
+///   allowNegativeIndices is set.
 /// - allowOutOfBound: if allowed, returns NULL for out of bound accesses; if
 ///   false, throws an exception.
 /// - indexStartsAtOne: whether indices start at zero or one.
 template <
     bool allowNegativeIndices,
-    bool nullOnNegativeIndices,
+    bool nullOnIndicesBelowStart,
     bool allowOutOfBound,
     bool indexStartsAtOne>
 class SubscriptImpl : public exec::Subscript {
@@ -413,8 +415,14 @@ class SubscriptImpl : public exec::Subscript {
     // If array indices start at 1.
     if constexpr (indexStartsAtOne) {
       if (UNLIKELY(index == 0)) {
-        isZeroSubscriptError = true;
-        return 0;
+        if constexpr (allowNegativeIndices && nullOnIndicesBelowStart) {
+          // Index 0 is below the valid range, like a negative index. Map it
+          // to -1 so that getIndex returns NULL for it.
+          return -1;
+        } else {
+          isZeroSubscriptError = true;
+          return 0;
+        }
       }
 
       // If larger than zero, adjust it.
@@ -443,7 +451,7 @@ class SubscriptImpl : public exec::Subscript {
     if (index < 0) {
       // Check if we allow negative indices. If so, adjust.
       if constexpr (allowNegativeIndices) {
-        if constexpr (nullOnNegativeIndices) {
+        if constexpr (nullOnIndicesBelowStart) {
           return -1;
         } else {
           index += arraySize;

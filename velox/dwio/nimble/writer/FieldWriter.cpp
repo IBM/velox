@@ -198,6 +198,70 @@ struct StringConverter {
   }
 };
 
+// Copies the non-null strings of 'values' at 'ranges' into 'buffer' as
+// StringConverter does, with one reserve per group of short strings instead of
+// one per string. Appends a view of each copy to 'data', adds the copied bytes
+// to 'memoryUsed', and records whether each row is non-null in 'nonNulls'.
+// Returns the number of non-null rows.
+template <typename Values>
+uint64_t copyStrings(
+    const OrderedRanges& ranges,
+    const Values& values,
+    Buffer& buffer,
+    nimble::Vector<bool>& nonNulls,
+    Vector<std::string_view>& data,
+    uint64_t& memoryUsed) {
+  // A Buffer::reserve() locks the buffer, which costs more than copying a short
+  // string. So strings of up to kMaxGroupStringBytes are copied into room
+  // reserved for a group of them, of up to kGroupBytes. Each longer string gets
+  // a reserve of its own. A group then leaves less than kMaxGroupStringBytes
+  // unused when the next string does not fit, and a long string never cuts a
+  // group short. kGroupBytes also limits the room a group leaves unused at the
+  // end of a buffer chunk that it does not fit in.
+  static constexpr uint64_t kGroupBytes{64 << 10};
+  static constexpr uint64_t kMaxGroupStringBytes{kGroupBytes / 16};
+
+  uint64_t remainingGroupBytes{0};
+  iterateNonNulls</*addNulls=*/false>(
+      ranges,
+      nonNulls,
+      values,
+      [&](velox::StringView value) {
+        if (value.size() <= kMaxGroupStringBytes) {
+          remainingGroupBytes += value.size();
+        }
+      },
+      [&](auto offset) { return values.valueAt(offset); });
+
+  char* pos{nullptr};
+  uint64_t availableBytes{0};
+  return iterateNonNullValues(
+      ranges, nonNulls, values, [&](velox::StringView value) {
+        const uint64_t size = value.size();
+        if (size > kMaxGroupStringBytes) {
+          data.push_back(StringConverter::convert(value, buffer, memoryUsed));
+          return;
+        }
+        if (pos == nullptr || size > availableBytes) {
+          availableBytes = std::min(remainingGroupBytes, kGroupBytes);
+          NIMBLE_CHECK_GE(
+              availableBytes,
+              size,
+              "A group must have room for its first string");
+          pos = buffer.reserve(availableBytes);
+        }
+        if (size > 0) {
+          // @lint-ignore CLANGSECURITY facebook-security-vulnerable-memcpy
+          std::memcpy(pos, value.data(), size);
+        }
+        data.push_back(std::string_view{pos, size});
+        pos += size;
+        availableBytes -= size;
+        remainingGroupBytes -= size;
+        memoryUsed += size;
+      });
+}
+
 namespace {
 template <velox::TypeKind K>
 void collectScalarTypeStats(
@@ -282,7 +346,6 @@ class SimpleFieldWriter : public FieldWriter {
   void write(const velox::VectorPtr& vector, const OrderedRanges& ranges)
       override {
     auto size = ranges.size();
-    auto& buffer = context_.stringBuffer();
     auto& data = valuesStream_.mutableData();
     uint64_t nullCount = 0;
 
@@ -306,29 +369,14 @@ class SimpleFieldWriter : public FieldWriter {
       }
 
       if (!rangeCopied) {
-        auto nonNullCount = iterateNonNullValues(
-            ranges,
-            valuesStream_.mutableNonNulls(),
-            FlatAdapter<SourceType>{vector},
-            [&](SourceType value) {
-              data.push_back(
-                  C::convert(value, buffer, valuesStream_.extraMemory()));
-            });
-        nullCount = size - nonNullCount;
+        nullCount = size - copyValues(ranges, FlatAdapter<SourceType>{vector});
       }
     } else {
       auto decodingContext = context_.decodingContext();
       auto& decoded = decodingContext.decode(vector, ranges);
       valuesStream_.ensureAdditionalNullsCapacity(decoded.mayHaveNulls(), size);
-      auto nonNullCount = iterateNonNullValues(
-          ranges,
-          valuesStream_.mutableNonNulls(),
-          DecodedAdapter<SourceType>{decoded},
-          [&](SourceType value) {
-            data.push_back(
-                C::convert(value, buffer, valuesStream_.extraMemory()));
-          });
-      nullCount = size - nonNullCount;
+      nullCount =
+          size - copyValues(ranges, DecodedAdapter<SourceType>{decoded});
     }
 
     // NOTE: Since the stream chunker logic can compact the buffered value
@@ -342,6 +390,30 @@ class SimpleFieldWriter : public FieldWriter {
   }
 
  private:
+  // Copies the non-null values of 'values' at 'ranges' into the values stream
+  // and records whether each row is non-null. Returns the number of non-null
+  // rows.
+  template <typename Values>
+  uint64_t copyValues(const OrderedRanges& ranges, const Values& values) {
+    auto& data = valuesStream_.mutableData();
+    if constexpr (std::is_same_v<C, StringConverter>) {
+      return copyStrings(
+          ranges,
+          values,
+          context_.stringBuffer(),
+          valuesStream_.mutableNonNulls(),
+          data,
+          valuesStream_.extraMemory());
+    } else {
+      auto& buffer = context_.stringBuffer();
+      return iterateNonNullValues(
+          ranges, valuesStream_.mutableNonNulls(), values, [&](auto value) {
+            data.push_back(
+                C::convert(value, buffer, valuesStream_.extraMemory()));
+          });
+    }
+  }
+
   void collectStatistics(uint64_t nullCount, uint64_t valueCount) {
     if (!statisticsCollector_) {
       return;
@@ -926,17 +998,17 @@ class MapFieldWriter : public MultiValueFieldWriter {
   StatisticsCollector* statisticsCollector_;
 };
 
-class SlidingWindowMapFieldWriter : public FieldWriter {
+class MapWithOffsetsFieldWriter : public FieldWriter {
  public:
-  SlidingWindowMapFieldWriter(
+  MapWithOffsetsFieldWriter(
       FieldWriterContext& context,
       const std::shared_ptr<const velox::dwio::common::TypeWithId>& type)
-      : FieldWriter{context, context.schemaBuilder().createSlidingWindowMapTypeBuilder()},
+      : FieldWriter{context, context.schemaBuilder().createMapWithOffsetsTypeBuilder()},
         offsetsStream_{context.createNullableContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().offsetsDescriptor(),
+            typeBuilder_->asMapWithOffsets().offsetsDescriptor(),
             type->id())},
         lengthsStream_{context.createContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().lengthsDescriptor(),
+            typeBuilder_->asMapWithOffsets().lengthsDescriptor(),
             type->id())},
         currentOffset_(0),
         cached_{false},
@@ -949,7 +1021,7 @@ class SlidingWindowMapFieldWriter : public FieldWriter {
     NIMBLE_DCHECK_EQ(type->size(), 2, "Invalid map type.");
     keys_ = FieldWriter::create(context, type->childAt(0));
     values_ = FieldWriter::create(context, type->childAt(1));
-    typeBuilder_->asSlidingWindowMap().setChildren(
+    typeBuilder_->asMapWithOffsets().setChildren(
         keys_->typeBuilder(), values_->typeBuilder());
     cachedValue_ = velox::MapVector::create(
         type->type(), 1, context.bufferMemoryPool().get());
@@ -3842,7 +3914,7 @@ std::unique_ptr<FieldWriter> FieldWriter::create(
       } else if (context.hasFlatMapNodeId(type->id())) {
         field = createFlatMapFieldWriter(context, type);
       } else if (context.hasDeduplicatedMapNodeId(type->id())) {
-        field = std::make_unique<SlidingWindowMapFieldWriter>(context, type);
+        field = std::make_unique<MapWithOffsetsFieldWriter>(context, type);
       } else {
         field = std::make_unique<MapFieldWriter>(context, type);
       }

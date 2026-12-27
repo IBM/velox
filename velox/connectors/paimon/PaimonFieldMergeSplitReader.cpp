@@ -19,6 +19,8 @@
 #include <limits>
 
 #include "velox/connectors/paimon/PaimonRowKind.h"
+#include "velox/connectors/paimon/PaimonSpecialFields.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/Reader.h"
 #include "velox/vector/FlatVector.h"
@@ -38,6 +40,9 @@ RowTypePtr makeValueColumns(
     const PaimonTableHandle& tableHandle,
     const RowType& readerOutputType) {
   const auto& keys = tableHandle.nonPartitionPrimaryKeys();
+  // Table columns that the sequence.field option names, such as ts, which
+  // order the rows of a key. Not the _SEQUENCE_NUMBER system column, which
+  // breaks their ties.
   const auto& sequenceFields = tableHandle.mergeOptions().sequenceFields;
   const auto contains = [](const std::vector<std::string>& names,
                            const std::string& name) {
@@ -55,7 +60,13 @@ RowTypePtr makeValueColumns(
         common::ScanSpec::ColumnType::kRegular,
         "Paimon merge-on-read does not support the column: {}",
         name);
-    if (contains(keys, name) || contains(sequenceFields, name)) {
+    // PaimonMergeLayout::create() already reads the primary keys, the sequence
+    // fields, _SEQUENCE_NUMBER and _VALUE_KIND, and fails on duplicates.
+    // rowkind is not in the files. The merged rows take it from _VALUE_KIND.
+    if (name == PaimonSpecialFields::kRowKindColumn ||
+        name == PaimonSpecialFields::kSequenceNumberColumn ||
+        name == PaimonSpecialFields::kValueKindColumn || contains(keys, name) ||
+        contains(sequenceFields, name)) {
       continue;
     }
     names.push_back(name);
@@ -123,19 +134,17 @@ PaimonFieldMergeSplitReader::PaimonFieldMergeSplitReader(
           executor,
           scanSpec),
       paimonSplit_(std::move(paimonSplit)),
-      paimonTableHandle_(tableHandle),
       valueColumns_(makeValueColumns(
           *scanSpec,
           *paimonSplit_,
           *paimonTableHandle_,
           *readerOutputType)),
-      layout_(
-          PaimonMergeLayout::create(
-              *paimonTableHandle_,
-              valueColumns_,
-              /*lowerCaseSystemColumns=*/false)),
+      layout_(PaimonMergeLayout::create(*paimonTableHandle_, valueColumns_)),
       mergeFunction_(
-          makeMergeFunction(layout_, paimonTableHandle_->mergeOptions())) {}
+          makeMergeFunction(layout_, paimonTableHandle_->mergeOptions())),
+      readsRowKinds_(
+          scanSpec->childByName(
+              std::string(PaimonSpecialFields::kRowKindColumn)) != nullptr) {}
 
 bool PaimonFieldMergeSplitReader::open(uint64_t batchSize) {
   // The merged rows take partition values from the split, as raw reads do,
@@ -175,7 +184,10 @@ uint64_t PaimonFieldMergeSplitReader::next(uint64_t size, VectorPtr& output) {
 
   const auto maxRows = static_cast<vector_size_t>(
       std::min<uint64_t>(size, std::numeric_limits<vector_size_t>::max()));
-  auto merged = BaseVector::create<RowVector>(layout_.type, maxRows, pool_);
+  // The previous output shares the columns of merged_, and the caller is done
+  // with it.
+  output.reset();
+  auto* merged = ensureMergeVector(maxRows);
   numOutputRows_ = 0;
   uint64_t numFileRows{0};
   for (;;) {
@@ -203,29 +215,61 @@ uint64_t PaimonFieldMergeSplitReader::next(uint64_t size, VectorPtr& output) {
     return 0;
   }
   merged->resize(numOutputRows_);
+  VectorPtr rows = merged_;
+  if (readsRowKinds_) {
+    auto names = layout_.type->names();
+    auto types = layout_.type->children();
+    auto columns = merged->children();
+    names.emplace_back(PaimonSpecialFields::kRowKindColumn);
+    types.emplace_back(VARCHAR());
+    columns.emplace_back(rowKindStrings(
+        *merged->childAt(layout_.valueKindChannel()), numOutputRows_, pool_));
+    rows = std::make_shared<RowVector>(
+        pool_,
+        ROW(std::move(names), std::move(types)),
+        /*nulls=*/nullptr,
+        numOutputRows_,
+        std::move(columns));
+  }
 
   dwio::common::Mutation mutation;
   mutation.randomSkip = baseReaderOpts_.randomSkip().get();
-  output =
-      dwio::common::RowReader::projectColumns(merged, *scanSpec_, &mutation);
+  output = dwio::common::RowReader::projectColumns(rows, *scanSpec_, &mutation);
   return numFileRows;
+}
+
+RowVector* PaimonFieldMergeSplitReader::ensureMergeVector(
+    vector_size_t numRows) {
+  if (merged_ == nullptr) {
+    merged_ = BaseVector::create<RowVector>(layout_.type, numRows, pool_);
+  } else {
+    BaseVector::prepareForReuse(merged_, numRows);
+  }
+  return merged_->asUnchecked<RowVector>();
 }
 
 namespace {
 
 // Writes _SEQUENCE_NUMBER and _VALUE_KIND of a merged row of kind 'kind' to row
 // 'row' of 'output'. The merged row takes the sequence number of row
-// 'sourceRow' of 'source', the last row it merges.
+// 'sourceRow' of 'source', the last row that the merge function does not skip,
+// or 0 if 'source' is null, as Paimon Java's merge functions start from 0.
 void writeSystemColumns(
     const PaimonMergeLayout& layout,
-    const RowVector& source,
+    const RowVector* source,
     vector_size_t sourceRow,
     PaimonRowKind kind,
     vector_size_t row,
     RowVector& output) {
+  // Sequence numbers are BIGINT values without nulls.
   const auto sequenceNumberChannel = layout.sequenceNumberChannel();
+  const auto sequenceNumber = source == nullptr
+      ? 0
+      : aggregate::valueAt<int64_t>(
+            *source->childAt(sequenceNumberChannel), sourceRow);
   output.childAt(sequenceNumberChannel)
-      ->copy(source.childAt(sequenceNumberChannel).get(), row, sourceRow, 1);
+      ->asChecked<FlatVector<int64_t>>()
+      ->set(row, sequenceNumber);
   output.childAt(layout.valueKindChannel())
       ->asChecked<FlatVector<int8_t>>()
       ->set(row, static_cast<int8_t>(kind));
@@ -241,7 +285,7 @@ void PaimonFieldMergeSplitReader::finishKey(RowVector& output) {
   // key unmerged, before any lookup.
   if (keyRows_.size() == 1) {
     const auto& keyRow = keyRows_.front();
-    if (!isRetract(keyRow.kind)) {
+    if (keepDeletes() || !isRetract(keyRow.kind)) {
       copyRow(keyRow.batch, keyRow.row, output);
     }
     keyRows_.clear();
@@ -254,21 +298,31 @@ void PaimonFieldMergeSplitReader::finishKey(RowVector& output) {
   // LookupMergeFunction does, so that no row counts twice.
   const bool lookup = paimonTableHandle_->mergeOptions().needLookup;
   const auto* highLevelRow = lookup ? pickHighLevelRow() : nullptr;
-  const KeyRow* lastRow{nullptr};
+  size_t numMergedRows{0};
+  // Row whose sequence number the merged row gets: the last row that sets it.
+  const KeyRow* sequenceRow{nullptr};
   mergeFunction_->reset();
   for (const auto& keyRow : keyRows_) {
     if (lookup && keyRow.level > 0 && &keyRow != highLevelRow) {
       continue;
     }
     mergeFunction_->add(*keyRow.batch, keyRow.row, keyRow.kind);
-    lastRow = &keyRow;
+    ++numMergedRows;
+    if (mergeFunction_->setsSequenceNumber(keyRow.kind)) {
+      sequenceRow = &keyRow;
+    }
   }
-  VELOX_CHECK_NOT_NULL(lastRow);
+  VELOX_CHECK_GT(numMergedRows, 0);
   const auto kind = mergeFunction_->resultKind();
-  if (!isRetract(kind)) {
+  if (keepDeletes() || !isRetract(kind)) {
     mergeFunction_->write(numOutputRows_, output);
     writeSystemColumns(
-        layout_, *lastRow->batch, lastRow->row, kind, numOutputRows_, output);
+        layout_,
+        sequenceRow == nullptr ? nullptr : sequenceRow->batch.get(),
+        sequenceRow == nullptr ? 0 : sequenceRow->row,
+        kind,
+        numOutputRows_,
+        output);
     ++numOutputRows_;
   }
   keyRows_.clear();

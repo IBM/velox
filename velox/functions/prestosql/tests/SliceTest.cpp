@@ -68,6 +68,23 @@ TEST_F(SliceTest, constantInputArray) {
     testSlice("slice(C0, 1, 2147483648)", {arrayVector}, expectedArrayVector);
   }
 
+  {
+    auto expected = makeArrayVector<int64_t>({{}, {}, {}});
+    for (const auto start : std::vector<int64_t>{
+             INT64_MIN,
+             -4'294'967'297,
+             4'294'967'296,
+             4'294'967'297,
+             INT64_MAX}) {
+      SCOPED_TRACE(fmt::format("start: {}", start));
+      auto starts = makeConstant<int64_t>(start, arrayVector->size());
+      testSlice("slice(c0, c1, 1)", {arrayVector, starts}, expected);
+      VELOX_ASSERT_THROW(
+          testSlice("slice(c0, c1, -1)", {arrayVector, starts}, expected),
+          "The value of length argument of slice() function should not be negative");
+    }
+  }
+
   // Throw invalid argument when start index = 0.
   {
     auto expectedArrayVector = makeArrayVector<int64_t>(
@@ -79,6 +96,17 @@ TEST_F(SliceTest, constantInputArray) {
 }
 
 TEST_F(SliceTest, variableInputArray) {
+  {
+    auto starts = makeFlatVector<int64_t>(
+        {1, -1, 4'294'967'297, -4'294'967'297, INT64_MIN, INT64_MAX});
+    auto arrays = makeArrayVector<int64_t>(
+        starts->size(),
+        [](auto /*row*/) { return 3; },
+        [](auto /*row*/, auto index) { return index + 1; });
+    auto expected = makeArrayVector<int64_t>({{1}, {3}, {}, {}, {}, {}});
+    testSlice("slice(c0, c1, 1)", {arrays, starts}, expected);
+  }
+
   {
     auto startsVector = makeFlatVector<int64_t>(
         kVectorSize, [](vector_size_t row) { return 1 + row % 7; });

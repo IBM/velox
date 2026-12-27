@@ -22,8 +22,17 @@
 namespace facebook::velox::ucx_exchange {
 
 /// @brief Mocks one or more cudf partitioned output operators. Each
-/// operator pushes data into a set of partitions.
+/// operator pushes data into a set of partitions and, like
+/// UcxPartitionedOutput, waits while the task's output queue is over its
+/// capacity, so the data a test keeps on the GPU at once is bounded by the
+/// task's maxOutputBufferSize rather than by the data it sends.
 /// The operators run in separate threads, one thread per driver.
+///
+/// A test that sends more than maxOutputBufferSize needs a consumer draining
+/// the queue while the operators run. requestStop() also ends a publisher's
+/// wait for capacity, so a stopped mock can be joined without a consumer. Keep
+/// the task running and registered with the queue manager until joinThreads()
+/// returns.
 class UcxPartitionedOutputMock {
  public:
   UcxPartitionedOutputMock(

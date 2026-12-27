@@ -19,7 +19,7 @@
 #include <string_view>
 #include <vector>
 
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/type/Type.h"
 
@@ -77,6 +77,10 @@ std::optional<int32_t> fieldIdOf(
 // not match the requested type's shape. The caller falls back to the legacy
 // name-based path on std::nullopt.
 //
+// With `requireFieldIds`, fails instead on a file Row field without a field id
+// and on a requested Row whose `requestedFieldId.children` differ in count.
+// `dataFileName` names the data file in the errors.
+//
 // Dispatches on `requestedType->kind()`:
 //   - ROW: file kind must be Row. Iterate the file Row's children in file
 //         order; for each file child with a field id matching a requested
@@ -100,9 +104,11 @@ std::optional<int32_t> fieldIdOf(
 //         BIGINT) is surfaced later by the selector.
 std::optional<TypePtr> resolveExposedType(
     const TypePtr& requestedType,
-    const dwio::common::ParquetFieldId& requestedFieldId,
+    const dwio::common::FieldId& requestedFieldId,
     const facebook::nimble::Type& fileType,
-    std::string_view fieldIdAttributeKey);
+    std::string_view fieldIdAttributeKey,
+    bool requireFieldIds,
+    std::string_view dataFileName);
 
 // Result of resolving a full file schema against a requested table schema.
 // Both schemas are the full file schema in file column order; they differ
@@ -125,12 +131,14 @@ struct FieldIdSchemaResolution {
 // field-id sub-trees (one per top-level requested column), as produced by the
 // caller from its per-column field metadata. `fieldIdAttributeKey` is the
 // attribute key under which the file encodes field ids (e.g. "iceberg.id").
-// Returns std::nullopt under the same conditions as
-// `resolveExposedType`.
+// Returns std::nullopt under the same conditions as `resolveExposedType`, or
+// with `requireFieldIds` fails instead.
 std::optional<FieldIdSchemaResolution> resolveSchema(
     const RowTypePtr& requestedSchema,
-    const std::vector<dwio::common::ParquetFieldId>& requestedFieldIds,
+    const std::vector<dwio::common::FieldId>& requestedFieldIds,
     const facebook::nimble::Type& fileSchema,
-    std::string_view fieldIdAttributeKey);
+    std::string_view fieldIdAttributeKey,
+    bool requireFieldIds,
+    std::string_view dataFileName);
 
 } // namespace facebook::velox::nimble

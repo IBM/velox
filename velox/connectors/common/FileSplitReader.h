@@ -299,6 +299,11 @@ class FileSplitReader {
       const std::string& partitionKey,
       const std::optional<std::string>& value) const;
 
+  // Returns whether setPartitionValue() reads TIMESTAMP partition values as
+  // local time in the session time zone. The base implementation follows
+  // FileConfig::readTimestampPartitionValueAsLocalTime().
+  virtual bool readTimestampPartitionValueAsLocalTime() const;
+
   // Virtual hook called by initialize() to set format-specific reader options
   // on baseReaderOpts_. The base implementation calls configureReaderOptions()
   // without serde parameters. HiveSplitReader overrides it to pass the serde

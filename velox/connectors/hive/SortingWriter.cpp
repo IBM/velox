@@ -24,7 +24,7 @@
 namespace facebook::velox::connector::hive {
 SortingWriter::SortingWriter(
     std::unique_ptr<dwio::common::Writer> writer,
-    std::unique_ptr<exec::SortBuffer> sortBuffer,
+    std::unique_ptr<exec::ExternalSorter> sorter,
     std::vector<column_index_t> dedupeKeyChannels,
     vector_size_t maxOutputRowsConfig,
     uint64_t maxOutputBytesConfig,
@@ -33,10 +33,10 @@ SortingWriter::SortingWriter(
       maxOutputRowsConfig_(maxOutputRowsConfig),
       maxOutputBytesConfig_(maxOutputBytesConfig),
       finishTimeSliceLimitMs_(outputTimeSliceLimitMs),
-      sortPool_(sortBuffer->pool()),
-      canReclaim_(sortBuffer->canSpill()),
+      sortPool_(sorter->pool()),
+      canReclaim_(sorter->canSpill()),
       dedupeKeyChannels_(std::move(dedupeKeyChannels)),
-      sortBuffer_(std::move(sortBuffer)) {
+      sorter_(std::move(sorter)) {
   VELOX_CHECK_GT(maxOutputRowsConfig_, 0);
   VELOX_CHECK_GT(maxOutputBytesConfig_, 0);
   if (sortPool_->parent()->reclaimer() != nullptr) {
@@ -51,7 +51,7 @@ SortingWriter::~SortingWriter() {
 
 void SortingWriter::write(const VectorPtr& data) {
   checkRunning();
-  sortBuffer_->addInput(data);
+  sorter_->addInput(data);
 }
 
 void SortingWriter::flush() {
@@ -69,10 +69,10 @@ bool SortingWriter::finish() {
     }
   };
   if (isRunning()) {
-    sortBuffer_->noMoreInput();
+    sorter_->noMoreInput();
     setState(State::kFinishing);
   }
-  if (sortBuffer_ == nullptr) {
+  if (sorter_ == nullptr) {
     return true;
   }
 
@@ -82,7 +82,7 @@ bool SortingWriter::finish() {
     if (finishWatch.elapsed().count() > finishTimeSliceLimitMs_) {
       return false;
     }
-    output = sortBuffer_->getOutput(maxOutputBatchRows);
+    output = sorter_->getOutput(maxOutputBatchRows);
     if (output != nullptr) {
       output = dedupe(output);
       if (output->size() > 0) {
@@ -92,7 +92,7 @@ bool SortingWriter::finish() {
   } while (output != nullptr);
 
   lastKeys_.clear();
-  sortBuffer_.reset();
+  sorter_.reset();
   sortPool_->release();
   return true;
 }
@@ -170,7 +170,7 @@ RowVectorPtr SortingWriter::dedupe(const RowVectorPtr& batch) {
 std::unique_ptr<dwio::common::FileMetadata> SortingWriter::close() {
   VELOX_CHECK(isFinishing());
   setState(State::kClosed);
-  VELOX_CHECK_NULL(sortBuffer_);
+  VELOX_CHECK_NULL(sorter_);
   return outputWriter_->close();
 }
 
@@ -178,7 +178,7 @@ void SortingWriter::abort() {
   setState(State::kAborted);
 
   lastKeys_.clear();
-  sortBuffer_.reset();
+  sorter_.reset();
   sortPool_->release();
   outputWriter_->abort();
 }
@@ -207,7 +207,7 @@ uint64_t SortingWriter::reclaim(
     ++stats.numNonReclaimableAttempts;
     return 0;
   }
-  VELOX_CHECK_NOT_NULL(sortBuffer_);
+  VELOX_CHECK_NOT_NULL(sorter_);
 
   return memory::MemoryReclaimer::run(
       [&]() {
@@ -215,7 +215,7 @@ uint64_t SortingWriter::reclaim(
         {
           memory::ScopedReclaimedBytesRecorder recorder(
               sortPool_, &reclaimedBytes);
-          sortBuffer_->spill();
+          sorter_->spill();
           sortPool_->release();
         }
         return reclaimedBytes;
@@ -226,11 +226,11 @@ uint64_t SortingWriter::reclaim(
 vector_size_t SortingWriter::outputBatchRows() {
   vector_size_t estimatedMaxOutputRows =
       std::numeric_limits<vector_size_t>::max();
-  if (sortBuffer_->estimateOutputRowSize().has_value() &&
-      sortBuffer_->estimateOutputRowSize().value() != 0) {
+  if (sorter_->estimateOutputRowSize().has_value() &&
+      sorter_->estimateOutputRowSize().value() != 0) {
     const auto maxOutputRows = std::max<size_t>(
         static_cast<size_t>(1),
-        maxOutputBytesConfig_ / sortBuffer_->estimateOutputRowSize().value());
+        maxOutputBytesConfig_ / sorter_->estimateOutputRowSize().value());
     if (UNLIKELY(maxOutputRows > std::numeric_limits<vector_size_t>::max())) {
       return maxOutputRowsConfig_;
     }

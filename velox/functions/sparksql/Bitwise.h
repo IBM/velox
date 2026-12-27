@@ -23,6 +23,7 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/functions/Macros.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 
 namespace facebook::velox::functions::sparksql {
 
@@ -132,14 +133,21 @@ struct BitGetFunction {
   template <typename TInput>
   FOLLY_ALWAYS_INLINE void call(int8_t& result, TInput num, int32_t pos) {
     constexpr int kMaxBits = sizeof(TInput) * CHAR_BIT;
-    VELOX_USER_CHECK_GE(
-        pos,
-        0,
-        "The value of 'pos' argument must be greater than or equal to zero.");
-    VELOX_USER_CHECK_LT(
-        pos,
-        kMaxBits,
-        "The value of 'pos' argument must not exceed the number of bits in 'x' - 1.");
+    if (pos < 0) {
+      SPARK_USER_FAIL(
+          kInvalidParameterValueBitPositionRange,
+          "({} vs. 0) The value of 'pos' argument must be greater than or "
+          "equal to zero.",
+          pos);
+    }
+    if (pos >= kMaxBits) {
+      SPARK_USER_FAIL(
+          kInvalidParameterValueBitPositionRange,
+          "({} vs. {}) The value of 'pos' argument must not exceed the number "
+          "of bits in 'x' - 1.",
+          pos,
+          kMaxBits);
+    }
     result = (num >> pos) & 1;
   }
 };

@@ -1277,6 +1277,13 @@ void Task::start(uint32_t maxDrivers, uint32_t concurrentSplitGroups) {
           maxDrivers, [self = shared_from_this()](std::exception_ptr error) {
             self->setError(error);
           });
+      // The drivers can all finish before the loop does, as when a probe over
+      // the loop's output has an empty build side.  The loop then finishes the
+      // task.
+      fixedPoint_->finishedFuture()
+          .via(&folly::InlineExecutor::instance())
+          .thenValue(
+              [self = shared_from_this()](auto&&) { self->finishIfDone(); });
     }
 
     // A task with no split groups has no grouped driver to trigger completion.
@@ -2695,10 +2702,17 @@ int Task::getOutputPipelineId() const {
 }
 
 void Task::setAllOutputConsumed() {
-  bool allFinished;
   {
     std::lock_guard<std::timed_mutex> l(mutex_);
     partitionedOutputConsumed_ = true;
+  }
+  finishIfDone();
+}
+
+void Task::finishIfDone() {
+  bool allFinished;
+  {
+    std::lock_guard<std::timed_mutex> l(mutex_);
     allFinished = checkIfFinishedLocked();
   }
 
@@ -2742,6 +2756,11 @@ void Task::closeDriversByTask(
 
 bool Task::checkIfFinishedLocked() {
   if (!isRunningLocked()) {
+    return false;
+  }
+  // Peers read the loop until it ends, so the task must outlive it even when
+  // its pipeline is done first.
+  if (fixedPoint_ != nullptr && !fixedPoint_->finished()) {
     return false;
   }
 
@@ -3344,11 +3363,7 @@ void Task::addOperatorStats(Operator& op) {
   auto stats = op.stats(true);
   stats.numDrivers = 1;
 
-  // This driver's CPU time for the operator. Aggregated across drivers, the
-  // max is the CPU time of the longest running driver.
-  const uint64_t operatorCpuNanos = stats.addInputTiming.cpuNanos +
-      stats.getOutputTiming.cpuNanos + stats.finishTiming.cpuNanos +
-      stats.isBlockedTiming.cpuNanos;
+  const uint64_t operatorCpuNanos = stats.driverTiming().cpuNanos;
   if (operatorCpuNanos > 0) {
     stats.runtimeStats[std::string(OperatorStats::kDriverCpuTime)] =
         RuntimeMetric(operatorCpuNanos, RuntimeCounter::Unit::kNanos);

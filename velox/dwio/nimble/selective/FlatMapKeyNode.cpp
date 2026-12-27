@@ -20,11 +20,13 @@ namespace facebook::nimble {
 
 bool FlatMapKeyNodePool::take(uint32_t inMapStream, FlatMapKeyNodeBase& node) {
   auto it = nodes_.find(inMapStream);
-  if (it == nodes_.end()) {
+  if (it == nodes_.end() || it->second.reader == nullptr) {
     return false;
   }
+
+  // Keeps the entry, now empty, so that put() refills it at the end of the
+  // stripe instead of erasing and inserting the key every stripe.
   node = std::move(it->second);
-  nodes_.erase(it);
   return true;
 }
 
@@ -32,15 +34,15 @@ void FlatMapKeyNodePool::put(uint32_t inMapStream, FlatMapKeyNodeBase& node) {
   NIMBLE_CHECK_NOT_NULL(node.reader);
   NIMBLE_CHECK(
       node.reader->rebindable(), "Keeping a key node that cannot rebind.");
-  auto [it, inserted] = nodes_.try_emplace(inMapStream);
-  if (!inserted) {
+  auto& kept = nodes_[inMapStream];
+  if (kept.reader != nullptr) {
     return;
   }
   node.reader->unbind();
   if (node.inMap != nullptr) {
     node.inMap->unbindStream();
   }
-  it->second = std::move(node);
+  kept = std::move(node);
 }
 
 } // namespace facebook::nimble

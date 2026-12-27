@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -27,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -110,6 +112,146 @@ class EncodingViewTest : public ::testing::TestWithParam<bool> {
     auto view = nimble::createEncodingView(encoded, pool_.get(), options);
     ASSERT_NE(view, nullptr);
     expectViewReads(*view, values, positions);
+  }
+
+  // A range of rows [begin, end) of a lowerBound() test.
+  struct LowerBoundRange {
+    uint32_t begin;
+    uint32_t end;
+
+    std::string debugString() const {
+      return fmt::format("begin {}, end {}", begin, end);
+    }
+  };
+
+  // Encodes 'values' as Encoding with 'baseOptions', with and without varint
+  // row counts, and checks lowerBound() of a view over it on each of 'ranges'
+  // with expectViewLowerBounds().
+  template <typename Encoding>
+  void expectLowerBounds(
+      const nimble::Vector<typename Encoding::cppDataType>& values,
+      const std::vector<LowerBoundRange>& ranges,
+      const nimble::Encoding::Options& baseOptions = {}) {
+    for (const auto useVarint : {false, true}) {
+      SCOPED_TRACE(fmt::format("useVarint={}", useVarint));
+      auto options = baseOptions;
+      options.useVarintRowCount = useVarint;
+      options.cacheEncodingView = cacheEncodingView();
+      const auto encoded = nimble::test::Encoder<Encoding>::encode(
+          *buffer_, values, nimble::CompressionType::Uncompressed, options);
+      ASSERT_EQ(
+          nimble::EncodingPrefix::encodingType(encoded),
+          nimble::test::Encoder<Encoding>::encodingType());
+      auto view = nimble::createEncodingView(encoded, pool_.get(), options);
+      ASSERT_NE(view, nullptr);
+      expectViewLowerBounds(
+          dynamic_cast<
+              const nimble::TypedEncodingView<typename Encoding::cppDataType>&>(
+              *view),
+          values,
+          ranges);
+    }
+  }
+
+  // Checks lowerBound() of 'view', which holds the integers 'values', on each
+  // of 'ranges', whose values must be non-decreasing, against
+  // std::lower_bound() over 'values': for each value of the range, the values
+  // next to it, and the smallest and the largest value of the type. Checks an
+  // empty range at each end of the view too.
+  template <typename T>
+  void expectViewLowerBounds(
+      const nimble::TypedEncodingView<T>& view,
+      const nimble::Vector<T>& values,
+      const std::vector<LowerBoundRange>& ranges) {
+    static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>);
+    const auto rowCount = static_cast<uint32_t>(values.size());
+    for (const auto row : {0u, rowCount}) {
+      T found{};
+      EXPECT_EQ(view.lowerBound(row, row, T{}, found), row);
+    }
+    for (const auto& range : ranges) {
+      SCOPED_TRACE(range.debugString());
+      ASSERT_LE(range.begin, range.end);
+      ASSERT_LE(range.end, rowCount);
+      ASSERT_TRUE(
+          std::is_sorted(
+              values.begin() + range.begin, values.begin() + range.end));
+      std::vector<T> probes{
+          std::numeric_limits<T>::min(), std::numeric_limits<T>::max()};
+      for (auto row = range.begin; row < range.end; ++row) {
+        const auto value = values[row];
+        probes.push_back(value);
+        if (value > std::numeric_limits<T>::min()) {
+          probes.push_back(static_cast<T>(value - 1));
+        }
+        if (value < std::numeric_limits<T>::max()) {
+          probes.push_back(static_cast<T>(value + 1));
+        }
+      }
+      for (const auto probe : probes) {
+        SCOPED_TRACE(fmt::format("probe {}", probe));
+        const auto expected = static_cast<uint32_t>(
+            std::lower_bound(
+                values.begin() + range.begin,
+                values.begin() + range.end,
+                probe) -
+            values.begin());
+        T found{};
+        const auto row = view.lowerBound(range.begin, range.end, probe, found);
+        ASSERT_EQ(row, expected);
+        if (row < range.end) {
+          ASSERT_EQ(found, values[row]);
+        }
+      }
+    }
+  }
+
+  // Returns 'numRuns' runs of non-decreasing values from 'minValue' up to
+  // 'maxValue', each of 1 to 'maxRunRows' rows, as the values of a trie level
+  // ascend within the children of each parent value only, and appends the
+  // range of each run to 'ranges'.
+  template <typename T>
+  nimble::Vector<T> sortedRuns(
+      uint32_t seed,
+      uint32_t numRuns,
+      uint32_t maxRunRows,
+      T minValue,
+      T maxValue,
+      std::vector<LowerBoundRange>& ranges) {
+    std::mt19937 rng{seed};
+    std::uniform_int_distribution<uint32_t> runRows{1, maxRunRows};
+    // uniform_int_distribution takes no 8-bit types.
+    using WideType = std::conditional_t<std::is_signed_v<T>, int64_t, uint64_t>;
+    std::uniform_int_distribution<WideType> value{minValue, maxValue};
+    nimble::Vector<T> values{pool_.get()};
+    for (uint32_t run = 0; run < numRuns; ++run) {
+      const auto begin = static_cast<uint32_t>(values.size());
+      const auto numRows = runRows(rng);
+      for (uint32_t row = 0; row < numRows; ++row) {
+        values.push_back(static_cast<T>(value(rng)));
+      }
+      std::sort(values.begin() + begin, values.end());
+      ranges.push_back({begin, static_cast<uint32_t>(values.size())});
+    }
+    return values;
+  }
+
+  // Appends every non-empty subrange of each of the first 'numRanges' of
+  // 'ranges', the one-row ranges included.
+  static void addSubRanges(
+      size_t numRanges,
+      std::vector<LowerBoundRange>& ranges) {
+    const auto parents = std::vector<LowerBoundRange>(
+        ranges.begin(),
+        ranges.begin() +
+            static_cast<std::ptrdiff_t>(std::min(numRanges, ranges.size())));
+    for (const auto& parent : parents) {
+      for (auto begin = parent.begin; begin < parent.end; ++begin) {
+        for (auto end = begin + 1; end <= parent.end; ++end) {
+          ranges.push_back({begin, end});
+        }
+      }
+    }
   }
 
   // Checks every read of 'view', which holds 'values': each row at

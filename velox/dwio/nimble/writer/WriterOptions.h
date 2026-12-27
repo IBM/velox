@@ -60,6 +60,7 @@ struct WriterOptions {
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
         .sortDictionaryAlphabet = sortDictionaryAlphabet,
         .mainlyConstantNestedEstimate = mainlyConstantNestedEstimate,
+        .rleCandidateTypes = rleCandidateTypes,
         .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
         .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
         .fixedBitWidthTypedLanesOpenzlLevel =
@@ -121,6 +122,10 @@ struct WriterOptions {
   /// Maximum string or binary value length retained in per-chunk bounds.
   uint32_t maxChunkStringStatSize{
       ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize};
+
+  /// Records the order of each stream's chunk bounds in each stripe. Only V2
+  /// chunk stats record it.
+  bool recordChunkBoundaryOrder{false};
 
   /// NOTE: !!! This is under experimentation and please do not turn on in
   /// production use case !!!
@@ -354,6 +359,10 @@ struct WriterOptions {
   /// without consulting the Nimble team (oncall: dwios).
   bool mainlyConstantNestedEstimate{false};
 
+  /// Value types encoding selection may consider RLE for; every type by
+  /// default. See Encoding::Options::rleCandidateTypes.
+  RleCandidateTypes rleCandidateTypes;
+
   /// Stores eligible FixedBitWidth chunks as typed lanes (see
   /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the
   /// writer encodes as FixedBitWidth: freshly selected, replayed from
@@ -565,6 +574,17 @@ struct WriterOptions {
   // replay it on subsequent chunks/stripes, skipping the full encoding
   // selection cascade.
   bool enableEncodingSelectionCache{false};
+
+  /// Keeps the FSST symbol table trained for each string stream, and
+  /// compresses the stream's later chunks with it, in any stripe, while it
+  /// fits instead of training a table for every chunk. Speeds up writes of
+  /// streams that pick FSST in small chunks, where training takes most of the
+  /// write. Chunks still store their table, so readers need nothing new. A
+  /// reused table can compress a chunk up to 10% worse than the chunk it was
+  /// trained on, so files can grow slightly. Holds about 900 KB outside the
+  /// memory pool for each stream that uses FSST, until the writer closes. See
+  /// FsstSymbolTableCache.
+  bool enableFsstSymbolTableCache{false};
 };
 
 } // namespace facebook::nimble

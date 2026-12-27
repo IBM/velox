@@ -288,14 +288,17 @@ struct UnaryMinusFunction {
   bool failOnError_ = false;
 };
 
+// Divides as DOUBLE, as Spark does for integers too. Returns null for a zero
+// divisor.
 template <typename T>
 struct DivideFunction {
+  template <typename TInput>
   FOLLY_ALWAYS_INLINE bool
-  call(double& result, const double num, const double denom) {
+  call(double& result, const TInput num, const TInput denom) {
     if (UNLIKELY(denom == 0)) {
       return false;
     }
-    result = num / denom;
+    result = static_cast<double>(num) / static_cast<double>(denom);
     return true;
   }
 };

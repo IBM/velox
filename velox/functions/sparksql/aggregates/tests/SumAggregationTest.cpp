@@ -705,5 +705,69 @@ TEST_F(SumAggregationTest, abandonPartialAggregation) {
       0);
 }
 
+// After partial aggregation is abandoned, masked-out rows need the
+// intermediate result of an empty group, (0, true), as before abandonment.
+// Spark merges the fields of the intermediate result separately, so a null
+// row would reach the merge as a null isEmpty.
+TEST_F(SumAggregationTest, decimalAbandonPartialAggregationMask) {
+  constexpr vector_size_t kBatchSize = 10;
+  constexpr vector_size_t kNumRows = 3 * kBatchSize;
+  // The first batch is aggregated before abandonment. The mask is mixed in the
+  // second batch and false for all rows of the third batch.
+  auto maskedIn = [](vector_size_t row) {
+    return row < 2 * kBatchSize && row % 2 == 0;
+  };
+  auto isNullAt = [](vector_size_t row) { return row % 3 == 0; };
+  auto hasInput = [&](vector_size_t row) {
+    return maskedIn(row) && !isNullAt(row);
+  };
+  std::vector<RowVectorPtr> data;
+  for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
+    data.push_back(makeRowVector(
+        {"k", "d", "m"},
+        {makeFlatVector<int64_t>(
+             kBatchSize, [&](auto row) { return offset + row; }),
+         makeFlatVector<int64_t>(
+             kBatchSize,
+             [&](auto row) { return offset + row; },
+             [&](auto row) { return isNullAt(offset + row); },
+             DECIMAL(10, 1)),
+         makeFlatVector<bool>(
+             kBatchSize, [&](auto row) { return maskedIn(offset + row); })}));
+  }
+
+  core::PlanNodeId partialNodeId;
+  auto plan = PlanBuilder()
+                  .values(data)
+                  .partialAggregation({"k"}, {"spark_sum(d)"}, {"m"})
+                  .capturePlanNodeId(partialNodeId)
+                  .planNode();
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, std::identity{}),
+      makeRowVector({
+          makeFlatVector<int128_t>(
+              kNumRows,
+              [&](auto row) { return hasInput(row) ? row : 0; },
+              nullptr,
+              DECIMAL(20, 1)),
+          makeFlatVector<bool>(
+              kNumRows, [&](auto row) { return !hasInput(row); }),
+      }),
+  });
+  auto task =
+      AssertQueryBuilder(plan)
+          .maxDrivers(1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinRows, 1)
+          .config(core::QueryConfig::kAbandonPartialAggregationMinPct, 0)
+          .assertResults(expected);
+
+  // The second and third batches go through toIntermediate().
+  EXPECT_EQ(
+      2,
+      exec::PlanNodeStats::extract(task->taskStats(), partialNodeId)
+          .customSum(
+              exec::HashAggregationStatNames::kToIntermediateFastPathCalls));
+}
+
 } // namespace
 } // namespace facebook::velox::functions::aggregate::sparksql::test

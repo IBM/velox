@@ -355,12 +355,20 @@ IndexScanCursor::IndexScanCursor(
     : projector_{velox::checkedNotNull(std::move(projector))},
       prefetchExecutor_{options.prefetchExecutor},
       // A get reads the rows of one key, which a prefetch would not speed up,
-      // and reads the stripe that the materializer holds without loading it.
-      maxPrefetchStripes_{options.forGet ? 0 : options.maxPrefetchStripes},
+      // and reads the stripe that the materializer holds without loading it;
+      // canPrefetch() checks forGet_ dynamically so setForGet() takes effect.
+      maxPrefetchStripes_{options.maxPrefetchStripes},
       numPrefetchBatches_{options.numPrefetchBatches},
-      stripeMaterializer_{velox::checkedNotNull(std::move(materializer))} {
+      stripeMaterializer_{velox::checkedNotNull(std::move(materializer))},
+      forGet_{options.forGet},
+      progressiveDecode_{options.progressiveDecode} {
   NIMBLE_USER_CHECK_GT(
       numPrefetchBatches_, 0, "Prefetch batch count must be positive");
+  if (forGet_) {
+    NIMBLE_USER_CHECK(
+        !progressiveDecode_,
+        "Progressive decode applies only to non-get iterators");
+  }
   NIMBLE_CHECK_LE(projector_->numRows(), std::numeric_limits<uint32_t>::max());
   projector_->setTimingEnabled(options.collectTimings);
 }
@@ -405,6 +413,7 @@ std::optional<RowRange> IndexScanCursor::seek(
       : projector_->lookup(bounds, /*keyChunk=*/std::nullopt, keyCursor_);
   setStripeSelections(std::move(selections));
   startPrefetch();
+  maybeSetProgressiveSeek(bounds);
   return range_;
 }
 
@@ -466,11 +475,20 @@ void IndexScanCursor::reset() {
   if (scanPrefetcher_ != nullptr) {
     folly::coro::blockingWait(co_resetPrefetch());
   }
+
+  // An unfinished progressive slice leaves the materializer holding the first
+  // stripe. Release it so that only a get iterator holds a stripe, since a
+  // scan may prefetch or load that stripe again.
+  if (progressiveRowOffset_ > 0) {
+    stripeMaterializer_->releaseStripe();
+  }
   range_.reset();
   stripeSelections_.clear();
   keyCursor_.reset();
   loadedStripe_.reset();
   stripeOffset_ = 0;
+  progressiveSeek_ = false;
+  progressiveRowOffset_ = 0;
 }
 
 void IndexScanCursor::setVerifyStreamChecksums(bool verifyStreamChecksums) {
@@ -478,6 +496,35 @@ void IndexScanCursor::setVerifyStreamChecksums(bool verifyStreamChecksums) {
       stripeSelections_.empty(),
       "Stream checksum verification must not change during a scan");
   projector_->setVerifyStreamChecksums(verifyStreamChecksums);
+}
+
+void IndexScanCursor::setForGet(bool forGet) {
+  NIMBLE_USER_CHECK(
+      stripeSelections_.empty(),
+      "Point-lookup mode must not change during a scan");
+  forGet_ = forGet;
+  if (forGet_) {
+    progressiveDecode_ = false;
+  }
+}
+
+void IndexScanCursor::setProgressiveDecode(bool progressiveDecode) {
+  NIMBLE_USER_CHECK(
+      stripeSelections_.empty(),
+      "Progressive decode mode must not change during a scan");
+  if (progressiveDecode) {
+    NIMBLE_USER_CHECK(
+        !forGet_, "Progressive decode applies only to non-get iterators");
+  }
+  progressiveDecode_ = progressiveDecode;
+}
+
+void IndexScanCursor::maybeSetProgressiveSeek(
+    const velox::serializer::EncodedKeyBounds& bounds) {
+  progressiveSeek_ = progressiveDecode_ && !forGet_ &&
+      !bounds.upperKey.has_value() && !stripeSelections_.empty() &&
+      scanPrefetcher_ == nullptr;
+  progressiveRowOffset_ = 0;
 }
 
 void IndexScanCursor::setStripeSelections(
@@ -520,7 +567,7 @@ const StripeSelection& IndexScanCursor::selectStripe(uint32_t row) const {
   const auto& selection = stripeSelections_[stripeOffset_];
   NIMBLE_CHECK_EQ(
       row,
-      selection.selectedRowRange().startRow,
+      selection.selectedRowRange().startRow + progressiveRowOffset_,
       "Row is not the first selected row of the next stripe");
   return selection;
 }
@@ -533,9 +580,7 @@ IndexScanCursor::co_nextStripe(uint32_t row) {
           stripeMaterializer_->loadedStripe(selection.stripeIndex)) {
     // The materializer decodes the selected rows from the streams that it
     // holds, so the stripe comes without streams, which would bind its reader
-    // to them again. Only a get iterator holds a stripe, and it does not
-    // prefetch, which would load the stripe again. Its seek does not load it
-    // either.
+    // to them again.
     NIMBLE_CHECK_NULL(
         scanPrefetcher_, "A cursor that prefetches must load every stripe");
     NIMBLE_CHECK(
@@ -559,36 +604,75 @@ IndexScanCursor::co_nextStripe(uint32_t row) {
     NIMBLE_CHECK_EQ(stripes.size(), 1);
     stripe = std::move(stripes.at(0));
   }
-  stripe.selection.rowRange = selection.rowRange;
-  const auto selectedRows = selection.selectedRowRange();
-  auto* scanKeyCursor = ensureKeyCursor(selection, stripe.keyChunk);
-  StripeKeyCursor stripeKeyCursor{scanKeyCursor, selectedRows.numRows()};
-  // A failed stripe can stop the key cursor at any row, so a retry of the
-  // stripe starts a new one. Dismissed on success.
+
+  // Cumulative progressive slice boundaries: 1, 2, 16, 64 (1 + 1 + 14 + 48),
+  // then the remaining rows of the stripe.
+  static constexpr uint32_t kMaxProgressiveSliceRows{48};
+  const auto totalRows = selection.rowRange.numRows();
+  const auto remainingRows = totalRows - progressiveRowOffset_;
+  uint32_t sliceRows = remainingRows;
+  if (progressiveSeek_ && stripeOffset_ == 0 && totalRows > 8 &&
+      remainingRows > 1) {
+    if (progressiveRowOffset_ == 0) {
+      sliceRows = 1;
+    } else if (progressiveRowOffset_ == 1) {
+      sliceRows = 1;
+    } else if (progressiveRowOffset_ == 2) {
+      sliceRows = std::min<uint32_t>(14, remainingRows);
+    } else if (progressiveRowOffset_ == 16) {
+      sliceRows = std::min<uint32_t>(kMaxProgressiveSliceRows, remainingRows);
+    }
+  }
+  const bool isFinalSlice = (sliceRows == remainingRows);
+
+  stripe.selection.rowRange = RowRange{
+      selection.rowRange.startRow + progressiveRowOffset_,
+      selection.rowRange.startRow + progressiveRowOffset_ + sliceRows};
+  auto* scanKeyCursor = (keyCursor_ != nullptr && progressiveRowOffset_ > 0)
+      ? keyCursor_.get()
+      : ensureKeyCursor(selection, stripe.keyChunk);
+  StripeKeyCursor stripeKeyCursor{scanKeyCursor, sliceRows};
+
+  // A failed stripe or slice can stop the key cursor at any row, so a retry
+  // starts a fresh key cursor at selectedRowRange().startRow +
+  // progressiveRowOffset_ without rewinding already-returned slices.
   auto resetKeyCursor = folly::makeGuard([this] { keyCursor_.reset(); });
   auto entries = co_await stripeMaterializer_->materialize(
-      std::move(stripe), stripeKeyCursor);
-  if (stripeOffset_ + 1 == stripeSelections_.size()) {
-    // The last stripe releases the key chunk that the key cursor holds.
-    keyCursor_.reset();
-  } else {
-    velox::common::testutil::TestValue::adjust(
-        "facebook::nimble::IndexScanCursor::co_nextStripe::beforeKeySkip",
-        this);
-    // Moves the key cursor of the scan past the keys that the materializer
-    // left unread, to the first row of the next stripe.
+      std::move(stripe), !isFinalSlice, stripeKeyCursor);
+  if (!isFinalSlice) {
+    // Advance past any keys left unread by the materializer so the reused
+    // key cursor stays aligned with the next progressive slice.
     stripeKeyCursor.skip(stripeKeyCursor.numRemaining());
+    progressiveRowOffset_ += sliceRows;
+  } else {
+    progressiveRowOffset_ = 0;
+    progressiveSeek_ = false;
+    if (stripeOffset_ + 1 == stripeSelections_.size()) {
+      // The last stripe releases the key chunk that the key cursor holds.
+      keyCursor_.reset();
+    } else {
+      velox::common::testutil::TestValue::adjust(
+          "facebook::nimble::IndexScanCursor::co_nextStripe::beforeKeySkip",
+          this);
+
+      // Moves the key cursor of the scan past the keys that the materializer
+      // left unread, to the first row of the next stripe.
+      stripeKeyCursor.skip(stripeKeyCursor.numRemaining());
+    }
+    ++stripeOffset_;
   }
   resetKeyCursor.dismiss();
-  numOutputRows_ += selectedRows.numRows();
-  ++stripeOffset_;
+  numOutputRows_ += sliceRows;
   co_return entries;
 }
 
 index::KeyCursor* IndexScanCursor::ensureKeyCursor(
     const StripeSelection& selection,
     const std::optional<index::ClusterIndexBase::KeyChunk>& keyChunk) {
-  const auto selectedRows = selection.selectedRowRange();
+  const auto baseSelectedRows = selection.selectedRowRange();
+  const RowRange selectedRows{
+      baseSelectedRows.startRow + progressiveRowOffset_,
+      baseSelectedRows.endRow};
   if (keyChunk.has_value()) {
     if (keyCursor_ == nullptr || stripeOffset_ > 0) {
       keyCursor_ = projector_->clusterIndex().keyCursor(selectedRows, keyChunk);
@@ -620,6 +704,9 @@ void IndexScanCursor::startPrefetch() {
 }
 
 bool IndexScanCursor::canPrefetch() const {
+  if (forGet_) {
+    return false;
+  }
   const size_t numLoadedStripes = loadedStripe_.has_value() ? 1 : 0;
   return stripeSelections_.size() > numLoadedStripes && prefetchExecutor_ &&
       maxPrefetchStripes_ > 0;

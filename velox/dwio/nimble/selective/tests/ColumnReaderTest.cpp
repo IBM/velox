@@ -53,7 +53,7 @@ class ColumnReaderTest : public ::testing::Test,
             FileIoContext{.pool = pool()}),
         dwio::common::ReaderOptions(pool(), nullptr));
     ASSERT_EQ(readerBase_->tablet().stripeCount(), batches.size());
-    streams_ = std::make_unique<StripeStreams>(readerBase_);
+    streams_ = std::make_unique<FileStripeStreams>(readerBase_);
     streams_->setStripe(0);
     scanSpec_ = std::make_shared<common::ScanSpec>("root");
     scanSpec_->addAllChildFields(*readerBase_->fileSchema());
@@ -101,7 +101,7 @@ class ColumnReaderTest : public ::testing::Test,
   const EncodingFactory encodingFactory_;
   std::string file_;
   std::shared_ptr<ReaderBase> readerBase_;
-  std::unique_ptr<StripeStreams> streams_;
+  std::unique_ptr<FileStripeStreams> streams_;
   std::shared_ptr<common::ScanSpec> scanSpec_;
   dwio::common::SplitStats splitStats_{dwio::common::FileFormat::NIMBLE};
 };
@@ -225,7 +225,7 @@ TEST_F(ColumnReaderTest, rebindColumnReaderWithOtherStripeStreams) {
   });
   auto params = makeParams(/*column=*/0, *streams_);
   auto reader = buildReader(/*column=*/0, params);
-  StripeStreams otherStreams(readerBase_);
+  FileStripeStreams otherStreams(readerBase_);
   otherStreams.setStripe(1);
   auto otherParams = makeParams(/*column=*/0, otherStreams);
   NIMBLE_ASSERT_THROW(

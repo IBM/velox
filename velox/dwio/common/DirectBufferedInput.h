@@ -16,8 +16,11 @@
 
 #pragma once
 
+#include <variant>
+
 #include <folly/Executor.h>
 #include <folly/Range.h>
+#include <folly/io/IOBuf.h>
 
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/FileGroupStats.h"
@@ -31,25 +34,127 @@
 
 namespace facebook::velox::dwio::common {
 
-/// Loaded bytes for one region. At most one of the three representations
-/// below -- 'sharedData', 'ownedData', 'tinyData' -- is ever set; all three are
-/// unset until the region is loaded.
+/// Bytes of memory held outside of a pool, reported to the pool for as long as
+/// this object lives.
+class ExternalMemoryCharge {
+ public:
+  ExternalMemoryCharge(memory::MemoryPool* pool, int64_t bytes);
+
+  ~ExternalMemoryCharge();
+
+  ExternalMemoryCharge(const ExternalMemoryCharge&) = delete;
+  ExternalMemoryCharge& operator=(const ExternalMemoryCharge&) = delete;
+  ExternalMemoryCharge(ExternalMemoryCharge&&) = delete;
+  ExternalMemoryCharge& operator=(ExternalMemoryCharge&&) = delete;
+
+ private:
+  memory::MemoryPool* const pool_;
+  const int64_t bytes_;
+};
+
+/// An IOBuf chain over a file's own buffers, with the charges for those
+/// buffers. Chains that slice the same buffer share its charge, so the pool
+/// gets the bytes back only when the last chain holding the buffer is dropped.
+struct ChargedIOBuf {
+  folly::IOBuf data;
+  std::vector<std::shared_ptr<const ExternalMemoryCharge>> charges;
+
+  /// Returns a chain over the same buffers that shares their charges.
+  ChargedIOBuf clone() const {
+    return ChargedIOBuf{data.cloneAsValue(), charges};
+  }
+
+  bool empty() const {
+    return data.empty();
+  }
+};
+
+/// Reads 'regions' from 'input' as IOBufs that keep the file's own buffers
+/// instead of copying them. Reserves the requested bytes in 'pool' before the
+/// read, so that the arbitrator can reclaim or fail before the file allocates.
+/// After the read, replaces the reservation with a charge for each buffer,
+/// once, at its full capacity: a slice keeps its whole buffer alive, and the
+/// file may have read the gaps between regions into the same buffer. Counts the
+/// kept segments in 'ioStats'. Sets 'readUs' to the time spent in the read
+/// alone, without waits for memory.
+std::vector<ChargedIOBuf> readChargedIOBufs(
+    ReadFileInputStream& input,
+    folly::Range<const velox::common::Region*> regions,
+    memory::MemoryPool* pool,
+    IoStatistics& ioStats,
+    uint64_t& readUs);
+
+/// A whole file held as the IOBufs the file returned, read without copying them
+/// again. Serves contiguous ranges that stay within one IOBuf segment, and
+/// ReadFile reads that copy across segments.
+class IOBufReadFile : public ReadFile {
+ public:
+  IOBufReadFile(ChargedIOBuf data, std::string name);
+
+  /// Returns the bytes at 'offset', up to 'length', that are contiguous in
+  /// memory. 'offset' must be less than size().
+  folly::Range<const char*> contiguousData(uint64_t offset, uint64_t length)
+      const;
+
+  std::string_view pread(
+      uint64_t offset,
+      uint64_t length,
+      void* buf,
+      const FileIoContext& context = {}) const override;
+
+  bool shouldCoalesce() const override {
+    return false;
+  }
+
+  uint64_t size() const override {
+    return size_;
+  }
+
+  uint64_t memoryUsage() const override {
+    return size_;
+  }
+
+  std::string getName() const override {
+    return name_;
+  }
+
+  uint64_t getNaturalReadSize() const override {
+    return size_;
+  }
+
+ private:
+  const ChargedIOBuf data_;
+  const std::string name_;
+  // Non-empty segments of 'data_' and the file offset each starts at.
+  std::vector<folly::ByteRange> segments_;
+  std::vector<uint64_t> segmentOffsets_;
+  uint64_t size_{0};
+};
+
+/// Loaded bytes for one region.
 struct LoadedBuffer {
+  /// Read-only slice of the load's shared allocation. The consumer keeps the
+  /// load alive while reading it.
+  struct SharedSlice {
+    char* data;
+  };
+
   /// Number of request bytes, or 0 if the region was not found.
   int32_t requestBytes{0};
-  /// Borrowed read-only slice in the load's shared allocation. The consumer
-  /// keeps the load alive while reading it.
-  char* sharedData{nullptr};
-  /// Owned non-contiguous allocation, moved to the consumer.
-  memory::Allocation ownedData{};
-  /// Owned bytes for a tiny region, moved to the consumer.
-  std::string tinyData{};
 
-  /// True when no representation holds bytes, i.e. nothing has been loaded for
-  /// this region yet.
+  /// The bytes, empty until the region is loaded: a shared slice, the IOBuf
+  /// chain a zero-copy load kept, a non-contiguous allocation, or a string for
+  /// a tiny region. All but the shared slice are moved to the consumer.
+  std::variant<
+      std::monostate,
+      SharedSlice,
+      ChargedIOBuf,
+      memory::Allocation,
+      std::string>
+      data;
+
   bool empty() const {
-    return sharedData == nullptr && ownedData.numPages() == 0 &&
-        tinyData.empty();
+    return std::holds_alternative<std::monostate>(data);
   }
 };
 
@@ -72,7 +177,8 @@ struct LoadRequest {
   /// Loaded bytes for this request; see LoadedBuffer.
   LoadedBuffer buffer;
 
-  /// Set once getData() moved 'buffer' out; lets it skip consumed duplicates.
+  /// Set once getData() moved 'buffer' out, so that the next stream of the
+  /// same region takes the next request's.
   bool bufferConsumed{false};
 };
 
@@ -86,12 +192,14 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
       uint64_t /* groupId */,
       const std::vector<LoadRequest*>& requests,
       memory::MemoryPool* pool,
-      int32_t loadQuantum)
+      int32_t loadQuantum,
+      bool zeroCopyIOBufReads = false)
       : CoalescedLoad({}, {}),
         ioStatistics_(ioStatistics),
         ioStats_(ioStats),
         input_(std::move(input)),
         loadQuantum_(loadQuantum),
+        zeroCopyIOBufReads_(zeroCopyIOBufReads),
         pool_(pool),
         sharedAllocation_(pool) {
     VELOX_DCHECK_NOT_NULL(pool_);
@@ -116,9 +224,12 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
     return false;
   }
 
-  /// Returns the loaded buffer for the request at 'offset'. 'offset' must match
-  /// a region given to DirectBufferedInput::enqueue().
-  LoadedBuffer getData(uint64_t offset);
+  /// Returns the loaded buffer for 'region', a region given to
+  /// DirectBufferedInput::enqueue(). Streams of the same region take the
+  /// buffers of its requests in turn, so with zero-copy reads the load stops
+  /// holding IOBufs once every stream has its data. Returns an empty buffer if
+  /// there is none left.
+  LoadedBuffer getData(const velox::common::Region& region);
 
   const std::vector<LoadRequest>& requests() {
     return requests_;
@@ -137,22 +248,29 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
   // shared allocation would avoid in page padding and duplicate buffers.
   int64_t computeLoadSizes();
 
-  // Allocates each non-duplicate request's buffer and returns the file-ordered
-  // ranges for the coalesced read. Adds read bytes to 'size', gap bytes to
-  // 'overread'; serves non-tiny buffers from the shared allocation when
-  // 'useSharedAllocation' is set.
+  // Allocates the buffer of each request that is read and returns the
+  // file-ordered ranges for the coalesced read. Adds read bytes to 'size', gap
+  // bytes to 'overread'; serves non-tiny buffers from the shared allocation
+  // when 'useSharedAllocation' is set.
   std::vector<folly::Range<char*>>
   buildReadRanges(bool useSharedAllocation, int64_t& size, int64_t& overread);
 
-  // Gives each duplicate region its buffer after the read: a copy of the source
-  // for tiny duplicates and for per-request allocations; duplicates backed by
-  // the shared allocation share the source's slice and are left untouched.
-  void fillDuplicates(bool useSharedAllocation);
+  // Reads each request that is read into the IOBufs the file returns, without
+  // copying them.
+  void loadIOBufs(bool prefetch);
+
+  // Gives each request that is not read its buffer from the first request at
+  // its offset, after the read: a duplicate, or a shorter region at the same
+  // offset. Copies the bytes it needs, except from IOBufs, which it clones, and
+  // from the shared allocation, whose slice it shares for non-tiny regions.
+  void fillFromSources(bool useSharedAllocation);
 
   const std::shared_ptr<IoStatistics> ioStatistics_;
   const std::shared_ptr<velox::IoStats> ioStats_;
   const std::shared_ptr<ReadFileInputStream> input_;
   const int32_t loadQuantum_;
+  // Keep the IOBufs the file returns instead of copying them into 'pool_'.
+  const bool zeroCopyIOBufReads_;
   memory::MemoryPool* const pool_;
   // Shared allocation backing all non-tiny request buffers; bump-packs them
   // into a few allocations, freed as a unit on destruction.
@@ -213,7 +331,7 @@ class DirectBufferedInput : public BufferedInput {
   }
 
   virtual std::unique_ptr<BufferedInput> clone() const override {
-    return std::unique_ptr<DirectBufferedInput>(new DirectBufferedInput(
+    auto cloned = std::unique_ptr<DirectBufferedInput>(new DirectBufferedInput(
         input_,
         fileNum_,
         tracker_,
@@ -222,10 +340,26 @@ class DirectBufferedInput : public BufferedInput {
         ioStats_,
         executor_,
         options_));
+    if (preloadData_.has_value() && preloadData_->iobufFile != nullptr) {
+      // Shares the preloaded IOBufs with the clone, so a lazy input made after
+      // preload() serves its streams from them instead of reading the file
+      // again. Only the shared IOBuf file can be shared; pooled and tiny
+      // preloads stay with this input.
+      cloned->preloadData_.emplace();
+      cloned->preloadData_->size = preloadData_->size;
+      cloned->preloadData_->iobufFile = preloadData_->iobufFile;
+    }
+    return cloned;
   }
 
   memory::MemoryPool* pool() const {
     return pool_;
+  }
+
+  /// True if loads keep the IOBufs the file returns instead of copying them.
+  bool zeroCopyIOBufReads() const {
+    return options_.zeroCopyIOBufReads() &&
+        input_->getReadFile()->hasZeroCopyIOBufReads();
   }
 
   /// Returns the contiguous byte range of preloaded data at 'offset' in the
@@ -233,6 +367,17 @@ class DirectBufferedInput : public BufferedInput {
   /// 'offset' < file size.
   folly::Range<const char*> preloadedData(uint64_t offset, uint64_t length)
       const;
+
+  /// Returns the preloaded file when preload() kept the file's IOBufs, else
+  /// nullptr. Lets readers that take a ReadFile, such as a footer reader, use
+  /// the preloaded bytes instead of reading the file again. The file holds
+  /// charges against pool(), so it must not outlive the pool.
+  std::shared_ptr<ReadFile> preloadedReadFile() const {
+    if (!preloadData_.has_value()) {
+      return nullptr;
+    }
+    return preloadData_->iobufFile;
+  }
 
   /// Returns the CoalescedLoad that contains the correlated loads for
   /// 'stream' or nullptr if none. Returns nullptr on all but first
@@ -257,9 +402,9 @@ class DirectBufferedInput : public BufferedInput {
     return streamToCoalescedLoad_.rlock()->size();
   }
 
-  uint64_t nextFetchSize() const override {
-    VELOX_NYI();
-  }
+  /// Returns the total size of the regions enqueued since the last load(),
+  /// before coalescing. This is an upper bound on what the next load() reads.
+  uint64_t nextFetchSize() const override;
 
   /// Resets the buffered input for reuse across different operations.
   void reset() override;
@@ -327,11 +472,13 @@ class DirectBufferedInput : public BufferedInput {
       streamToCoalescedLoad_;
 
   // Preloaded file data read in a single IO by preload(). Exactly one of
-  // 'tinyData' or 'data' is populated: 'tinyData' when the file size <=
+  // 'tinyData', 'iobufFile' or 'data' is populated: 'iobufFile' when the file
+  // is read with zero-copy IOBuf reads, 'tinyData' for other files of size <=
   // kTinySize, 'data' (non-contiguous allocation) otherwise.
   struct PreloadData {
     memory::Allocation data;
     std::string tinyData;
+    std::shared_ptr<IOBufReadFile> iobufFile;
     uint64_t size;
   };
   std::optional<PreloadData> preloadData_;

@@ -43,7 +43,7 @@ function install_clang15 {
 function install_build_prerequisites {
   dnf update -y
   dnf_install dnf-plugins-core # For ccache, ninja
-  dnf_install autoconf automake ccache git g++-14 libtool \
+  dnf_install autoconf automake ccache git g++-14 libatomic libtool \
     ninja-build python3-pip python3-devel wget which
 
   # Set up gcc alternatives
@@ -104,7 +104,7 @@ function install_velox_deps {
       export CXX=${CLANG_CXX}
     else
       # Activate gcc 14
-      export CXX=/usr/bin/gcc-14
+      export CC=/usr/bin/gcc-14
       export CXX=/usr/bin/g++-14
       set -u
     fi
@@ -125,7 +125,7 @@ function install_velox_deps {
       export CXX=${CLANG_CXX}
     else
       # Activate gcc 14
-      export CXX=/usr/bin/gcc-14
+      export CC=/usr/bin/gcc-14
       export CXX=/usr/bin/g++-14
       set -u
     fi

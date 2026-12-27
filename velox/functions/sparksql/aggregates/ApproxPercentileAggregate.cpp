@@ -15,6 +15,7 @@
  */
 
 #include "velox/expression/FunctionSignature.h"
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/aggregates/ApproxPercentileAggregateBase.h"
 
 namespace facebook::velox::functions::aggregate::sparksql {
@@ -155,7 +156,8 @@ void addSignatures(
 
 } // namespace
 
-exec::AggregateRegistrationResult registerApproxPercentileAggregate(
+std::vector<exec::AggregateRegistrationResult>
+registerApproxPercentileAggregate(
     const std::string& prefix,
     bool withCompanionFunctions,
     bool overwrite) {
@@ -166,11 +168,12 @@ exec::AggregateRegistrationResult registerApproxPercentileAggregate(
     addSignatures(inputType, signatures);
   }
 
-  auto functionName = prefix + "approx_percentile";
+  const auto names =
+      prefixedNames(prefix, {"approx_percentile", "percentile_approx"});
   return exec::registerAggregateFunction(
-      functionName,
+      names,
       std::move(signatures),
-      [functionName = functionName](
+      [functionName = names.front()](
           core::AggregationNode::Step step,
           const std::vector<TypePtr>& argTypes,
           const TypePtr& resultType,

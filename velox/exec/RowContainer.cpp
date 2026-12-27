@@ -790,6 +790,11 @@ void RowContainer::storeSerializedRow(
   checkSerializable();
   VELOX_CHECK(!vector.isNullAt(index));
   const auto serialized = vector.valueAt(index);
+  storeSerializedRow(
+      std::string_view(serialized.data(), serialized.size()), row);
+}
+
+void RowContainer::storeSerializedRow(std::string_view serialized, char* row) {
   size_t offset = 0;
 
   ::memcpy(row + layout_.flagsByteOffset, serialized.data(), layout_.flagBytes);
@@ -811,6 +816,10 @@ void RowContainer::storeSerializedRow(
     }
     updateColumnStats(row, i);
   }
+  VELOX_CHECK_EQ(
+      offset,
+      serialized.size(),
+      "Serialized row size mismatch while storing RowContainer row");
 }
 
 void RowContainer::extractString(
@@ -829,6 +838,37 @@ void RowContainer::extractString(
       HashStringAllocator::headerOf(value.data()));
   stream.ByteInputStream::readBytes(rawBuffer, value.size());
   values->setNoCopy(index, StringView(rawBuffer, value.size()));
+}
+
+StringView RowContainer::extractMultiChunkStringView(
+    StringView value,
+    BufferPtr& storage,
+    bool& truncated,
+    std::optional<uint32_t> maxBytes) const {
+  VELOX_DCHECK(!value.isInline());
+  VELOX_DCHECK_LT(
+      HashStringAllocator::headerOf(value.data())->size(), value.size());
+  const auto prefixSize = maxBytes.has_value()
+      ? static_cast<uint32_t>(std::min<size_t>(value.size(), *maxBytes))
+      : static_cast<uint32_t>(value.size());
+  VELOX_CHECK_GT(prefixSize, 0);
+  VELOX_CHECK_LE(
+      prefixSize, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+  truncated = prefixSize < value.size();
+  if (storage == nullptr) {
+    storage =
+        AlignedBuffer::allocate<char>(prefixSize, stringAllocator_->pool());
+  } else if (storage->capacity() < prefixSize) {
+    AlignedBuffer::reallocate<char>(&storage, prefixSize);
+  }
+  storage->setSize(prefixSize);
+  VELOX_CHECK_LE(static_cast<size_t>(prefixSize), storage->size());
+  auto* rawStorage = storage->asMutable<char>();
+  HashStringAllocator::InputStream stream(
+      HashStringAllocator::headerOf(value.data()));
+  stream.ByteInputStream::readBytes(
+      rawStorage, static_cast<int32_t>(prefixSize));
+  return StringView(rawStorage, static_cast<int32_t>(prefixSize));
 }
 
 void RowContainer::storeComplexType(

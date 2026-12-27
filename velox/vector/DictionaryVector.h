@@ -205,7 +205,7 @@ class DictionaryVector : public SimpleVector<T> {
 
   void setDictionaryValues(VectorPtr dictionaryValues) {
     dictionaryValues_->clearContainingLazyAndWrapped();
-    dictionaryValues_ = dictionaryValues;
+    dictionaryValues_ = std::move(dictionaryValues);
     initialized_ = false;
     setInternalState();
   }

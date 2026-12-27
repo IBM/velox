@@ -78,6 +78,34 @@ TEST_F(HashTest, string) {
   EXPECT_EQ(hash<std::string>(std::nullopt), 42);
 }
 
+TEST_F(HashTest, stringHighBytes) {
+  // Spark hashes each byte after the last 4-byte block as a signed byte.
+  const std::vector<std::pair<std::string, int32_t>> highBitByteCases{
+      {"\x80", 775'851'899},
+      {"\xff", 1'398'487'324},
+      {"\xc3\xa9", 2'119'106'806},
+      {"\xff\xfe", -552'689'488},
+      {"\xe2\x82\xac", -1'809'688'618},
+      {std::string("\x80\0\xff", 3), -1'738'262'177},
+      {"\xf0\x9f\x98\x80", 1'877'935'379},
+      {"abcd\x80", -1'487'112'900},
+      {"\x01\x02\x03\x90\xa0", 27'507'454},
+      {"abcd\xc3\xa9", 1'633'936'390},
+      {"abcd\xe2\x82\xac", -2'082'997'815},
+      {"\xff\xff\xff\xff\x80\x81\x82", 197'751'727},
+  };
+  for (const auto& [input, expected] : highBitByteCases) {
+    SCOPED_TRACE(testing::PrintToString(input));
+    for (const std::string expression :
+         {"hash(c0)", "hash(cast(c0 as varbinary))"}) {
+      SCOPED_TRACE(expression);
+      EXPECT_EQ(
+          evaluateOnce<int32_t>(expression, std::optional<std::string>{input}),
+          expected);
+    }
+  }
+}
+
 TEST_F(HashTest, unalignedString) {
   // Non-inlined strings are stored back to back in the string buffer, so the
   // second string starts at an odd offset.
@@ -96,6 +124,15 @@ TEST_F(HashTest, longDecimal) {
   EXPECT_EQ(hash<int128_t>(DecimalUtil::kLongDecimalMax), -817514053);
   EXPECT_EQ(hash<int128_t>(-12345678), -1198355617);
   EXPECT_EQ(hash<int128_t>(std::nullopt), 42);
+
+  const std::vector<std::pair<int128_t, int32_t>> byteTailCases{
+      {128, -544'401'882},
+      {-128, 775'851'899},
+  };
+  for (const auto& [input, expected] : byteTailCases) {
+    SCOPED_TRACE(testing::PrintToString(input));
+    EXPECT_EQ(hash<int128_t>(input), expected);
+  }
 }
 
 // Spark CLI select timestamp_micros(12345678) to get the Timestamp.

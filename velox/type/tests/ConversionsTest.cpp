@@ -15,6 +15,7 @@
  */
 #include <cmath>
 #include <functional>
+#include <string_view>
 
 #include "gtest/gtest.h"
 #include "velox/common/base/VeloxException.h"
@@ -563,6 +564,26 @@ TEST_F(ConversionsTest, toIntegralTypes) {
         /*truncate*/ true,
         false,
         /*expectError*/ true);
+  }
+
+  {
+    const auto assertOverflow = [](std::string_view input,
+                                   std::string_view expectedMessage) {
+      SCOPED_TRACE(input);
+      const auto result =
+          Converter<TypeKind::INTEGER, void, SparkCastPolicy>::tryCast(input);
+      ASSERT_TRUE(result.hasError());
+      EXPECT_TRUE(result.error().isUserError());
+      EXPECT_EQ(result.error().message(), expectedMessage);
+    };
+
+    assertOverflow("2147483648", "INTEGER overflow: 2147483640 + 8");
+    assertOverflow("-2147483649", "INTEGER overflow: -2147483640 - 9");
+    assertOverflow("3000000000", "INTEGER overflow: 300000000 * 10");
+    assertOverflow("-3000000000", "INTEGER overflow: -300000000 * 10");
+
+    ScopedThreadSkipErrorDetails skipDetails;
+    assertOverflow("2147483648", "");
   }
 
   // From integral types.

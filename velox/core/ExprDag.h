@@ -82,6 +82,19 @@ class ExprDag {
   template <typename Node>
   static folly::F14FastMap<const Node*, uint32_t> countReferences(
       const Node& root) {
+    return countReferences(root, [](const Node& node, const auto& enter) {
+      for (const auto& input : node.inputs()) {
+        enter(*input);
+      }
+    });
+  }
+
+  /// Same as above, except that from each node the walk enters the nodes that
+  /// 'forEachChild(node, enter)' passes to 'enter'.
+  template <typename Node, typename ForEachChild>
+  static folly::F14FastMap<const Node*, uint32_t> countReferences(
+      const Node& root,
+      const ForEachChild& forEachChild) {
     folly::F14FastMap<const Node*, uint32_t> counts;
     std::vector<const Node*> pending{&root};
     while (!pending.empty()) {
@@ -92,9 +105,8 @@ class ExprDag {
         ++it->second;
         continue;
       }
-      for (const auto& input : node->inputs()) {
-        pending.push_back(input.get());
-      }
+      forEachChild(
+          *node, [&](const Node& child) { pending.push_back(&child); });
     }
     return counts;
   }
@@ -145,11 +157,14 @@ class ExprDag {
 
   /// State for printing an expression with each shared subexpression written
   /// out once. The first time a shared subexpression is printed, it is
-  /// followed by " as #N", and every later occurrence prints as "#N".
+  /// followed by " as #N", and every later occurrence prints as "#N". "#N"
+  /// repeats the labeled text, which inside a lambda body can refer to that
+  /// lambda's arguments. 'refCounts' must count references along the paths
+  /// the printing takes.
   ///
   /// Usage, from a node's sharing-aware print method:
   ///
-  ///   ExprDag::ToStringContext<ITypedExpr> ctx;
+  ///   ExprDag::ToStringContext<exec::Expr> ctx;
   ///   ctx.refCounts = ExprDag::countReferences(expr);
   ///   ctx.append(expr, out, [&] { /* append expr, its inputs via ctx */ });
   template <typename Node>

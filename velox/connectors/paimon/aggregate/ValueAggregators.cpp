@@ -19,9 +19,9 @@
 #include <limits>
 
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/vector/FlatVector.h"
-#include "velox/vector/SimpleVector.h"
 
 namespace facebook::velox::connector::paimon::aggregate {
 namespace {
@@ -54,7 +54,7 @@ class ValueAggregator : public PaimonFieldAggregator {
   }
 
   void write(vector_size_t row, BaseVector& output) const override {
-    auto* flatOutput = output.asChecked<FlatVector<T>>();
+    auto* flatOutput = output.asUnchecked<FlatVector<T>>();
     if (value_.has_value()) {
       flatOutput->set(row, *value_);
     } else {
@@ -64,10 +64,10 @@ class ValueAggregator : public PaimonFieldAggregator {
 
  protected:
   static std::optional<T> read(const BaseVector& input, vector_size_t row) {
-    if (input.isNullAt(row)) {
+    if (isNullAt(input, row)) {
       return std::nullopt;
     }
-    return input.asUnchecked<SimpleVector<T>>()->valueAt(row);
+    return valueAt<T>(input, row);
   }
 
   // Paimon name of the function, for error messages.
@@ -513,16 +513,35 @@ std::unique_ptr<PaimonFieldAggregator> createValueAggregator(
     const std::string& column,
     const TypePtr& type) {
   if (function == PaimonAggregateFunction::kSum) {
-    checkType(isNumeric(*type), function, column, type);
+    VELOX_USER_CHECK(
+        isNumeric(*type),
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     return createSum(function, column, type);
   }
   if (function == PaimonAggregateFunction::kProduct) {
-    checkType(isNumeric(*type), function, column, type);
+    VELOX_USER_CHECK(
+        isNumeric(*type),
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     return createProduct(function, column, type);
   }
   if (function == PaimonAggregateFunction::kBoolAnd ||
       function == PaimonAggregateFunction::kBoolOr) {
-    checkType(type->kind() == TypeKind::BOOLEAN, function, column, type);
+    VELOX_USER_CHECK_EQ(
+        type->kind(),
+        TypeKind::BOOLEAN,
+        "Paimon aggregate function {} does not support the type of column "
+        "{}: {}",
+        function,
+        column,
+        type->toString());
     return std::make_unique<BooleanAggregator>(
         function,
         column,

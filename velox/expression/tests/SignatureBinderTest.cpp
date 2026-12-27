@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 #include "velox/expression/SignatureBinder.h"
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
+#include <locale>
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/types/BigintEnumRegistration.h"
@@ -1035,6 +1037,15 @@ TEST(SignatureBinderTest, opaqueCustomType) {
     testSignatureBinder(signature, {VARCHAR(), opaqueType, DOUBLE()}, REAL());
   }
 
+  // The opaque type's name is lower case. A signature can spell it in any case.
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .returnType("My_Custom_Opaque")
+                         .argumentType("My_Custom_Opaque")
+                         .build();
+    testSignatureBinder(signature, {opaqueType}, opaqueType);
+  }
+
   // To make it more idiomatic for Velox's coding standards, one could also
   // define this helper function somewhere:
   auto MY_CUSTOM_OPAQUE = []() -> TypePtr { return MyOpaqueRegister::get(); };
@@ -1284,6 +1295,124 @@ TEST(SignatureBinderTest, coercions) {
         {SMALLINT(), INTEGER(), BIGINT(), INTEGER(), INTEGER()},
         /*allowCoercion*/ true);
   }
+}
+
+// Type names match regardless of capitalization. Variable names do not.
+TEST(SignatureBinderTest, capitalization) {
+  registerTimestampWithTimeZoneType();
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .returnType("Array(Integer)")
+                         .argumentType("BIGINT")
+                         .argumentType("Timestamp With Time Zone")
+                         .build();
+    ASSERT_EQ(
+        signature->toString(),
+        "(BIGINT,Timestamp With Time Zone) -> array(Integer)");
+    testNoCoercions(
+        signature, {BIGINT(), TIMESTAMP_WITH_TIME_ZONE()}, ARRAY(INTEGER()));
+    testCoercions(
+        signature,
+        {INTEGER(), TIMESTAMP_WITH_TIME_ZONE()},
+        {BIGINT(), nullptr},
+        ARRAY(INTEGER()));
+    assertCannotBind(
+        signature,
+        {VARCHAR(), TIMESTAMP_WITH_TIME_ZONE()},
+        /*allowCoercion=*/true);
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .integerVariable("p")
+                         .integerVariable("s")
+                         .returnType("Decimal(p, s)")
+                         .argumentType("DECIMAL(p, s)")
+                         .argumentType("decimal(p, s)")
+                         .build();
+    testNoCoercions(
+        signature, {DECIMAL(10, 2), DECIMAL(10, 2)}, DECIMAL(10, 2));
+    testCoercions(
+        signature,
+        {DECIMAL(10, 2), INTEGER()},
+        {DECIMAL(12, 2), DECIMAL(12, 2)},
+        DECIMAL(12, 2));
+    testCoercions(
+        signature,
+        {DECIMAL(10, 2), DECIMAL(10, 8)},
+        {DECIMAL(16, 8), DECIMAL(16, 8)},
+        DECIMAL(16, 8));
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .typeVariable("T")
+                         .returnType("Array(T)")
+                         .argumentType("MAP(VARCHAR, T)")
+                         .build();
+    testNoCoercions(signature, {MAP(VARCHAR(), DOUBLE())}, ARRAY(DOUBLE()));
+  }
+
+  {
+    auto signature = exec::FunctionSignatureBuilder()
+                         .returnType("boolean")
+                         .argumentType("Array(Bigint)")
+                         .build();
+    testCoercions(signature, {ARRAY(INTEGER())}, {ARRAY(BIGINT())}, BOOLEAN());
+  }
+
+  VELOX_ASSERT_THROW(
+      exec::FunctionSignatureBuilder()
+          .typeVariable("T")
+          .returnType("t")
+          .argumentType("T")
+          .build(),
+      "Type doesn't exist: 'T'");
+  VELOX_ASSERT_THROW(
+      exec::FunctionSignatureBuilder()
+          .integerVariable("p")
+          .integerVariable("s")
+          .returnType("boolean")
+          .argumentType("decimal(P, s)")
+          .build(),
+      "Type doesn't exist: 'P'");
+}
+
+// Matching type names ignores the global locale, whose case mapping may not be
+// ASCII. This one upper-cases 'i' to a non-ASCII byte, as single-byte Turkish
+// locales do.
+TEST(SignatureBinderTest, capitalizationIgnoresLocale) {
+  class DottedCapitalI : public std::ctype<char> {
+   protected:
+    char do_toupper(char character) const override {
+      return character == 'i' ? '\xDD'
+                              : std::ctype<char>::do_toupper(character);
+    }
+
+    const char* do_toupper(char* begin, const char* end) const override {
+      for (; begin < end; ++begin) {
+        *begin = do_toupper(*begin);
+      }
+      return end;
+    }
+  };
+
+  const auto previous = std::locale::global(
+      std::locale(std::locale::classic(), new DottedCapitalI));
+  auto restoreLocale = folly::makeGuard([&] { std::locale::global(previous); });
+
+  struct Tuple {};
+  static constexpr char kName[] = "signature_binder_test_opaque";
+  using Register = OpaqueCustomTypeRegister<Tuple, kName>;
+  Register::registerType();
+  auto unregister = folly::makeGuard([] { Register::unregisterType(); });
+
+  auto signature = exec::FunctionSignatureBuilder()
+                       .returnType("bigint")
+                       .argumentType("Signature_Binder_Test_Opaque")
+                       .build();
+  testSignatureBinder(signature, {Register::get()}, BIGINT());
 }
 
 // An integer argument of a DECIMAL(p, s) parameter binds p and s from the

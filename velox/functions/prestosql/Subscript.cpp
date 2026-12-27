@@ -27,7 +27,7 @@ namespace {
 /// - index starts at 1 for arrays.
 class SubscriptFunction : public SubscriptImpl<
                               /* allowNegativeIndices */ false,
-                              /* nullOnNegativeIndices */ false,
+                              /* nullOnIndicesBelowStart */ false,
                               /* allowOutOfBound */ false,
                               /* indexStartsAtOne */ true> {
  public:

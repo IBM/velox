@@ -16,10 +16,44 @@
 
 #include "velox/experimental/wave/dwio/StripedSplitReader.h"
 
+#include <algorithm>
+#include <numeric>
+
 // NOLINTNEXTLINE(facebook-hte-PreventUseOfDeclareGflag)
 DECLARE_int32(wave_max_reader_batch_rows);
 
 namespace facebook::velox::wave {
+
+void readDirect(const ReadFile& file, const std::vector<DirectRead>& reads) {
+  VELOX_CHECK(!reads.empty());
+  std::vector<int32_t> order(reads.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int32_t lhs, int32_t rhs) {
+    return reads[lhs].fileOffset < reads[rhs].fileOffset;
+  });
+  std::vector<folly::Range<char*>> buffers;
+  std::vector<int32_t> overlapping;
+  const uint64_t start = reads[order[0]].fileOffset;
+  uint64_t position = start;
+  for (auto i : order) {
+    const auto& read = reads[i];
+    if (read.fileOffset < position) {
+      overlapping.push_back(i);
+      continue;
+    }
+    if (read.fileOffset > position) {
+      buffers.emplace_back(nullptr, read.fileOffset - position);
+    }
+    buffers.emplace_back(read.destination, read.size);
+    position = read.fileOffset + read.size;
+  }
+  const auto numRead = file.preadv(start, buffers);
+  VELOX_CHECK_EQ(numRead, position - start, "Short read of a stripe");
+  for (auto i : overlapping) {
+    const auto& read = reads[i];
+    file.pread(read.fileOffset, read.size, read.destination);
+  }
+}
 
 void StripedSplitReader::setDriver(
     const DefinesMap* defines,
@@ -70,6 +104,7 @@ bool StripedSplitReader::nextStripe() {
   }
   ++stripeIdx_;
   nextRow_ = 0;
+  rangeEnd_ = 0;
   ensureTree();
   binding_ = bindStripe(stripeIdx_, stripeRows_);
   if (stripeIdx_ + 1 < numStripes()) {
@@ -94,17 +129,23 @@ void StripedSplitReader::checkOperands() const {
 }
 
 int32_t StripedSplitReader::canAdvance(WaveStream& /*stream*/) {
-  while (!binding_ || nextRow_ >= stripeRows_) {
+  for (;;) {
+    if (binding_ && nextRow_ < stripeRows_ && nextRow_ >= rangeEnd_) {
+      std::tie(nextRow_, rangeEnd_) =
+          rowRange(stripeIdx_, nextRow_, stripeRows_);
+    }
+    if (binding_ && nextRow_ < stripeRows_) {
+      return std::min<int32_t>(
+          FLAGS_wave_max_reader_batch_rows, rangeEnd_ - nextRow_);
+    }
     if (!nextStripe()) {
       return 0;
     }
   }
-  return std::min<int32_t>(
-      FLAGS_wave_max_reader_batch_rows, stripeRows_ - nextRow_);
 }
 
 void StripedSplitReader::schedule(WaveStream& waveStream, int32_t maxRows) {
-  const auto numRows = std::min<int32_t>(maxRows, stripeRows_ - nextRow_);
+  const auto numRows = std::min<int32_t>(maxRows, rangeEnd_ - nextRow_);
   auto rowSet = folly::Range<const int32_t*>(iota(numRows, rows_), numRows);
   std::unique_ptr<ReadStream> exe(
       reinterpret_cast<ReadStream*>(

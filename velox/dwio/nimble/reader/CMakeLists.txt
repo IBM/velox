@@ -26,6 +26,7 @@ target_link_libraries(
   nimble_velox_reader_factory
   nimble_velox_selective
   nimble_batch_reader
+  nimble_common
   nimble_encodings
   nimble_tablet_reader
   nimble_velox_common

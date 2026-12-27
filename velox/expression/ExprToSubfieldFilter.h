@@ -161,6 +161,9 @@ class DefaultSubfieldFilterParser : public ExprToSubfieldFilterParser {
     kIsNull,
     /// a IS NOT NULL. Never returns NULL.
     kIsNotNull,
+    /// starts_with(a, b): true if the bytes of 'a' begin with the bytes of 'b'.
+    /// Returns NULL if an argument is NULL.
+    kStartsWith,
     /// NOT a. Returns NULL if 'a' is NULL.
     kNot,
     /// rand() returns a DOUBLE in [0, 1) chosen uniformly at random, so

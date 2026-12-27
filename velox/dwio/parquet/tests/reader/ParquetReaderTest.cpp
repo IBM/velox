@@ -212,18 +212,13 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
 
   ParquetWriterOptions writerOptions;
   writerOptions.parquetFieldIds = {
-      ParquetFieldId{10, {}},
-      ParquetFieldId{20, {}},
-      ParquetFieldId{30, {}},
-      ParquetFieldId{
-          40,
-          {ParquetFieldId{
-              41, {ParquetFieldId{42, {}}, ParquetFieldId{43, {}}}}}},
-      ParquetFieldId{
+      FieldId{10, {}},
+      FieldId{20, {}},
+      FieldId{30, {}},
+      FieldId{40, {FieldId{41, {FieldId{42, {}}, FieldId{43, {}}}}}},
+      FieldId{
           50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{
-               52, {ParquetFieldId{53, {}}, ParquetFieldId{54, {}}}}}},
+          {FieldId{51, {}}, FieldId{52, {FieldId{53, {}}, FieldId{54, {}}}}}},
   };
   auto* sink = write(data, writerOptions);
 
@@ -241,17 +236,12 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
   readerOptions.setFileSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
   readerOptions.setFieldIds({
-      ParquetFieldId{20, {}},
-      ParquetFieldId{
-          40,
-          {ParquetFieldId{
-              41, {ParquetFieldId{43, {}}, ParquetFieldId{42, {}}}}}},
-      ParquetFieldId{
+      FieldId{20, {}},
+      FieldId{40, {FieldId{41, {FieldId{43, {}}, FieldId{42, {}}}}}},
+      FieldId{
           50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{
-               52, {ParquetFieldId{54, {}}, ParquetFieldId{53, {}}}}}},
-      ParquetFieldId{10, {}},
+          {FieldId{51, {}}, FieldId{52, {FieldId{54, {}}, FieldId{53, {}}}}}},
+      FieldId{10, {}},
   });
 
   auto readerBundle =
@@ -296,11 +286,8 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
   projectedReaderOptions.setColumnMappingMode(
       ColumnMappingMode::kParquetFieldId);
   projectedReaderOptions.setFieldIds({
-      ParquetFieldId{40, {ParquetFieldId{41, {ParquetFieldId{43, {}}}}}},
-      ParquetFieldId{
-          50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{52, {ParquetFieldId{54, {}}}}}},
+      FieldId{40, {FieldId{41, {FieldId{43, {}}}}}},
+      FieldId{50, {FieldId{51, {}}, FieldId{52, {FieldId{54, {}}}}}},
   });
 
   auto projectedReaderBundle = readerBuilder(*sink, projectedOutputType)
@@ -343,8 +330,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
       {makeFlatVector<int32_t>({1, 2}),
        makeFlatVector<std::string>({"x", "y"})});
   ParquetWriterOptions writerOptions;
-  writerOptions.parquetFieldIds = {
-      ParquetFieldId{1, {}}, ParquetFieldId{2, {}}};
+  writerOptions.parquetFieldIds = {FieldId{1, {}}, FieldId{2, {}}};
   auto* sink = write(data, writerOptions);
 
   // Read back with output schema [z(fid=3), a(fid=1), b(fid=2)].
@@ -355,8 +341,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
   readerOptions.setFileSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
-  readerOptions.setFieldIds(
-      {ParquetFieldId{3, {}}, ParquetFieldId{1, {}}, ParquetFieldId{2, {}}});
+  readerOptions.setFieldIds({FieldId{3, {}}, FieldId{1, {}}, FieldId{2, {}}});
 
   auto readerBundle =
       readerBuilder(*sink, outputType).options(readerOptions).build();
@@ -367,6 +352,114 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
        makeFlatVector<std::string>({"x", "y"})});
   assertReadWithReaderAndExpected(
       outputType, *readerBundle.rowReader, expected, *leafPool_);
+}
+
+// With required field IDs, every field of a ROW that the reader matches by
+// field ID must have one, and each table ROW must have a field ID per field.
+// List elements and map keys and values need none.
+TEST_F(ParquetReaderTest, parquetFieldIdRequired) {
+  const auto writeType = ROW({
+      {"a", INTEGER()},
+      {"s", ROW({"x", "y"}, INTEGER())},
+      {"l", ARRAY(ROW("p", INTEGER()))},
+      {"m", MAP(INTEGER(), INTEGER())},
+  });
+  const auto data = makeRowVector(
+      writeType->names(),
+      {makeFlatVector<int32_t>({1, 2}),
+       makeRowVector(
+           {"x", "y"},
+           {makeFlatVector<int32_t>({3, 4}), makeFlatVector<int32_t>({5, 6})}),
+       makeArrayVector(
+           {0, 1}, makeRowVector({"p"}, {makeFlatVector<int32_t>({7, 8})})),
+       makeMapVector(
+           {0, 1},
+           makeFlatVector<int32_t>({9, 10}),
+           makeFlatVector<int32_t>({11, 12}))});
+  // Field ID -1 writes no field ID.
+  const std::vector<FieldId> fileFieldIds{
+      {1, {}},
+      {2, {{3, {}}, {4, {}}}},
+      {5, {{-1, {{7, {}}}}}},
+      {8, {{-1, {}}, {-1, {}}}},
+  };
+  const auto tableType = ROW({
+      {"a2", INTEGER()},
+      {"s2", ROW({"x2", "y2"}, INTEGER())},
+      {"l2", ARRAY(ROW("p2", INTEGER()))},
+      {"m2", MAP(INTEGER(), INTEGER())},
+  });
+  const std::vector<FieldId> fieldIds{
+      {1, {}},
+      {2, {{3, {}}, {4, {}}}},
+      {5, {{6, {{7, {}}}}}},
+      {8, {{9, {}}, {10, {}}}},
+  };
+  auto readerOptions = makeDefaultReaderOptions(makeScanSpec(tableType));
+  readerOptions.setFileSchema(tableType);
+  readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
+  readerOptions.setFieldIds(fieldIds);
+  readerOptions.setRequireFieldIds(true);
+  {
+    ParquetWriterOptions writerOptions;
+    writerOptions.parquetFieldIds = fileFieldIds;
+    auto* sink = write(data, writerOptions);
+    auto readerBundle =
+        readerBuilder(*sink, tableType).options(readerOptions).build();
+    auto expected = makeRowVector(tableType->names(), data->children());
+    assertReadWithReaderAndExpected(
+        tableType, *readerBundle.rowReader, expected, *leafPool_);
+  }
+  {
+    // s.y has no field ID.
+    ParquetWriterOptions writerOptions;
+    writerOptions.parquetFieldIds = fileFieldIds;
+    writerOptions.parquetFieldIds[1].children[1].fieldId = -1;
+    auto* sink = write(data, writerOptions);
+    VELOX_ASSERT_USER_THROW(
+        readerBuilder(*sink, tableType).options(readerOptions).build(),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "y in <InMemoryReadFile>");
+  }
+  {
+    // s2 has no field ID for y2.
+    ParquetWriterOptions writerOptions;
+    writerOptions.parquetFieldIds = fileFieldIds;
+    auto* sink = write(data, writerOptions);
+    auto missingFieldIds = fieldIds;
+    missingFieldIds[1].children.pop_back();
+    auto options = readerOptions;
+    options.setFieldIds(missingFieldIds);
+    VELOX_ASSERT_USER_THROW(
+        readerBuilder(*sink, tableType).options(options).build(),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: <InMemoryReadFile>");
+    options.setFieldIds({});
+    VELOX_ASSERT_USER_THROW(
+        readerBuilder(*sink, tableType).options(options).build(),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: <InMemoryReadFile>");
+  }
+  {
+    // The file has no field IDs, so by default none of its columns binds.
+    auto* sink = write(data);
+    const auto projectedType = ROW("a2", INTEGER());
+    auto options = readerOptions;
+    options.setFileSchema(projectedType);
+    options.setFieldIds({{1, {}}});
+    VELOX_ASSERT_USER_THROW(
+        readerBuilder(*sink, projectedType).options(options).build(),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "a in <InMemoryReadFile>");
+    options.setRequireFieldIds(false);
+    EXPECT_EQ(
+        readerBuilder(*sink, projectedType)
+            .options(options)
+            .build()
+            .reader->rowType()
+            ->size(),
+        0);
+  }
 }
 
 TEST_F(ParquetReaderTest, nestedNameColumnMapping) {
@@ -396,6 +489,70 @@ TEST_F(ParquetReaderTest, nestedNameColumnMapping) {
                {std::nullopt, std::nullopt, std::nullopt})}));
   assertReadWithReaderAndExpected(
       outputType, *readerBundle.rowReader, expected, *leafPool_);
+}
+
+// A subfield missing in the middle of a file struct reads as null, and the
+// subfields after it bind by name. In position mode, a file schema first
+// renames the file subfields by position.
+TEST_F(ParquetReaderTest, nestedFieldMissingInMiddle) {
+  auto data = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeFlatVector<int32_t>({10, 20, 30})}));
+  auto* sink = write(data);
+
+  const auto outputType = ROW("nested", ROW({"a", "b", "c"}, INTEGER()));
+  const auto byName = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "b", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeNullableFlatVector<int32_t>(
+               {std::nullopt, std::nullopt, std::nullopt}),
+           makeFlatVector<int32_t>({10, 20, 30})}));
+  const auto byPosition = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "b", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeFlatVector<int32_t>({10, 20, 30}),
+           makeNullableFlatVector<int32_t>(
+               {std::nullopt, std::nullopt, std::nullopt})}));
+
+  struct TestParam {
+    ColumnMappingMode mappingMode;
+    // Names the file subfields take by position, or null to keep the file
+    // names.
+    RowTypePtr fileSchema;
+    RowVectorPtr expected;
+
+    std::string debugString() const {
+      return fmt::format(
+          "mappingMode {}, fileSchema {}",
+          mappingMode,
+          fileSchema == nullptr ? "null" : fileSchema->toString());
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {ColumnMappingMode::kPosition, nullptr, byName},
+      {ColumnMappingMode::kPosition,
+       ROW("nested", ROW({"a", "c", "b"}, INTEGER())),
+       byName},
+      {ColumnMappingMode::kPosition, outputType, byPosition},
+      {ColumnMappingMode::kName, outputType, byName},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
+    readerOptions.setFileSchema(testData.fileSchema);
+    readerOptions.setColumnMappingMode(testData.mappingMode);
+    auto readerBundle =
+        readerBuilder(*sink, outputType).options(readerOptions).build();
+    assertReadWithReaderAndExpected(
+        outputType, *readerBundle.rowReader, testData.expected, *leafPool_);
+  }
 }
 
 TEST_F(ParquetReaderTest, parseEmptyNestedList) {
@@ -884,7 +1041,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
   auto buildReader = [this](
                          const std::string& filePath,
                          const RowTypePtr& outputType,
-                         std::vector<ParquetFieldId> fieldIds) {
+                         std::vector<FieldId> fieldIds) {
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
     readerOptions.setFileSchema(outputType);
     readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
@@ -911,14 +1068,14 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
         filePath,
         outputType,
         {
-            ParquetFieldId{
+            FieldId{
                 1,
-                {ParquetFieldId{
+                {FieldId{
                     2,
                     {
-                        ParquetFieldId{4, {}},
-                        ParquetFieldId{99, {}},
-                        ParquetFieldId{3, {}},
+                        FieldId{4, {}},
+                        FieldId{99, {}},
+                        FieldId{3, {}},
                     }}}},
         });
 
@@ -961,7 +1118,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
         filePath,
         outputType,
         {
-            ParquetFieldId{1, {ParquetFieldId{2, {ParquetFieldId{3, {}}}}}},
+            FieldId{1, {FieldId{2, {FieldId{3, {}}}}}},
         });
     EXPECT_EQ(
         readerBundle.reader->rowType()->toString(), outputType->toString());

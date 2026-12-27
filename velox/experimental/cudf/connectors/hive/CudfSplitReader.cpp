@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/BufferedInputDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
@@ -45,6 +46,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <cuda_runtime.h>
@@ -66,6 +68,26 @@ using namespace facebook::velox::connector;
 using namespace facebook::velox::connector::hive;
 
 namespace {
+
+constexpr int64_t kParquetTrailerBytes = 8;
+
+// The first byte of a row group, as cuDF's hybrid scan reader's
+// filter_row_groups_with_byte_range() finds it.
+int64_t rowGroupOffset(const cudf::io::parquet::RowGroup& rowGroup) {
+  VELOX_CHECK(
+      not rowGroup.columns.empty(),
+      "Parquet footer reports a row group with no column chunks");
+  if (rowGroup.file_offset.has_value()) {
+    return rowGroup.file_offset.value();
+  }
+  if (rowGroup.columns.front().file_offset != 0) {
+    return rowGroup.columns.front().file_offset;
+  }
+  const auto& column = rowGroup.columns.front().meta_data;
+  return column.dictionary_page_offset != 0
+      ? std::min(column.dictionary_page_offset, column.data_page_offset)
+      : column.data_page_offset;
+}
 
 // Checks whether the `path` uses an ABFS scheme
 bool isAbfsPath([[maybe_unused]] const std::string_view path) {
@@ -288,9 +310,16 @@ CudfSplitReader::~CudfSplitReader() {
 }
 
 void CudfSplitReader::prepareSplitInternal(
-    dwio::common::RuntimeStats& /*runtimeStats*/) {
+    dwio::common::RuntimeStats& runtimeStats) {
   // Read file metadata and cache schema information
   cacheSchemaFromMetadata();
+  if (splitRowCount_ == 0) {
+    if (ioStats_) {
+      ioStats_->addCounter("cudfScanSplitsWithoutRowGroups", RuntimeCounter(1));
+    }
+    markSplitEmpty();
+    return;
+  }
 
   // No columns to read (e.g. `count(*)`): take the row count from the footer.
   noColumnsToRead_ = readColumnNames_.empty();
@@ -298,20 +327,21 @@ void CudfSplitReader::prepareSplitInternal(
     VELOX_CHECK_NULL(
         pushdownFilter(),
         "A footer-derived row count cannot honor a pushed-down filter");
+    runtimeStats.processedStrides +=
+        static_cast<int64_t>(splitRowGroupIndices().size());
     return;
   }
 
-  createCudfReader();
+  createCudfReader(runtimeStats);
 }
 
 void CudfSplitReader::cacheSchemaFromMetadata() {
-  fileMetaDatas();
-
+  const auto& metadatas = fileMetaDatas();
   VELOX_CHECK_EQ(
-      fileMetaDatas_.size(),
+      metadatas.size(),
       1,
       "Expected a single parquet footer for the split's data file");
-  const auto& meta = fileMetaDatas_.front();
+  const auto& meta = metadatas.front();
   VELOX_CHECK(not meta.schema.empty(), "Parquet footer schema is empty");
   VELOX_CHECK_GE(meta.num_rows, 0, "Parquet footer reports negative row count");
   std::tie(baseReadOffset_, splitRowCount_) = computeSplitRowRange();
@@ -332,29 +362,24 @@ void CudfSplitReader::cacheSchemaFromMetadata() {
   }
 }
 
+std::vector<cudf::size_type> CudfSplitReader::splitRowGroupIndices() const {
+  const auto& rowGroups = loadedMetadata().front().row_groups;
+  std::vector<cudf::size_type> indices;
+  for (size_t i = 0; i < rowGroups.size(); ++i) {
+    const auto offset = rowGroupOffset(rowGroups[i]);
+    if (not std::cmp_less(offset, split_->start) and
+        offset - split_->start < split_->size()) {
+      indices.push_back(static_cast<cudf::size_type>(i));
+    }
+  }
+  return indices;
+}
+
 std::pair<std::size_t, std::size_t> CudfSplitReader::computeSplitRowRange()
     const {
-  // Note: This function implements the same logic as cuDF's hybrid scan
-  // reader's `filter_row_groups_with_byte_range()` API
-  const auto rowGroupOffset = [](const auto& rowGroup) {
-    if (rowGroup.file_offset.has_value()) {
-      return rowGroup.file_offset.value();
-    }
-    if (rowGroup.columns.front().file_offset != 0) {
-      return rowGroup.columns.front().file_offset;
-    }
-    const auto& column = rowGroup.columns.front().meta_data;
-    return column.dictionary_page_offset != 0
-        ? std::min(column.dictionary_page_offset, column.data_page_offset)
-        : column.data_page_offset;
-  };
-
   std::size_t startRow{0};
   std::size_t numRows{0};
-  for (const auto& rowGroup : fileMetaDatas_.front().row_groups) {
-    VELOX_CHECK(
-        not rowGroup.columns.empty(),
-        "Parquet footer reports a row group with no column chunks");
+  for (const auto& rowGroup : loadedMetadata().front().row_groups) {
     const auto offset = rowGroupOffset(rowGroup);
     if (std::cmp_less(offset, split_->start)) {
       startRow += rowGroup.num_rows;
@@ -383,9 +408,17 @@ void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
   stream_ = cudfGlobalStreamPool().get_stream();
   fileMetaDatas();
   if (emptySplit_) {
+    hostPruningFilters_ = nullptr;
     return;
   }
   prepareSplitInternal(runtimeStats);
+  hostPruningFilters_ = nullptr;
+
+  // A metadata-only split has its row count. Release the footer before
+  // the prepared split waits in the preload queue.
+  if (cachedMetadata_.get()) {
+    cachedMetadata_ = {};
+  }
 
   // Update runtime stats.
   if (isSplitSkipped()) {
@@ -562,8 +595,12 @@ void CudfSplitReader::resetSplit() {
   passState_.reset();
   dataSource_.reset();
   fileMetaDatas_.clear();
+  cachedMetadata_ = {};
   pushdownFilterExpr_ = subfieldFilterAst_;
   hasSplitSpecificPushdownFilter_ = false;
+  hostPruningFilters_ = nullptr;
+  hostPruning_.reset();
+  statsTestedStrides_ = 0;
   emptySplit_ = false;
   fileColumnNames_.clear();
   baseReadOffset_ = 0;
@@ -612,6 +649,7 @@ void CudfSplitReader::markSplitEmpty() {
   emptySplit_ = true;
   dataSource_.reset();
   fileMetaDatas_.clear();
+  cachedMetadata_ = {};
 }
 
 void CudfSplitReader::setupCudfDataSource() {
@@ -755,9 +793,6 @@ void CudfSplitReader::setupReaderOptions() {
               cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(
                   sessionProperties))
           .timestamp_type(nativeTimestampType_.value_or(sessionTimestampType_))
-          // cuDF currently only folds ASCII letters, unlike the CPU reader's
-          // UTF-8 folding, so non-ASCII names (rare case) that differ in case
-          // do not match.
           .case_sensitive_names(not caseInsensitiveColumnNames_)
           .build();
 
@@ -788,10 +823,41 @@ rmm::device_async_resource_ref CudfSplitReader::determineCudfMemoryResource()
   return get_output_mr();
 }
 
+std::optional<ParquetFooterCache::Key> CudfSplitReader::footerCacheKey() const {
+  if (!footerCache_ || ignoreMissingFiles()) {
+    return std::nullopt;
+  }
+
+  const auto& properties = split_->properties;
+  if (properties &&
+      (!properties->fileReadOps.empty() || properties->extraFileInfo ||
+       properties->readRangeHint)) {
+    return std::nullopt;
+  }
+
+  // KvikIO and BufferedInput can share a local file. For remote URIs,
+  // KvikIO can use a different endpoint and credentials than Velox.
+  if (!split_->filePath.starts_with('/') &&
+      !dynamic_cast<BufferedInputDataSource*>(dataSource_.get())) {
+    return std::nullopt;
+  }
+
+  const auto size = split_->fileSize();
+  const auto mtime = split_->fileModificationTime();
+  if (!size || *size < kParquetTrailerBytes || !mtime) {
+    return std::nullopt;
+  }
+  return ParquetFooterCache::Key{
+      .file = {split_->filePath, connectorQueryCtx_->fsTokenProvider()},
+      .fileSize = *size,
+      .modificationTime = *mtime};
+}
+
 const std::vector<cudf::io::parquet::FileMetaData>&
 CudfSplitReader::fileMetaDatas() {
-  if (not fileMetaDatas_.empty()) {
-    return fileMetaDatas_;
+  const auto& metadata = loadedMetadata();
+  if (!metadata.empty() || emptySplit_) {
+    return metadata;
   }
 
   // Setup the datasource
@@ -805,11 +871,33 @@ CudfSplitReader::fileMetaDatas() {
       dataSource_,
       "CudfSplitReader does not have a datasource. Call setupCudfDataSource() first");
 
-  // Wrap the existing datasource without transferring ownership.
-  std::vector<std::unique_ptr<cudf::io::datasource>> sources;
-  sources.push_back(cudf::io::datasource::create(dataSource_.get()));
+  // Parse the footer on a cache miss or when this split skips the cache.
+  if (const auto key = footerCacheKey()) {
+    bool parsed = false;
+    auto footer = footerCache_->generate(*key, dataSource_.get(), &parsed);
+    if (!parsed) {
+      // A remote open with a known size may do no I/O. Even a split that
+      // waited for another reader to parse the footer must check access
+      // through its own input before using the cached row count or schema.
+      const auto trailer = dataSource_->host_read(
+          key->fileSize - kParquetTrailerBytes, kParquetTrailerBytes);
+      VELOX_CHECK_EQ(
+          trailer->size(), kParquetTrailerBytes, "Short Parquet trailer");
+    }
+    if (ioStats_) {
+      ioStats_->addCounter(
+          parsed ? "cudfScanFooterCacheMisses" : "cudfScanFooterCacheHits",
+          RuntimeCounter(1));
+      if (!footer.cached()) {
+        ioStats_->addCounter("cudfScanFooterCacheRejects", RuntimeCounter(1));
+      }
+    }
+    cachedMetadata_ = std::move(footer);
+    return cachedMetadata_->metadata;
+  }
+
   try {
-    fileMetaDatas_ = cudf::io::read_parquet_footers(sources);
+    fileMetaDatas_ = ParquetFooterCache::readFooter(dataSource_.get());
   } catch (const VeloxRuntimeError& e) {
     // An open that knows the file size sends no request to the storage, so a
     // missing file first shows at this read.
@@ -819,18 +907,19 @@ CudfSplitReader::fileMetaDatas() {
     }
     throw;
   }
-  VELOX_CHECK_GE(
-      fileMetaDatas_.size(),
-      1,
-      "CudfSplitReader failed to read any parquet metadatas");
   return fileMetaDatas_;
 }
 
-void CudfSplitReader::createCudfReader() {
-  fileMetaDatas();
+void CudfSplitReader::createCudfReader(
+    dwio::common::RuntimeStats& runtimeStats) {
+  const auto& metadatas = fileMetaDatas();
+  VELOX_CHECK_EQ(
+      metadatas.size(),
+      1,
+      "cuDF parquet reader supports a single parquet metadata per split");
 
   // Check if we are reading all columns in order
-  const auto& schema = fileMetaDatas_.front().schema;
+  const auto& schema = metadatas.front().schema;
   readAllFileColumns_ = std::ranges::equal(
       schema.front().children_idx, readColumnNames_, {}, [&](auto childIdx) {
         const auto& name = schema[childIdx].name;
@@ -842,13 +931,6 @@ void CudfSplitReader::createCudfReader() {
   // Setup reader options
   setupReaderOptions();
 
-  // A reader spanning multiple sources also needs the byte range source index
-  // map to fetch column chunks from the matching data source.
-  VELOX_CHECK_EQ(
-      fileMetaDatas_.size(),
-      1,
-      "cuDF parquet reader supports a single parquet metadata per split");
-
   const auto* sessionProperties = connectorQueryCtx_->sessionProperties();
   chunkReadLimit_ =
       cudfHiveConfig_->maxChunkReadLimitSession(sessionProperties);
@@ -856,14 +938,42 @@ void CudfSplitReader::createCudfReader() {
   serializeIoRequests_ =
       cudfHiveConfig_->serializeIoRequestsSession(sessionProperties);
 
-  // Create a hybrid scan reader over all sources of the split
-  splitReader_ = std::make_unique<CudfParquetReader>(
-      std::move(fileMetaDatas_), readerOptions_);
+  // Prune from the same footer that the reader will copy or consume.
+  hostPruning_ = pruneRowGroupsOnHost();
+
+  if (cachedMetadata_.get()) {
+    // The reader copies the footer, so the cached entry stays immutable.
+    // TODO: Share the footer without a copy once the pinned cuDF has
+    // https://github.com/NVIDIA/cudf/pull/25435.
+    splitReader_ = std::make_unique<CudfParquetReader>(
+        cudf::host_span<const cudf::io::parquet::FileMetaData>{metadatas},
+        readerOptions_);
+    cachedMetadata_ = {};
+  } else {
+    splitReader_ = std::make_unique<CudfParquetReader>(
+        std::move(fileMetaDatas_), readerOptions_);
+  }
 
   setupPageIndexes();
 
   passState_ = std::make_unique<RowGroupPassState>();
-  passState_->passes = selectRowGroupPasses();
+  passState_->passes = selectRowGroupPasses(runtimeStats);
+}
+
+std::optional<HostRowGroupPruning> CudfSplitReader::pruneRowGroupsOnHost()
+    const {
+  if (!readerOptions_.get_filter().has_value() ||
+      hostPruningFilters_ == nullptr) {
+    return std::nullopt;
+  }
+  // The byte-range rule of the cuDF reader, applied here so the test covers
+  // the split's row groups only. See selectRowGroupPasses() for a row group
+  // the cuDF reader gives the split beyond these.
+  return pruneRowGroupsWithStatistics(
+      loadedMetadata(),
+      {splitRowGroupIndices()},
+      *hostPruningFilters_,
+      caseInsensitiveColumnNames_);
 }
 
 void CudfSplitReader::setupPageIndexes() {
@@ -881,7 +991,8 @@ void CudfSplitReader::setupPageIndexes() {
   splitReader_->setup_page_indexes(pageIndexData);
 }
 
-CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
+CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
+    dwio::common::RuntimeStats& runtimeStats) {
   auto rowGroupIndices = splitReader_->all_row_groups(readerOptions_);
 
   // Filter row groups using row group byte ranges
@@ -891,19 +1002,61 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
         rowGroupIndices, readerOptions_);
   }
 
-  // Filter row groups using column chunk statistics
+  const auto countRowGroups = [](const RowGroupIndicesBySplit& indices) {
+    return std::accumulate(
+        indices.begin(),
+        indices.end(),
+        int64_t{0},
+        [](auto sum, const auto& sourceRowGroups) {
+          return sum + static_cast<int64_t>(sourceRowGroups.size());
+        });
+  };
+  const auto numCandidateRowGroups = countRowGroups(rowGroupIndices);
+
+  // Filter row groups using column chunk statistics. The host decision made
+  // while preparing the split drops the row groups it ruled out, and cuDF's
+  // pass is skipped when the host decided every filter on the remaining row
+  // groups or dropped them all. The host derives the split's row groups, so
+  // only what it ruled out is dropped: a row group the cuDF reader gives the
+  // split that the host did not test is read. cuDF's pass takes the split's
+  // row groups, as without the host test, not those the host left: it tells
+  // from the first one whether the file has statistics at all.
   if (readerOptions_.get_filter().has_value()) {
-    rowGroupIndices = splitReader_->filter_row_groups_with_stats(
-        rowGroupIndices, readerOptions_, stream_);
+    // Drops the row groups the host ruled out from 'indices'. The search
+    // needs each of the host's lists ascending: the host lists what it rules
+    // out in the order it was given the row groups, which is the file order
+    // of splitRowGroupIndices().
+    const auto dropHostPruned = [&](RowGroupIndicesBySplit& indices) {
+      const auto& pruned = hostPruning_->prunedRowGroupIndices;
+      VELOX_CHECK_EQ(pruned.size(), indices.size());
+      for (size_t fileIdx = 0; fileIdx < indices.size(); ++fileIdx) {
+        std::erase_if(indices[fileIdx], [&](auto rowGroup) {
+          return std::ranges::binary_search(pruned[fileIdx], rowGroup);
+        });
+      }
+    };
+    bool hostDecided{false};
+    if (hostPruning_.has_value()) {
+      auto hostLeft = rowGroupIndices;
+      dropHostPruned(hostLeft);
+      hostDecided = hostPruning_->complete || countRowGroups(hostLeft) == 0;
+      if (hostDecided) {
+        rowGroupIndices = std::move(hostLeft);
+      }
+    }
+    if (!hostDecided && numCandidateRowGroups > 0) {
+      statsTestedStrides_ = numCandidateRowGroups;
+      rowGroupIndices = splitReader_->filter_row_groups_with_stats(
+          rowGroupIndices, readerOptions_, stream_);
+      if (hostPruning_.has_value()) {
+        dropHostPruned(rowGroupIndices);
+      }
+    }
   }
 
-  const auto numRowGroups = std::accumulate(
-      rowGroupIndices.begin(),
-      rowGroupIndices.end(),
-      std::size_t{0},
-      [](auto sum, const auto& sourceRowGroups) {
-        return sum + sourceRowGroups.size();
-      });
+  const auto numRowGroups = countRowGroups(rowGroupIndices);
+  runtimeStats.skippedStrides += numCandidateRowGroups - numRowGroups;
+  runtimeStats.processedStrides += numRowGroups;
 
   // No row groups to read.
   if (numRowGroups == 0) {

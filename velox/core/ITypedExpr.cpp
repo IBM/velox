@@ -53,14 +53,6 @@ void ITypedExpr::appendWithSharing(std::string& out, ExprToStringContext& ctx)
   ctx.append(*this, out, [&] { appendToString(out, ctx); });
 }
 
-std::string ITypedExpr::toStringWithSharing() const {
-  ExprToStringContext ctx;
-  ctx.refCounts = ExprDag::countReferences(*this);
-  std::string out;
-  appendWithSharing(out, ctx);
-  return out;
-}
-
 size_t ITypedExprHasher::operator()(const ITypedExpr* expr) const {
   return expr->hash();
 }

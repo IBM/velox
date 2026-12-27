@@ -20,6 +20,7 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 #include <folly/Random.h>
@@ -816,9 +817,16 @@ void RPCState::addPendingBatch(
             RPC_STATE_VLOG(1) << "Batch completed with "
                               << completed.responses.size() << " responses";
             completed.charge = state->chargePayloadBytes(retainedBytes);
+            const auto numOverloadedAttempts = std::accumulate(
+                completed.responses.begin(),
+                completed.responses.end(),
+                int64_t{0},
+                [](int64_t total, const RPCResponse& response) {
+                  return total + response.numOverloadedAttempts;
+                });
 
             if (!state->signalBatchCompletion(
-                    *completionTimeNs, completedAtNs)) {
+                    *completionTimeNs, completedAtNs, numOverloadedAttempts)) {
               return CompletedBatch{};
             }
             return completed;
@@ -853,7 +861,9 @@ void RPCState::addPendingBatch(
             // allocation failure this path exists to report, a throw before
             // the wake leaves every blocked driver parked forever.
             if (!state->signalBatchCompletion(
-                    *completionTimeNs, steadyNowNs())) {
+                    *completionTimeNs,
+                    steadyNowNs(),
+                    /*numOverloadedAttempts=*/0)) {
               return folly::makeSemiFuture(CompletedBatch{});
             }
             RPC_STATE_LOG(ERROR) << "Batch failed: " << ew.what();
@@ -889,7 +899,8 @@ void RPCState::addPendingBatch(
 
 bool RPCState::signalBatchCompletion(
     std::atomic<int64_t>& completionTimeNs,
-    int64_t completedAtNs) {
+    int64_t completedAtNs,
+    int64_t numOverloadedAttempts) {
   std::vector<ContinuePromise> waiters;
   {
     std::lock_guard<std::mutex> l(mutex_);
@@ -898,6 +909,7 @@ bool RPCState::signalBatchCompletion(
     }
     completionTimeNs.store(completedAtNs, std::memory_order_relaxed);
     ++numCompletionsSignaled_;
+    numBatchOverloadedAttempts_ += numOverloadedAttempts;
     waiters = takeWaitersLocked();
   }
   fulfillWaiters(waiters);
@@ -1321,6 +1333,7 @@ RPCState::OperatorSnapshot RPCState::operatorSnapshot() const {
       .numCapacityRetryFloorRetries = numCapacityRetryFloorRetries_,
       .numOverloadedAttempts = numOverloadedAttempts_,
       .numSuccessesAfterOverload = numSuccessesAfterOverload_,
+      .numBatchOverloadedAttempts = numBatchOverloadedAttempts_,
   };
 }
 

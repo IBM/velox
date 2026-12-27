@@ -36,12 +36,18 @@ class RowsStreamingWindowBenchmark : public WindowBenchmarkBase {
     addBenchmarksForSize("10K", 1, 10'000);
     addBenchmarksForSize("100K", 10, 25'000);
     addBenchmarksForSize("1M", 100, 25'000);
+    addStreamingBenchmark(
+        "rowsStreamingWindowRankLargePeer_100K",
+        makeData(
+            /*numVectors=*/10,
+            /*rowsPerPartition=*/100'000,
+            /*singlePeerGroup=*/true),
+        {"rank() over (partition by p order by s)"});
   }
 
  private:
-  std::vector<RowVectorPtr> makeData(
-      int32_t numVectors,
-      int32_t rowsPerPartition) {
+  std::vector<RowVectorPtr>
+  makeData(int32_t numVectors, int32_t rowsPerPartition, bool singlePeerGroup) {
     std::vector<RowVectorPtr> data;
     data.reserve(numVectors);
     const auto rowType = ROW({"p", "s", "v"}, {INTEGER(), INTEGER(), BIGINT()});
@@ -57,9 +63,9 @@ class RowsStreamingWindowBenchmark : public WindowBenchmarkBase {
                   }),
               makeFlatVector<int32_t>(
                   kRowsPerVector,
-                  [vectorIndex, rowsPerPartition](auto row) {
+                  [vectorIndex, rowsPerPartition, singlePeerGroup](auto row) {
                     const auto globalRow = vectorIndex * kRowsPerVector + row;
-                    return globalRow % rowsPerPartition;
+                    return singlePeerGroup ? 0 : globalRow % rowsPerPartition;
                   }),
               makeFlatVector<int64_t>(
                   kRowsPerVector, [](auto row) { return row % 97; }),
@@ -72,7 +78,8 @@ class RowsStreamingWindowBenchmark : public WindowBenchmarkBase {
       const std::string& sizeName,
       int32_t numVectors,
       int32_t rowsPerPartition) {
-    auto data = makeData(numVectors, rowsPerPartition);
+    auto data =
+        makeData(numVectors, rowsPerPartition, /*singlePeerGroup=*/false);
     addStreamingBenchmark(
         "rowsStreamingWindowRank_" + sizeName,
         data,

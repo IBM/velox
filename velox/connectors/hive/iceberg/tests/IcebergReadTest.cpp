@@ -87,7 +87,7 @@ class IcebergReadTest : public test::IcebergTestBase {
   std::shared_ptr<IcebergColumnHandle> makeIcebergHandle(
       const std::string& name,
       const TypePtr& type,
-      parquet::ParquetFieldId fieldId,
+      dwio::common::FieldId fieldId,
       std::optional<std::string> defaultValue = std::nullopt,
       std::vector<common::Subfield> requiredSubfields = {}) {
     return std::make_shared<IcebergColumnHandle>(
@@ -105,25 +105,25 @@ class IcebergReadTest : public test::IcebergTestBase {
       int fieldId,
       std::optional<std::string> defaultValue = std::nullopt) {
     return makeIcebergHandle(
-        name, type, parquet::ParquetFieldId{fieldId, {}}, defaultValue);
+        name, type, dwio::common::FieldId{fieldId, {}}, defaultValue);
   }
 
 #ifdef VELOX_ENABLE_PARQUET
-  parquet::ParquetFieldId makeFieldId(int32_t fieldId) {
-    return parquet::ParquetFieldId{fieldId, {}};
+  dwio::common::FieldId makeFieldId(int32_t fieldId) {
+    return dwio::common::FieldId{fieldId, {}};
   }
 
-  parquet::ParquetFieldId makeFieldId(
+  dwio::common::FieldId makeFieldId(
       int32_t fieldId,
-      std::vector<parquet::ParquetFieldId> children) {
-    return parquet::ParquetFieldId{fieldId, std::move(children)};
+      std::vector<dwio::common::FieldId> children) {
+    return dwio::common::FieldId{fieldId, std::move(children)};
   }
 
   struct FieldIdColumnSpec {
     std::string outputName;
     std::string dataName;
     TypePtr type;
-    parquet::ParquetFieldId fieldId;
+    dwio::common::FieldId fieldId;
     std::vector<std::string> requiredSubfields{};
   };
 

@@ -16,8 +16,11 @@
 #include "velox/connectors/paimon/PaimonConnector.h"
 
 #include "velox/common/Casts.h"
+#include "velox/connectors/paimon/PaimonBucketFunction.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
+#include "velox/connectors/paimon/PaimonDataSink.h"
 #include "velox/connectors/paimon/PaimonDataSource.h"
+#include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 
 namespace facebook::velox::connector::paimon {
@@ -59,16 +62,26 @@ std::unique_ptr<DataSource> PaimonConnector::createDataSource(
 }
 
 std::unique_ptr<DataSink> PaimonConnector::createDataSink(
-    RowTypePtr /*inputType*/,
-    ConnectorInsertTableHandlePtr /*connectorInsertTableHandle*/,
-    ConnectorQueryCtx* /*connectorQueryCtx*/,
-    CommitStrategy /*commitStrategy*/) {
-  VELOX_UNSUPPORTED("Paimon connector does not support writes");
+    RowTypePtr inputType,
+    ConnectorInsertTableHandlePtr connectorInsertTableHandle,
+    ConnectorQueryCtx* connectorQueryCtx,
+    CommitStrategy commitStrategy) {
+  VELOX_CHECK_NOT_NULL(
+      connectorInsertTableHandle, "Missing Paimon insert table handle");
+  return std::make_unique<PaimonDataSink>(
+      std::move(inputType),
+      checkedPointerCast<const PaimonInsertTableHandle>(
+          connectorInsertTableHandle),
+      connectorQueryCtx,
+      commitStrategy,
+      paimonConfig_);
 }
 
 void PaimonConnector::registerSerDe() {
   PaimonColumnHandle::registerSerDe();
   PaimonConnectorSplit::registerSerDe();
+  PaimonInsertTableHandle::registerSerDe();
+  PaimonPartitionFunctionSpec::registerSerDe();
   PaimonTableHandle::registerSerDe();
 }
 

@@ -27,6 +27,7 @@
 #include <bit>
 #include <functional>
 #include <numeric>
+#include <random>
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
@@ -283,7 +284,7 @@ TEST_P(FlatMapColumnReaderTest, asStructBasic) {
 // Key 1 is in every non-null map, so with skipConstantFlatMapInMapStreams it
 // has no in-map stream, and an IS NULL filter on it reads only the nulls of its
 // value stream, with the map's nulls as the incoming nulls. Without the option
-// the in-map stream exists and the filter decodes the values.
+// the in-map stream exists, and its bits are the incoming nulls instead.
 TEST_P(FlatMapColumnReaderTest, asStructNullFilterOnKeyInEveryRow) {
   constexpr vector_size_t kSize = 300;
   const auto isMapNullAt = [](vector_size_t row) { return row % 7 == 0; };
@@ -366,6 +367,324 @@ TEST_P(FlatMapColumnReaderTest, asStructNullFilterOnKeyInEveryRow) {
   while (expectedRow < kSize) {
     ASSERT_FALSE(isKey1NullAt(expectedRow)) << "row " << expectedRow;
     ++expectedRow;
+  }
+}
+
+// IS NULL filters on keys 1 and 2, which both have an in-map stream, read only
+// the nulls. Key 2 has rows without the key, rows with a null value, and rows
+// with a value. The filter on key 1 drops the last 3 rows of each batch of 10,
+// so the reader of key 2 skips them before its next read.
+TEST_P(FlatMapColumnReaderTest, asStructNullFilterOnKeyWithInMapStream) {
+  constexpr vector_size_t kSize{300};
+  constexpr vector_size_t kBatchSize{10};
+  const auto isMapNullAt = [](vector_size_t row) { return row % 7 == 0; };
+  const auto hasKey1At = [&](vector_size_t row) {
+    return !isMapNullAt(row) && row % kBatchSize >= 7;
+  };
+  const auto hasKey2At = [&](vector_size_t row) {
+    return !isMapNullAt(row) && row % 2 == 0;
+  };
+  const auto isKey2NullAt = [&](vector_size_t row) {
+    return !hasKey2At(row) || row % 3 == 0;
+  };
+  std::vector<
+      std::optional<std::vector<std::pair<int32_t, std::optional<int64_t>>>>>
+      maps;
+  for (vector_size_t row = 0; row < kSize; ++row) {
+    if (isMapNullAt(row)) {
+      maps.emplace_back(std::nullopt);
+      continue;
+    }
+    std::vector<std::pair<int32_t, std::optional<int64_t>>> entries;
+    if (hasKey1At(row)) {
+      entries.emplace_back(1, row);
+    }
+    if (hasKey2At(row)) {
+      entries.emplace_back(
+          2, row % 3 == 0 ? std::nullopt : std::optional<int64_t>(row));
+    }
+    maps.emplace_back(std::move(entries));
+  }
+  auto input = makeRowVector({
+      makeNullableMapVector<int32_t, int64_t>(maps),
+      makeFlatIdentityVector<int64_t>(kSize),
+  });
+  auto file = writeFlatMapFile(input);
+
+  auto outType =
+      ROW({{"c0", ROW({{"1", BIGINT()}, {"2", BIGINT()}})}, {"c1", BIGINT()}});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*outType);
+  auto* c0 = scanSpec->childByName("c0");
+  c0->setFlatMapAsStruct(true);
+  c0->childByName("1")->setFilter(std::make_unique<common::IsNull>());
+  c0->childByName("2")->setFilter(std::make_unique<common::IsNull>());
+
+  // Filters of the same kind run in name order, so key 1 runs first.
+  scanSpec->disableStatsBasedFilterReorder();
+  auto readers = makeReaders(
+      input,
+      file,
+      scanSpec,
+      /*preserveFlatMapsInMemory=*/false,
+      /*lazyColumnIo=*/false,
+      /*remainingFilterColumns=*/{},
+      /*scanFastPath=*/true);
+
+  auto expected = makeRowVector(
+      {"c0", "c1"},
+      {
+          makeRowVector(
+              {"1", "2"},
+              {
+                  makeNullConstant(TypeKind::BIGINT, kSize),
+                  makeNullConstant(TypeKind::BIGINT, kSize),
+              },
+              isMapNullAt),
+          makeFlatIdentityVector<int64_t>(kSize),
+      });
+  std::vector<int64_t> expectedRows;
+  for (vector_size_t row = 0; row < kSize; ++row) {
+    if (!hasKey1At(row) && isKey2NullAt(row)) {
+      expectedRows.push_back(row);
+    }
+  }
+  std::vector<int64_t> actualRows;
+  VectorPtr batch = BaseVector::create(outType, 0, pool());
+  vector_size_t numScanned{0};
+  while (numScanned < kSize) {
+    numScanned +=
+        static_cast<vector_size_t>(readers.rowReader->next(kBatchSize, batch));
+    batch->validate();
+    const auto* rowIds = batch->asUnchecked<RowVector>()
+                             ->childAt(1)
+                             ->loadedVector()
+                             ->asUnchecked<SimpleVector<int64_t>>();
+    for (vector_size_t i = 0; i < batch->size(); ++i) {
+      const auto row = static_cast<vector_size_t>(rowIds->valueAt(i));
+      ASSERT_TRUE(batch->equalValueAt(expected.get(), i, row))
+          << "row " << row << ": expected " << expected->toString(row)
+          << " got " << batch->toString(i);
+      actualRows.push_back(row);
+    }
+  }
+  EXPECT_EQ(actualRows, expectedRows);
+}
+
+// A dynamic filter can replace the filter on key 2, which has an in-map stream,
+// between batches, so one stripe is read partly through the nulls-only path and
+// partly through the value path. Each read must start where the other left the
+// in-map and value streams.
+TEST_P(FlatMapColumnReaderTest, asStructNullFilterOnKeySwitchesMidStripe) {
+  constexpr vector_size_t kSize{400};
+  constexpr vector_size_t kBatchSize{37};
+  constexpr vector_size_t kSwitchRow{6 * kBatchSize};
+  const auto hasKey2At = [](vector_size_t row) { return row % 2 == 0; };
+  const auto isKey2NullAt = [&](vector_size_t row) {
+    return !hasKey2At(row) || row % 3 == 0;
+  };
+  std::vector<std::vector<std::pair<int32_t, std::optional<int64_t>>>> maps;
+  for (vector_size_t row = 0; row < kSize; ++row) {
+    auto& entries = maps.emplace_back();
+    entries.emplace_back(1, row);
+    if (hasKey2At(row)) {
+      entries.emplace_back(
+          2, row % 3 == 0 ? std::nullopt : std::optional<int64_t>(row));
+    }
+  }
+  auto input = makeRowVector({
+      makeMapVector<int32_t, int64_t>(maps),
+      makeFlatIdentityVector<int64_t>(kSize),
+  });
+  auto file = writeFlatMapFile(input);
+
+  // IS NULL needs only the nulls of key 2; the BigintRange filter needs its
+  // values.
+  const auto makeFilter =
+      [](bool nullsOnly) -> std::unique_ptr<common::Filter> {
+    if (nullsOnly) {
+      return std::make_unique<common::IsNull>();
+    }
+    return std::make_unique<common::BigintRange>(
+        50, 250, /*nullAllowed=*/false);
+  };
+  const auto passes = [&](vector_size_t row, bool nullsOnly) {
+    if (nullsOnly) {
+      return isKey2NullAt(row);
+    }
+    return !isKey2NullAt(row) && row >= 50 && row <= 250;
+  };
+  auto outType =
+      ROW({{"c0", ROW({{"1", BIGINT()}, {"2", BIGINT()}})}, {"c1", BIGINT()}});
+  for (const bool nullsOnlyFirst : {true, false}) {
+    SCOPED_TRACE(nullsOnlyFirst ? "nulls-only first" : "values first");
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*outType);
+    auto* c0 = scanSpec->childByName("c0");
+    c0->setFlatMapAsStruct(true);
+    auto* key2 = c0->childByName("2");
+    key2->setFilter(makeFilter(nullsOnlyFirst));
+    auto readers = makeReaders(
+        input,
+        file,
+        scanSpec,
+        /*preserveFlatMapsInMemory=*/false,
+        /*lazyColumnIo=*/false,
+        /*remainingFilterColumns=*/{},
+        /*scanFastPath=*/true);
+
+    VectorPtr batch = BaseVector::create(outType, 0, pool());
+    std::vector<int64_t> actualRows;
+    vector_size_t numScanned{0};
+    while (numScanned < kSize) {
+      if (numScanned == kSwitchRow) {
+        // Mirrors FileDataSource::addDynamicFilter.
+        key2->setFilter(makeFilter(!nullsOnlyFirst));
+        scanSpec->resetCachedValues(true);
+        readers.rowReader->resetFilterCaches();
+      }
+      numScanned += static_cast<vector_size_t>(
+          readers.rowReader->next(kBatchSize, batch));
+      const auto* rowIds = batch->asUnchecked<RowVector>()
+                               ->childAt(1)
+                               ->loadedVector()
+                               ->asUnchecked<SimpleVector<int64_t>>();
+      for (vector_size_t i = 0; i < batch->size(); ++i) {
+        actualRows.push_back(rowIds->valueAt(i));
+      }
+    }
+
+    std::vector<int64_t> expectedRows;
+    for (vector_size_t row = 0; row < kSize; ++row) {
+      if (passes(row, (row < kSwitchRow) == nullsOnlyFirst)) {
+        expectedRows.push_back(row);
+      }
+    }
+    EXPECT_EQ(actualRows, expectedRows);
+  }
+}
+
+// Reads random FlatMaps as structs with IS NULL and IS NOT NULL filters on
+// keys, with and without scanFastPath, and checks that both give the same
+// batches. Without scanFastPath the filters decode the values. In each stripe a
+// key is in every non-null row, in some rows, or in none, so the stripes mix
+// keys with and without an in-map stream. A filter on a second key drops rows,
+// so the reader of the other key skips rows between reads.
+TEST_P(FlatMapColumnReaderTest, asStructNullFilterMatchesValuePath) {
+  constexpr int32_t kNumKeys{3};
+  constexpr int32_t kNumStripes{3};
+  for (uint32_t seed = 0; seed < 50; ++seed) {
+    SCOPED_TRACE(fmt::format("seed {}", seed));
+    std::mt19937 rng{seed};
+    std::vector<VectorPtr> stripes;
+    int64_t firstRow{0};
+    for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+      const auto numRows = static_cast<vector_size_t>(20 + rng() % 200);
+
+      // 0: the key is in every non-null map. 1: in some. 2: in none.
+      std::vector<uint32_t> keyModes(kNumKeys);
+      for (auto& keyMode : keyModes) {
+        keyMode = rng() % 3;
+      }
+      std::vector<std::optional<
+          std::vector<std::pair<int32_t, std::optional<int64_t>>>>>
+          maps;
+      for (vector_size_t i = 0; i < numRows; ++i) {
+        if (rng() % 10 == 0) {
+          maps.emplace_back(std::nullopt);
+          continue;
+        }
+        std::vector<std::pair<int32_t, std::optional<int64_t>>> entries;
+        for (int32_t key = 1; key <= kNumKeys; ++key) {
+          const auto keyMode = keyModes[key - 1];
+          if (keyMode == 2 || (keyMode == 1 && rng() % 2 == 0)) {
+            continue;
+          }
+          entries.emplace_back(
+              key,
+              rng() % 4 == 0 ? std::nullopt
+                             : std::optional<int64_t>(firstRow + i));
+        }
+        maps.emplace_back(std::move(entries));
+      }
+      stripes.push_back(makeRowVector({
+          makeNullableMapVector<int32_t, int64_t>(maps),
+          makeFlatVector<int64_t>(
+              numRows, [&](auto i) { return firstRow + i; }),
+      }));
+      firstRow += numRows;
+    }
+    const auto file = writeMultiStripeFlatMapFile(stripes);
+
+    const auto firstKey = static_cast<int32_t>(1 + rng() % kNumKeys);
+    const auto secondKey = firstKey % kNumKeys + 1;
+    const bool firstIsNull = rng() % 3 != 0;
+    const bool filterSecondKey = rng() % 2 == 0;
+    const auto batchSize = static_cast<vector_size_t>(1 + rng() % 60);
+    SCOPED_TRACE(
+        fmt::format(
+            "key {} {}, second key {}, batch size {}",
+            firstKey,
+            firstIsNull ? "IS NULL" : "IS NOT NULL",
+            filterSecondKey ? fmt::format("{} IS NULL", secondKey) : "none",
+            batchSize));
+    auto outType = ROW(
+        {{"c0", ROW({{"1", BIGINT()}, {"2", BIGINT()}, {"3", BIGINT()}})},
+         {"c1", BIGINT()}});
+    const auto makeScanSpec = [&]() {
+      auto scanSpec = std::make_shared<common::ScanSpec>("root");
+      scanSpec->addAllChildFields(*outType);
+      auto* c0 = scanSpec->childByName("c0");
+      c0->setFlatMapAsStruct(true);
+      if (firstIsNull) {
+        c0->childByName(std::to_string(firstKey))
+            ->setFilter(std::make_unique<common::IsNull>());
+      } else {
+        c0->childByName(std::to_string(firstKey))
+            ->setFilter(std::make_unique<common::IsNotNull>());
+      }
+      if (filterSecondKey) {
+        c0->childByName(std::to_string(secondKey))
+            ->setFilter(std::make_unique<common::IsNull>());
+      }
+      return scanSpec;
+    };
+    const auto written = std::static_pointer_cast<RowVector>(stripes[0]);
+    auto valueReaders = makeReaders(
+        written,
+        file,
+        makeScanSpec(),
+        /*preserveFlatMapsInMemory=*/false,
+        /*lazyColumnIo=*/false,
+        /*remainingFilterColumns=*/{},
+        /*scanFastPath=*/false);
+    auto fastReaders = makeReaders(
+        written,
+        file,
+        makeScanSpec(),
+        /*preserveFlatMapsInMemory=*/false,
+        /*lazyColumnIo=*/false,
+        /*remainingFilterColumns=*/{},
+        /*scanFastPath=*/true);
+    VectorPtr valueBatch = BaseVector::create(outType, 0, pool());
+    VectorPtr fastBatch = BaseVector::create(outType, 0, pool());
+    int64_t numScanned{0};
+    while (numScanned < firstRow) {
+      const auto numValueRows =
+          valueReaders.rowReader->next(batchSize, valueBatch);
+      ASSERT_EQ(
+          fastReaders.rowReader->next(batchSize, fastBatch), numValueRows);
+      ASSERT_GT(numValueRows, 0);
+      numScanned += static_cast<int64_t>(numValueRows);
+      fastBatch->validate();
+      ASSERT_EQ(fastBatch->size(), valueBatch->size());
+      for (vector_size_t i = 0; i < valueBatch->size(); ++i) {
+        ASSERT_TRUE(fastBatch->equalValueAt(valueBatch.get(), i, i))
+            << "batch row " << i << ": expected " << valueBatch->toString(i)
+            << " got " << fastBatch->toString(i);
+      }
+    }
+    EXPECT_EQ(fastReaders.rowReader->next(batchSize, fastBatch), 0);
   }
 }
 

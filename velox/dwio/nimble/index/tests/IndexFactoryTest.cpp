@@ -44,6 +44,7 @@
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/IndexGenerated.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
+#include "velox/dwio/nimble/tablet/TabletWriter.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/vector/FlatVector.h"
 
@@ -620,6 +621,43 @@ class IndexFactoryTest : public testing::Test {
     return path;
   }
 
+  // Writes a file without rows whose index section has a cluster index
+  // descriptor named each of 'names', and returns its path. The descriptors
+  // have empty roots, so the file serves only tests that fail before reading
+  // an index root.
+  std::string writeClusterIndexDescriptors(
+      const std::vector<std::string_view>& names) {
+    flatbuffers::FlatBufferBuilder builder;
+    std::vector<flatbuffers::Offset<serialization::IndexDescriptor>>
+        descriptors;
+    descriptors.reserve(names.size());
+    for (const auto name : names) {
+      const auto nameOffset = builder.CreateString(name.data(), name.size());
+      const auto root = serialization::CreateMetadataSection(builder);
+      descriptors.emplace_back(
+          serialization::CreateIndexDescriptor(
+              builder, serialization::IndexFamily_Cluster, nameOffset, root));
+    }
+    const auto descriptorsOffset = builder.CreateVector(descriptors);
+    builder.Finish(serialization::CreateIndexRoot(builder, descriptorsOffset));
+
+    const auto path = tempDirectory_->getPath() + "/cluster_index_descriptors";
+    auto fileSystem = velox::filesystems::getFileSystem(path, {});
+    auto file = fileSystem->openFileForWrite(
+        path,
+        {.shouldCreateParentDirectories = true,
+         .shouldThrowOnFileAlreadyExists = false});
+    auto tabletWriter =
+        TabletWriter::create(file.get(), *leafPool_, /*options=*/{});
+    tabletWriter->writeOptionalSection(
+        std::string{kIndexSection},
+        {reinterpret_cast<const char*>(builder.GetBufferPointer()),
+         builder.GetSize()});
+    tabletWriter->close();
+    file->close();
+    return path;
+  }
+
   std::shared_ptr<TabletReader> openFile(
       const std::string& path,
       std::string clusterIndexName) {
@@ -709,6 +747,45 @@ TEST_F(IndexFactoryTest, customFactoriesEndToEnd) {
 
   auto wrongClusterName = openFile(path, std::string{kClusterIndexName});
   EXPECT_EQ(wrongClusterName->clusterIndex(), nullptr);
+}
+
+// A reader without a cluster index name loads the cluster index of the file,
+// whatever its name.
+TEST_F(IndexFactoryTest, readerWithoutNameLoadsClusterIndexOfFile) {
+  const auto path = writeFile();
+  const auto tablet = openFile(path, /*clusterIndexName=*/"");
+  ASSERT_NE(tablet->clusterIndex(), nullptr);
+  const auto result = tablet->clusterIndex()->lookup(
+      *IndexLookup::LookupRequest::pointLookup({encodeKey(7)}));
+  ASSERT_EQ(result.size(), 1);
+  EXPECT_FALSE(result[0].empty());
+}
+
+// A file can have a cluster index that this process has no factory for, such
+// as one a newer writer added. Loading it fails, also for a reader without a
+// cluster index name.
+TEST_F(IndexFactoryTest, rejectUnknownClusterIndexOfFile) {
+  constexpr std::string_view kUnknownClusterIndexName{"test.unknown.v1"};
+  const auto path = writeClusterIndexDescriptors({kUnknownClusterIndexName});
+  NIMBLE_ASSERT_THROW(
+      openFile(path, /*clusterIndexName=*/""),
+      "Unknown index factory 'test.unknown.v1' for family 'cluster'");
+  NIMBLE_ASSERT_THROW(
+      openFile(path, std::string{kUnknownClusterIndexName}),
+      "Unknown index factory 'test.unknown.v1' for family 'cluster'");
+}
+
+// A file has at most one cluster index, so a file with two is corrupt, also
+// for a reader that names one of them.
+TEST_F(IndexFactoryTest, rejectFileWithTwoClusterIndexes) {
+  const auto path = writeClusterIndexDescriptors(
+      {kClusterIndexName, kCustomClusterIndexName});
+  NIMBLE_ASSERT_FILE_THROW(
+      openFile(path, /*clusterIndexName=*/""),
+      "Nimble file must not contain more than one cluster index");
+  NIMBLE_ASSERT_FILE_THROW(
+      openFile(path, std::string{kClusterIndexName}),
+      "Nimble file must not contain more than one cluster index");
 }
 
 TEST_F(IndexFactoryTest, lookupAcceptsDerivedRequests) {

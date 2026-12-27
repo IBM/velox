@@ -166,14 +166,14 @@ std::shared_ptr<IcebergPartitionSpec> IcebergTestBase::createPartitionSpec(
 
 namespace {
 
-parquet::ParquetFieldId makeField(const TypePtr& type, int32_t& fieldId) {
+dwio::common::FieldId makeField(const TypePtr& type, int32_t& fieldId) {
   const int32_t currentId = fieldId++;
-  std::vector<parquet::ParquetFieldId> children;
+  std::vector<dwio::common::FieldId> children;
   children.reserve(type->size());
   for (auto i = 0; i < type->size(); ++i) {
     children.push_back(makeField(type->childAt(i), fieldId));
   }
-  return parquet::ParquetFieldId{currentId, children};
+  return dwio::common::FieldId{currentId, children};
 }
 
 void addColumnHandles(
@@ -483,7 +483,7 @@ IcebergTestBase::writeParquetFile(
     VELOX_CHECK_EQ(icebergFieldIds.size(), data[0]->type()->size());
     parquetOptions.parquetFieldIds.reserve(icebergFieldIds.size());
     for (int32_t id : icebergFieldIds) {
-      parquetOptions.parquetFieldIds.push_back(parquet::ParquetFieldId{id, {}});
+      parquetOptions.parquetFieldIds.push_back(dwio::common::FieldId{id, {}});
     }
   }
   writerOptions.formatSpecificOptions =
@@ -553,25 +553,25 @@ ColumnHandleMap IcebergTestBase::makeChangelogColumnHandles(
           std::string(kChangelogColOperation),
           IcebergColumnHandle::ColumnType::kRegular,
           VARCHAR(),
-          parquet::ParquetFieldId{1, {}});
+          dwio::common::FieldId{1, {}});
   handles[std::string(kChangelogColOrdinal)] =
       std::make_shared<IcebergColumnHandle>(
           std::string(kChangelogColOrdinal),
           IcebergColumnHandle::ColumnType::kRegular,
           BIGINT(),
-          parquet::ParquetFieldId{2, {}});
+          dwio::common::FieldId{2, {}});
   handles[std::string(kChangelogColSnapshotId)] =
       std::make_shared<IcebergColumnHandle>(
           std::string(kChangelogColSnapshotId),
           IcebergColumnHandle::ColumnType::kRegular,
           BIGINT(),
-          parquet::ParquetFieldId{3, {}});
+          dwio::common::FieldId{3, {}});
   handles[std::string(kChangelogColRowdata)] =
       std::make_shared<IcebergColumnHandle>(
           std::string(kChangelogColRowdata),
           IcebergColumnHandle::ColumnType::kRegular,
           dataType,
-          parquet::ParquetFieldId{4, {}});
+          dwio::common::FieldId{4, {}});
   return handles;
 }
 
@@ -586,7 +586,7 @@ IcebergTestBase::makeDataColumnHandles(const RowTypePtr& dataType) {
         name,
         IcebergColumnHandle::ColumnType::kRegular,
         type,
-        parquet::ParquetFieldId{fieldId++, {}});
+        dwio::common::FieldId{fieldId++, {}});
   }
   return handles;
 }

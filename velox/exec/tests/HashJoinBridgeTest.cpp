@@ -274,6 +274,31 @@ TEST_P(HashJoinBridgeTest, withoutSpill) {
   }
 }
 
+TEST_P(HashJoinBridgeTest, buildVectors) {
+  auto joinBridge = createJoinBridge();
+  joinBridge->addBuilder();
+  joinBridge->start();
+  joinBridge->setHashTable(createFakeHashTable(), {}, false, nullptr);
+
+  // The first prober makes the build vectors and the others wait for them.
+  auto futures = createEmptyFutures(numProbers_);
+  ASSERT_EQ(joinBridge->buildVectorsOrFuture(&futures[0]), nullptr);
+  ASSERT_FALSE(futures[0].valid());
+  for (int32_t i = 1; i < numProbers_; ++i) {
+    ASSERT_EQ(joinBridge->buildVectorsOrFuture(&futures[i]), nullptr);
+    ASSERT_TRUE(futures[i].valid());
+  }
+
+  const auto buildVectors = std::make_shared<HashJoinBridge::BuildVectors>();
+  joinBridge->setBuildVectors(buildVectors);
+  for (int32_t i = 1; i < numProbers_; ++i) {
+    futures[i].wait();
+  }
+  auto future = ContinueFuture::makeEmpty();
+  ASSERT_EQ(joinBridge->buildVectorsOrFuture(&future), buildVectors);
+  ASSERT_FALSE(future.valid());
+}
+
 TEST_P(HashJoinBridgeTest, withSpill) {
   struct {
     int32_t spillLevel;

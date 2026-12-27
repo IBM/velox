@@ -128,6 +128,15 @@ FileDataSource::FileDataSource(
       continue;
     }
     processColumnHandle(handle);
+    if (tableHandle_->requiredSubfieldsComplete()) {
+      for (const auto& subfield : handle->requiredSubfields()) {
+        VELOX_CHECK_EQ(
+            subfield.baseName(),
+            handle->name(),
+            "Required subfield does not match column name");
+        subfields_[handle->name()].push_back(&subfield);
+      }
+    }
   }
 
   std::vector<std::string> readColumnNames;
@@ -201,7 +210,9 @@ FileDataSource::FileDataSource(
       readColumnTypes.push_back(input->type());
     }
     remainingFilterColumns_ = std::move(remainingFilterColumns);
-    remainingFilterSubfields_ = remainingFilterExpr->extractSubfields();
+    if (!tableHandle_->requiredSubfieldsComplete()) {
+      remainingFilterSubfields_ = remainingFilterExpr->extractSubfields();
+    }
     if (VLOG_IS_ON(1)) {
       VLOG(1) << fmt::format(
           "Extracted subfields from remaining filter: [{}]",

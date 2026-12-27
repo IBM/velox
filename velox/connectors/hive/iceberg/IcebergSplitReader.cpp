@@ -254,9 +254,8 @@ void IcebergSplitReader::configureBaseReaderOptions() {
   baseReaderOpts_.setFieldIds(std::move(fieldIds));
 }
 
-std::vector<dwio::common::ParquetFieldId> IcebergSplitReader::buildFieldIds()
-    const {
-  std::vector<dwio::common::ParquetFieldId> fieldIds;
+std::vector<dwio::common::FieldId> IcebergSplitReader::buildFieldIds() const {
+  std::vector<dwio::common::FieldId> fieldIds;
   const auto& dataColumns = tableHandle_->dataColumns();
   if (dataColumns == nullptr) {
     return fieldIds;
@@ -320,13 +319,12 @@ std::vector<dwio::common::ParquetFieldId> IcebergSplitReader::buildFieldIds()
     if (it != handleByName.end()) {
       fieldIds.push_back(it->second->field());
     } else if (dataColumnFieldIds != nullptr && !dataColumnFieldIds->empty()) {
-      fieldIds.push_back(
-          dwio::common::ParquetFieldId{dataColumnFieldIds->at(i), {}});
+      fieldIds.push_back(dwio::common::FieldId{dataColumnFieldIds->at(i), {}});
     } else if (auto eqIt = equalityFieldIdByName.find(colName);
                eqIt != equalityFieldIdByName.end()) {
-      fieldIds.push_back(dwio::common::ParquetFieldId{eqIt->second, {}});
+      fieldIds.push_back(dwio::common::FieldId{eqIt->second, {}});
     } else {
-      fieldIds.push_back(dwio::common::ParquetFieldId{sentinelFieldId--, {}});
+      fieldIds.push_back(dwio::common::FieldId{sentinelFieldId--, {}});
     }
   }
   return fieldIds;
@@ -377,13 +375,13 @@ void IcebergSplitReader::prepareSplit(
       columnHandles_ != nullptr) {
     auto fileSchema = baseReaderOpts_.fileSchema();
     if (fileSchema != nullptr && !fileSchema->names().empty()) {
-      // Build the requested field-id trees, one ParquetFieldId per requested
+      // Build the requested field-id trees, one FieldId per requested
       // file-schema column, in file-schema order. Each entry is the
       // IcebergColumnHandle's field-id tree (per-input-column).
       // Column handles are keyed by output alias; index them by physical name
       // to mirror buildFieldIds() and support renamed columns.
       const auto handleByName = buildIcebergHandleByName(columnHandles_.get());
-      std::vector<dwio::common::ParquetFieldId> fieldIds;
+      std::vector<dwio::common::FieldId> fieldIds;
       fieldIds.reserve(fileSchema->size());
       bool allResolved = true;
       for (size_t i = 0; i < fileSchema->size(); ++i) {

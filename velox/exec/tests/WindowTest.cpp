@@ -22,6 +22,7 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/tests/SimpleAggregateFunctionsRegistration.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -1973,7 +1974,7 @@ DEBUG_ONLY_TEST_F(WindowTest, reserveMemorySort) {
     const auto plan = usePrefixSort ? prefixSortPlan : nonPrefixSortPlan;
     velox::common::PrefixSortConfig prefixSortConfig =
         velox::common::PrefixSortConfig{
-            std::numeric_limits<int32_t>::max(), 130, 12};
+            std::numeric_limits<int32_t>::max(), 130, 12, false};
     folly::Synchronized<OperatorStats> opStats;
     auto sortWindowBuild = std::make_unique<window::SortWindowBuild>(
         plan,
@@ -2227,6 +2228,63 @@ TEST_F(WindowTest, sortWindowBuildHonorsCancellation) {
   testCancellation(1, false);
   testCancellation(2, false);
   testCancellation(2, true);
+}
+
+TEST_F(WindowTest, packedPrefixSortConfigPlumbing) {
+  // Sorting a Window partition by BOOLEAN normalizes keys only when
+  // kPrefixSortPackedPrefixEnabled reaches Window and its Spiller.
+  const auto data = makeRowVector({
+      makeFlatVector<bool>(200, [](auto row) { return row % 3 == 0; }),
+      makeFlatVector<int64_t>(200, [](auto row) { return 200 - row; }),
+  });
+  createDuckDbTable({data});
+
+  core::PlanNodeId windowId;
+  const auto plan =
+      PlanBuilder()
+          .values({data})
+          .window({"row_number() over (partition by c0 order by c1)"})
+          .capturePlanNodeId(windowId)
+          .planNode();
+  const std::string sql =
+      "SELECT c0, c1, row_number() over (partition by c0 order by c1) FROM tmp";
+
+  for (const bool packed : {false, true}) {
+    for (const bool spill : {false, true}) {
+      SCOPED_TRACE(fmt::format("packed={} spill={}", packed, spill));
+      auto spillDirectory = TempDirectoryPath::create();
+      std::unordered_map<std::string, std::string> configs{
+          {core::QueryConfig::kPrefixSortMinRows, "1"},
+          {core::QueryConfig::kPrefixSortPackedPrefixEnabled,
+           packed ? "true" : "false"},
+      };
+      std::optional<TestScopedSpillInjection> spillInjection;
+      if (spill) {
+        spillInjection.emplace(100);
+        configs[core::QueryConfig::kSpillEnabled] = "true";
+        configs[core::QueryConfig::kWindowSpillEnabled] = "true";
+        configs[core::QueryConfig::kSpillPrefixSortEnabled] = "true";
+      }
+      AssertQueryBuilder builder(plan, duckDbQueryRunner_);
+      builder.configs(configs);
+      if (spill) {
+        builder.spillDirectory(spillDirectory->getPath());
+      }
+      auto task = builder.assertResults(sql);
+      const auto stats = PlanNodeStats::extract(task->taskStats(), windowId);
+      const auto it =
+          stats.customStats.find(std::string(RowSorter::kNumPrefixSortKeys));
+      if (packed) {
+        ASSERT_NE(it, stats.customStats.end());
+        EXPECT_GE(it->second.sum, 2);
+      } else {
+        EXPECT_EQ(it, stats.customStats.end());
+      }
+      if (spill) {
+        OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+      }
+    }
+  }
 }
 
 } // namespace

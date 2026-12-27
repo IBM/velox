@@ -144,9 +144,7 @@ void FilterProject::initialize() {
       }
     }
   } else {
-    for (column_index_t i = 0; i < outputType_->size(); ++i) {
-      identityProjections_.emplace_back(i, i);
-    }
+    identityProjections_ = IdentityProjection::passThrough(outputType_->size());
     isIdentityProjection_ = true;
   }
   {

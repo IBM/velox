@@ -260,9 +260,9 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
   /// Reports an external allocation of 'size' bytes to the memory pool without
   /// allocating any memory. Used to track memory owned by objects that were
   /// allocated outside of the pool (e.g., Thrift-deserialized structures).
-  /// Each call must be paired with a matching reportExternalFree() of the
-  /// same 'size' when the external memory is released. 'size' must be
-  /// positive. External allocations are counted separately from regular pool
+  /// Release externally tracked bytes with reportExternalFree(). Partial
+  /// frees are allowed; the totals must balance. 'size' must be positive.
+  /// External allocations are counted separately from regular pool
   /// allocations and surfaced through Stats::numExternalAllocs and
   /// Stats::cumulativeExternalBytes.
   virtual void reportExternalAllocation(int64_t size) = 0;
@@ -297,9 +297,8 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
     return false;
   }
 
-  /// Reports the release of 'size' bytes of externally tracked memory. Must
-  /// be paired with a prior reportExternalAllocation() of the same 'size'.
-  /// 'size' must be positive.
+  /// Reports the release of 'size' bytes of externally tracked memory.
+  /// 'size' must be positive and at most the outstanding external bytes.
   virtual void reportExternalFree(int64_t size) = 0;
 
   /// Allocates one or more runs that add up to at least 'numPages', with the

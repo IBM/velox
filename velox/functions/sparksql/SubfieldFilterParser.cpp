@@ -28,6 +28,7 @@ SubfieldFilterParser::SubfieldFilterParser(const std::string& prefix)
           {prefix + "in", FunctionKind::kIn},
           {prefix + "isnull", FunctionKind::kIsNull},
           {prefix + "isnotnull", FunctionKind::kIsNotNull},
+          {prefix + "startswith", FunctionKind::kStartsWith},
           {prefix + "not", FunctionKind::kNot},
           {prefix + "rand", FunctionKind::kRand},
           {prefix + "random", FunctionKind::kRand},

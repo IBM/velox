@@ -16,7 +16,6 @@
 #include "velox/functions/sparksql/Hash.h"
 
 #include <folly/CPortability.h>
-#include <folly/lang/Bits.h>
 
 #include "velox/expression/DecodedArgs.h"
 #include "velox/functions/lib/Murmur3Hash32Base.h"
@@ -428,16 +427,7 @@ class Murmur3Hash final : public Murmur3Hash32Base {
   // Spark also has an hashUnsafeBytes2 function, but it was not used at the
   // time of implementation.
   static uint32_t hashBytes(const StringView& input, uint32_t seed) {
-    const char* i = input.data();
-    const char* const end = input.data() + input.size();
-    uint32_t h1 = seed;
-    for (; i <= end - 4; i += 4) {
-      h1 = mixH1(h1, mixK1(folly::loadUnaligned<uint32_t>(i)));
-    }
-    for (; i != end; ++i) {
-      h1 = mixH1(h1, mixK1(*i));
-    }
-    return fmix(h1, input.size());
+    return Murmur3Hash32Base::hashBytes(input.data(), input.size(), seed);
   }
 
   static uint32_t hashLongDecimal(int128_t input, uint32_t seed) {

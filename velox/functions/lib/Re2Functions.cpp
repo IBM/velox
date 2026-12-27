@@ -16,6 +16,7 @@
 #include <functional>
 
 #include "velox/functions/lib/Re2Functions.h"
+#include "velox/functions/lib/Utf8Utils.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/vector/FunctionVector.h"
 
@@ -616,18 +617,28 @@ bool matchRelaxedFixedBackwardUnicode(
     StringView input,
     const PatternMetadata& patternMetadata,
     size_t start) {
+  // An empty input's start (its size - 1) wraps.
+  if (input.empty()) {
+    return false;
+  }
+
   // Compare the length first.
   if ((start + 1) < patternMetadata.length()) {
     return false;
   }
 
   const auto& subPatterns = patternMetadata.subPatterns();
-  auto cursor = start;
+  // Signed: the input may hold fewer characters than the pattern, though not
+  // fewer bytes, so the cursor can step past the input's start.
+  int64_t cursor = start;
   for (int32_t i = subPatterns.size() - 1; i >= 0; i--) {
     const auto subPattern = subPatterns[i];
     if (subPattern.kind == SubPatternKind::kSingleCharWildcard) {
       int32_t charsToSkip = subPattern.length;
       while (charsToSkip > 0) {
+        if (cursor < 0) {
+          return false;
+        }
         // We need to skip the number of 'first byte' -- skip one 'first byte'
         // means skip one character.
         if (utf8proc_char_first_byte(input.data() + cursor)) {
@@ -636,7 +647,10 @@ bool matchRelaxedFixedBackwardUnicode(
         cursor--;
       }
     } else {
-      const auto currentLength = subPattern.length;
+      const int64_t currentLength = subPattern.length;
+      if (cursor + 1 < currentLength) {
+        return false;
+      }
       const auto startIdx = cursor - (currentLength - 1);
       if (std::memcmp(
               input.data() + startIdx,
@@ -1082,7 +1096,8 @@ void re2ExtractAll(
     const exec::LocalDecodedVector& inputStrs,
     const int row,
     std::vector<re2::StringPiece>& groups,
-    int32_t groupId) {
+    int32_t groupId,
+    bool emptyMatchAdvancesByCharacter) {
   resultWriter.setOffset(row);
 
   auto& arrayWriter = resultWriter.current();
@@ -1107,7 +1122,15 @@ void re2ExtractAll(
     }
     pos = fullMatch.data() + fullMatch.size() - input.data();
     if (UNLIKELY(fullMatch.size() == 0)) {
-      ++pos;
+      if (emptyMatchAdvancesByCharacter && pos < input.size()) {
+        // Steps over invalid bytes as Java decodes them, one replacement
+        // character per malformed sequence.
+        int32_t codePoint;
+        pos += decodeUtf8CodePointOrReplacement(
+            input.data() + pos, input.size() - pos, codePoint);
+      } else {
+        ++pos;
+      }
     }
   }
 
@@ -1117,8 +1140,11 @@ void re2ExtractAll(
 template <typename T>
 class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
  public:
-  explicit Re2ExtractAllConstantPattern(StringView pattern)
-      : re_(toStringPiece(pattern), RE2::Quiet) {}
+  Re2ExtractAllConstantPattern(
+      StringView pattern,
+      bool emptyMatchAdvancesByCharacter)
+      : re_(toStringPiece(pattern), RE2::Quiet),
+        emptyMatchAdvancesByCharacter_(emptyMatchAdvancesByCharacter) {}
 
   void apply(
       const SelectivityVector& rows,
@@ -1147,7 +1173,14 @@ class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
       //
       groups.resize(1);
       context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
-        re2ExtractAll(resultWriter, re_, inputStrs, row, groups, 0);
+        re2ExtractAll(
+            resultWriter,
+            re_,
+            inputStrs,
+            row,
+            groups,
+            0,
+            emptyMatchAdvancesByCharacter_);
       });
     } else if (const auto _groupId = getIfConstant<T>(*args[2])) {
       // Case 2: Constant groupId
@@ -1161,7 +1194,14 @@ class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
 
       groups.resize(*_groupId + 1);
       context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
-        re2ExtractAll(resultWriter, re_, inputStrs, row, groups, *_groupId);
+        re2ExtractAll(
+            resultWriter,
+            re_,
+            inputStrs,
+            row,
+            groups,
+            *_groupId,
+            emptyMatchAdvancesByCharacter_);
       });
     } else {
       // Case 3: Variable groupId, so resize the groups vector to accommodate
@@ -1172,7 +1212,14 @@ class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
       context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
         const T groupId = groupIds->valueAt<T>(row);
         checkForBadGroupId(groupId, re_);
-        re2ExtractAll(resultWriter, re_, inputStrs, row, groups, groupId);
+        re2ExtractAll(
+            resultWriter,
+            re_,
+            inputStrs,
+            row,
+            groups,
+            groupId,
+            emptyMatchAdvancesByCharacter_);
       });
     }
 
@@ -1186,13 +1233,15 @@ class Re2ExtractAllConstantPattern final : public exec::VectorFunction {
 
  private:
   RE2 re_;
+  const bool emptyMatchAdvancesByCharacter_;
 };
 
 template <typename T>
 class Re2ExtractAll final : public exec::VectorFunction {
  public:
-  explicit Re2ExtractAll(int64_t maxCompiledRegexes)
-      : cache_(maxCompiledRegexes) {}
+  Re2ExtractAll(int64_t maxCompiledRegexes, bool emptyMatchAdvancesByCharacter)
+      : cache_(maxCompiledRegexes),
+        emptyMatchAdvancesByCharacter_(emptyMatchAdvancesByCharacter) {}
 
   void apply(
       const SelectivityVector& rows,
@@ -1204,8 +1253,8 @@ class Re2ExtractAll final : public exec::VectorFunction {
     // Use Re2ExtractAllConstantPattern if it's constant regexp pattern.
     //
     if (auto pattern = getIfConstant<StringView>(*args[1])) {
-      Re2ExtractAllConstantPattern<T>(*pattern).apply(
-          rows, args, outputType, context, resultRef);
+      Re2ExtractAllConstantPattern<T>(*pattern, emptyMatchAdvancesByCharacter_)
+          .apply(rows, args, outputType, context, resultRef);
       return;
     }
 
@@ -1229,7 +1278,14 @@ class Re2ExtractAll final : public exec::VectorFunction {
           return;
         }
         const auto& re = *tryRe.value();
-        re2ExtractAll(resultWriter, re, inputStrs, row, groups, 0);
+        re2ExtractAll(
+            resultWriter,
+            re,
+            inputStrs,
+            row,
+            groups,
+            0,
+            emptyMatchAdvancesByCharacter_);
       });
     } else {
       // Case 2: Has groupId
@@ -1245,7 +1301,14 @@ class Re2ExtractAll final : public exec::VectorFunction {
         const auto& re = *tryRe.value();
         checkForBadGroupId(groupId, re);
         groups.resize(groupId + 1);
-        re2ExtractAll(resultWriter, re, inputStrs, row, groups, groupId);
+        re2ExtractAll(
+            resultWriter,
+            re,
+            inputStrs,
+            row,
+            groups,
+            groupId,
+            emptyMatchAdvancesByCharacter_);
       });
     }
 
@@ -1258,6 +1321,7 @@ class Re2ExtractAll final : public exec::VectorFunction {
 
  private:
   mutable detail::ReCache cache_;
+  const bool emptyMatchAdvancesByCharacter_;
 };
 
 template <bool (*Fn)(StringView, const RE2&)>
@@ -2373,7 +2437,8 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> likeSignatures() {
 std::shared_ptr<exec::VectorFunction> makeRe2ExtractAll(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    bool emptyMatchAdvancesByCharacter) {
   auto numArgs = inputArgs.size();
   VELOX_USER_CHECK(
       numArgs == 2 || numArgs == 3,
@@ -2410,9 +2475,11 @@ std::shared_ptr<exec::VectorFunction> makeRe2ExtractAll(
         constantPattern->as<ConstantVector<StringView>>()->valueAt(0);
     switch (groupIdTypeKind) {
       case TypeKind::INTEGER:
-        return std::make_shared<Re2ExtractAllConstantPattern<int32_t>>(pattern);
+        return std::make_shared<Re2ExtractAllConstantPattern<int32_t>>(
+            pattern, emptyMatchAdvancesByCharacter);
       case TypeKind::BIGINT:
-        return std::make_shared<Re2ExtractAllConstantPattern<int64_t>>(pattern);
+        return std::make_shared<Re2ExtractAllConstantPattern<int64_t>>(
+            pattern, emptyMatchAdvancesByCharacter);
       default:
         VELOX_UNREACHABLE();
     }
@@ -2421,9 +2488,11 @@ std::shared_ptr<exec::VectorFunction> makeRe2ExtractAll(
   const auto maxCompiledRegexes = config.exprMaxCompiledRegexes();
   switch (groupIdTypeKind) {
     case TypeKind::INTEGER:
-      return std::make_shared<Re2ExtractAll<int32_t>>(maxCompiledRegexes);
+      return std::make_shared<Re2ExtractAll<int32_t>>(
+          maxCompiledRegexes, emptyMatchAdvancesByCharacter);
     case TypeKind::BIGINT:
-      return std::make_shared<Re2ExtractAll<int64_t>>(maxCompiledRegexes);
+      return std::make_shared<Re2ExtractAll<int64_t>>(
+          maxCompiledRegexes, emptyMatchAdvancesByCharacter);
     default:
       VELOX_UNREACHABLE();
   }

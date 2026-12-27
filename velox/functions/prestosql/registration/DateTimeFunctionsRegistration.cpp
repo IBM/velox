@@ -115,17 +115,31 @@ void registerSimpleFunctions(
       {prefix + "date"}, {}, true, defaultOwner);
   registerFunction<DateFunction, Date, TimestampWithTimezone>(
       {prefix + "date"}, {}, true, defaultOwner);
+  registerFunction<DateFunction, Date, TimestampWithTimezone, Varchar>(
+      {prefix + "date"}, {}, true, defaultOwner);
   registerFunction<TimeZoneHourFunction, int64_t, TimestampWithTimezone>(
       {prefix + "timezone_hour"}, {}, true, defaultOwner);
+  registerFunction<
+      TimeZoneHourFunction,
+      int64_t,
+      TimestampWithTimezone,
+      Varchar>({prefix + "timezone_hour"}, {}, true, defaultOwner);
 
   registerFunction<TimeZoneMinuteFunction, int64_t, TimestampWithTimezone>(
       {prefix + "timezone_minute"}, {}, true, defaultOwner);
+  registerFunction<
+      TimeZoneMinuteFunction,
+      int64_t,
+      TimestampWithTimezone,
+      Varchar>({prefix + "timezone_minute"}, {}, true, defaultOwner);
 
   registerFunction<YearFunction, int64_t, Timestamp>(
       {prefix + "year"}, {}, true, defaultOwner);
   registerFunction<YearFunction, int64_t, Date>(
       {prefix + "year"}, {}, true, defaultOwner);
   registerFunction<YearFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "year"}, {}, true, defaultOwner);
+  registerFunction<YearFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "year"}, {}, true, defaultOwner);
   registerFunction<YearFromIntervalFunction, int64_t, IntervalYearMonth>(
       {prefix + "year"}, {}, true, defaultOwner);
@@ -136,11 +150,15 @@ void registerSimpleFunctions(
       {prefix + "week", prefix + "week_of_year"}, {}, true, defaultOwner);
   registerFunction<WeekFunction, int64_t, TimestampWithTimezone>(
       {prefix + "week", prefix + "week_of_year"}, {}, true, defaultOwner);
+  registerFunction<WeekFunction, int64_t, TimestampWithTimezone, Varchar>(
+      {prefix + "week", prefix + "week_of_year"}, {}, true, defaultOwner);
   registerFunction<QuarterFunction, int64_t, Timestamp>(
       {prefix + "quarter"}, {}, true, defaultOwner);
   registerFunction<QuarterFunction, int64_t, Date>(
       {prefix + "quarter"}, {}, true, defaultOwner);
   registerFunction<QuarterFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "quarter"}, {}, true, defaultOwner);
+  registerFunction<QuarterFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "quarter"}, {}, true, defaultOwner);
 
   registerFunction<MonthFunction, int64_t, Timestamp>(
@@ -148,6 +166,8 @@ void registerSimpleFunctions(
   registerFunction<MonthFunction, int64_t, Date>(
       {prefix + "month"}, {}, true, defaultOwner);
   registerFunction<MonthFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "month"}, {}, true, defaultOwner);
+  registerFunction<MonthFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "month"}, {}, true, defaultOwner);
   registerFunction<MonthFromIntervalFunction, int64_t, IntervalYearMonth>(
       {prefix + "month"}, {}, true, defaultOwner);
@@ -212,11 +232,15 @@ void registerSimpleFunctions(
 
   registerFunction<DayFunction, int64_t, TimestampWithTimezone>(
       {prefix + "day", prefix + "day_of_month"}, {}, true, defaultOwner);
+  registerFunction<DayFunction, int64_t, TimestampWithTimezone, Varchar>(
+      {prefix + "day", prefix + "day_of_month"}, {}, true, defaultOwner);
   registerFunction<DayOfWeekFunction, int64_t, Timestamp>(
       {prefix + "dow", prefix + "day_of_week"}, {}, true, defaultOwner);
   registerFunction<DayOfWeekFunction, int64_t, Date>(
       {prefix + "dow", prefix + "day_of_week"}, {}, true, defaultOwner);
   registerFunction<DayOfWeekFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "dow", prefix + "day_of_week"}, {}, true, defaultOwner);
+  registerFunction<DayOfWeekFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "dow", prefix + "day_of_week"}, {}, true, defaultOwner);
   registerFunction<DayOfYearFunction, int64_t, Timestamp>(
       {prefix + "doy", prefix + "day_of_year"}, {}, true, defaultOwner);
@@ -224,11 +248,15 @@ void registerSimpleFunctions(
       {prefix + "doy", prefix + "day_of_year"}, {}, true, defaultOwner);
   registerFunction<DayOfYearFunction, int64_t, TimestampWithTimezone>(
       {prefix + "doy", prefix + "day_of_year"}, {}, true, defaultOwner);
+  registerFunction<DayOfYearFunction, int64_t, TimestampWithTimezone, Varchar>(
+      {prefix + "doy", prefix + "day_of_year"}, {}, true, defaultOwner);
   registerFunction<YearOfWeekFunction, int64_t, Timestamp>(
       {prefix + "yow", prefix + "year_of_week"}, {}, true, defaultOwner);
   registerFunction<YearOfWeekFunction, int64_t, Date>(
       {prefix + "yow", prefix + "year_of_week"}, {}, true, defaultOwner);
   registerFunction<YearOfWeekFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "yow", prefix + "year_of_week"}, {}, true, defaultOwner);
+  registerFunction<YearOfWeekFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "yow", prefix + "year_of_week"}, {}, true, defaultOwner);
 
   registerFunction<HourFunction, int64_t, Timestamp>(
@@ -236,6 +264,8 @@ void registerSimpleFunctions(
   registerFunction<HourFunction, int64_t, Date>(
       {prefix + "hour"}, {}, true, defaultOwner);
   registerFunction<HourFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "hour"}, {}, true, defaultOwner);
+  registerFunction<HourFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "hour"}, {}, true, defaultOwner);
   registerFunction<HourFunction, int64_t, Time>(
       {prefix + "hour"}, {}, true, defaultOwner);
@@ -248,12 +278,19 @@ void registerSimpleFunctions(
       {prefix + "last_day_of_month"}, {}, true, defaultOwner);
   registerFunction<LastDayOfMonthFunction, Date, TimestampWithTimezone>(
       {prefix + "last_day_of_month"}, {}, true, defaultOwner);
+  registerFunction<
+      LastDayOfMonthFunction,
+      Date,
+      TimestampWithTimezone,
+      Varchar>({prefix + "last_day_of_month"}, {}, true, defaultOwner);
 
   registerFunction<MinuteFunction, int64_t, Timestamp>(
       {prefix + "minute"}, {}, true, defaultOwner);
   registerFunction<MinuteFunction, int64_t, Date>(
       {prefix + "minute"}, {}, true, defaultOwner);
   registerFunction<MinuteFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "minute"}, {}, true, defaultOwner);
+  registerFunction<MinuteFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "minute"}, {}, true, defaultOwner);
   registerFunction<MinuteFunction, int64_t, Time>(
       {prefix + "minute"}, {}, true, defaultOwner);
@@ -265,6 +302,8 @@ void registerSimpleFunctions(
   registerFunction<SecondFunction, int64_t, Date>(
       {prefix + "second"}, {}, true, defaultOwner);
   registerFunction<SecondFunction, int64_t, TimestampWithTimezone>(
+      {prefix + "second"}, {}, true, defaultOwner);
+  registerFunction<SecondFunction, int64_t, TimestampWithTimezone, Varchar>(
       {prefix + "second"}, {}, true, defaultOwner);
   registerFunction<SecondFunction, int64_t, Time>(
       {prefix + "second"}, {}, true, defaultOwner);
@@ -291,6 +330,12 @@ void registerSimpleFunctions(
       TimestampWithTimezone,
       Varchar,
       TimestampWithTimezone>({prefix + "date_trunc"}, {}, true, defaultOwner);
+  registerFunction<
+      DateTruncFunction,
+      TimestampWithTimezone,
+      Varchar,
+      TimestampWithTimezone,
+      Varchar>({prefix + "date_trunc"}, {}, true, defaultOwner);
   registerFunction<DateTruncFunction, Time, Varchar, Time>(
       {prefix + "date_trunc"}, {}, true, defaultOwner);
   registerFunction<DateAddFunction, Date, Varchar, int64_t, Date>(
@@ -303,6 +348,13 @@ void registerSimpleFunctions(
       Varchar,
       int64_t,
       TimestampWithTimezone>({prefix + "date_add"}, {}, true, defaultOwner);
+  registerFunction<
+      DateAddFunction,
+      TimestampWithTimezone,
+      Varchar,
+      int64_t,
+      TimestampWithTimezone,
+      Varchar>({prefix + "date_add"}, {}, true, defaultOwner);
   registerFunction<DateAddFunction, Time, Varchar, int64_t, Time>(
       {prefix + "date_add"}, {}, true, defaultOwner);
   registerFunction<DateDiffFunction, int64_t, Varchar, Date, Date>(
@@ -315,18 +367,37 @@ void registerSimpleFunctions(
       Varchar,
       TimestampWithTimezone,
       TimestampWithTimezone>({prefix + "date_diff"}, {}, true, defaultOwner);
+  registerFunction<
+      DateDiffFunction,
+      int64_t,
+      Varchar,
+      TimestampWithTimezone,
+      TimestampWithTimezone,
+      Varchar>({prefix + "date_diff"}, {}, true, defaultOwner);
   registerFunction<DateDiffFunction, int64_t, Varchar, Time, Time>(
       {prefix + "date_diff"}, {}, true, defaultOwner);
   registerFunction<DateFormatFunction, Varchar, Timestamp, Varchar>(
       {prefix + "date_format"}, {}, true, defaultOwner);
   registerFunction<DateFormatFunction, Varchar, TimestampWithTimezone, Varchar>(
       {prefix + "date_format"}, {}, true, defaultOwner);
+  registerFunction<
+      DateFormatFunction,
+      Varchar,
+      TimestampWithTimezone,
+      Varchar,
+      Varchar>({prefix + "date_format"}, {}, true, defaultOwner);
   registerFunction<FormatDateTimeFunction, Varchar, Timestamp, Varchar>(
       {prefix + "format_datetime"}, {}, true, defaultOwner);
   registerFunction<
       FormatDateTimeFunction,
       Varchar,
       TimestampWithTimezone,
+      Varchar>({prefix + "format_datetime"}, {}, true, defaultOwner);
+  registerFunction<
+      FormatDateTimeFunction,
+      Varchar,
+      TimestampWithTimezone,
+      Varchar,
       Varchar>({prefix + "format_datetime"}, {}, true, defaultOwner);
   registerFunction<
       ParseDateTimeFunction,
@@ -347,6 +418,8 @@ void registerSimpleFunctions(
   registerFunction<ToISO8601Function, Varchar, Timestamp>(
       {prefix + "to_iso8601"}, {}, true, defaultOwner);
   registerFunction<ToISO8601Function, Varchar, TimestampWithTimezone>(
+      {prefix + "to_iso8601"}, {}, true, defaultOwner);
+  registerFunction<ToISO8601Function, Varchar, TimestampWithTimezone, Varchar>(
       {prefix + "to_iso8601"}, {}, true, defaultOwner);
 
   registerFunction<ToMillisecondFunction, int64_t, IntervalDayTime>(

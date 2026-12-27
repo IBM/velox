@@ -32,15 +32,34 @@
 #include "velox/functions/sparksql/ArraySort.h"
 #include "velox/functions/sparksql/ArraysOverlap.h"
 #include "velox/functions/sparksql/SimpleComparisonMatcher.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 
 namespace facebook::velox::functions {
+namespace {
+
+// Spark raises INVALID_PARAMETER_VALUE for a slice start of 0 and a negative
+// slice length, with or without ANSI mode.
+void throwSliceZeroStart() {
+  SPARK_USER_FAIL(kInvalidParameterValueStart, "SQL array indices start at 1");
+}
+
+void throwSliceNegativeLength(int64_t length) {
+  SPARK_USER_FAIL(
+      kInvalidParameterValueLength,
+      "The value of length argument of slice() function should not be "
+      "negative, but got {}",
+      length);
+}
+
+} // namespace
 
 // VELOX_REGISTER_VECTOR_FUNCTION must be invoked in the same namespace as the
 // vector function definition.
 // Higher order functions.
 void registerSparkArrayFunctions(const std::string& prefix) {
   VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "aggregate");
+  VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "reduce");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_constructor, prefix + "array");
   // Spark compares nulls nested in complex types as values.
   exec::registerVectorFunction(
@@ -309,7 +328,11 @@ void registerArrayFunctions(const std::string& prefix) {
             inputArgs, SparkQueryConfig{config}.partitionId());
       },
       getMetadataForArrayShuffle());
-  registerIntegerSliceFunction(prefix);
+  registerIntegerSliceFunction(
+      prefix,
+      /*defaultOwner=*/{},
+      {.zeroStart = throwSliceZeroStart,
+       .negativeLength = throwSliceNegativeLength});
   VELOX_REGISTER_VECTOR_FUNCTION(udf_spark_sequence, prefix + "sequence");
   registerFunction<
       ArrayAppendFunction,

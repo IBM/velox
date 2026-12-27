@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <string_view>
 
 #include "velox/buffer/BufferPool.h"
@@ -32,6 +33,7 @@
 #include "velox/dwio/nimble/writer/FieldWriter.h"
 #include "velox/dwio/nimble/writer/NimbleFileMetadata.h"
 #include "velox/dwio/nimble/writer/SharedDictionaryWriter.h"
+#include "velox/dwio/nimble/writer/StreamChunker.h"
 #include "velox/dwio/nimble/writer/WriterOptions.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/DecodedVector.h"
@@ -393,14 +395,81 @@ class Writer : public velox::dwio::common::Writer {
   // by sequential writes; parallel writes use one pool per concurrent encode
   // task because EncodingBufferPool is not thread-safe.
   std::unique_ptr<EncodingBufferPool> makeEncodingBufferPool() const;
-  uint32_t encodingConcurrency(uint32_t streamCount) const;
 
-  // Orders stream indices largest-first, so that parallel encode batches group
-  // comparably sized streams together. The streamCount overload orders the
-  // identity range [0, streamCount) without materializing it first.
+  // Returns whether encoding may dispatch work onto options.encodingExecutor.
+  bool canParallelEncode() const;
+
+  uint32_t encodingConcurrency(uint32_t workCount) const;
+
+  // Orders stream indices [0, streamCount) largest-first so parallel encode
+  // batches group comparably sized streams together.
   std::vector<uint32_t> encodeOrder(uint32_t streamCount) const;
-  std::vector<uint32_t> encodeOrder(
-      std::span<const uint32_t> streamIndices) const;
+
+  // Per-call encoding plan for writeChunks(). Large eligible streams are
+  // pre-sliced into disjoint chunk views so chunks can encode concurrently;
+  // all other streams become whole-stream tasks.
+  struct ChunkEncodingPlan {
+    struct SplitStream {
+      uint32_t streamIndex{0};
+      uint64_t initialMemoryUsed{0};
+      size_t chunkSlotOffset{0};
+      std::unique_ptr<StreamChunker> chunker;
+      std::vector<StreamDataView> chunkViews;
+    };
+
+    struct Task {
+      // Non-null when encoding one pre-sliced chunk; null for a whole-stream
+      // encode via encodeStreamChunk().
+      const SplitStream* splitStream{nullptr};
+
+      // Stream index in context_->streams() for whole-stream tasks
+      // (splitStream == nullptr). Split chunk tasks use
+      // splitStream->streamIndex instead.
+      uint32_t streamIndex{0};
+      uint32_t chunkIndex{0};
+      uint64_t estimatedSize{0};
+    };
+
+    // Deque preserves SplitStream address stability across emplace_back()
+    // for Task::splitStream pointers.
+    std::deque<SplitStream> splitStreams;
+    std::vector<Task> tasks;
+  };
+
+  // Builds the encoding plan for writeChunks(). When splitLargeStreams is
+  // true, eligible streams larger than maxChunkSize are pre-sliced into
+  // disjoint per-chunk tasks with pre-sized output slots so chunks can encode
+  // in parallel; all other streams become whole-stream tasks.
+  ChunkEncodingPlan prepareChunkEncodingPlan(
+      std::span<const uint32_t> streamIndices,
+      uint64_t minChunkSize,
+      uint64_t maxChunkSize,
+      bool ensureFullChunks,
+      bool lastChunk,
+      bool splitLargeStreams);
+
+  // Encodes one pre-sliced chunk or one whole stream from ChunkEncodingPlan
+  // using the caller's dedicated scratch/encoding buffer pools. Safe to invoke
+  // concurrently across distinct tasks from the same plan.
+  void encodeChunkEncodingTask(
+      const ChunkEncodingPlan::Task& task,
+      uint64_t minChunkSize,
+      uint64_t maxChunkSize,
+      bool ensureFullChunks,
+      bool lastChunk,
+      velox::BufferPool* encodingScratchBufferPool,
+      EncodingBufferPool* encodingBufferPool,
+      std::atomic_uint64_t& chunkBytes,
+      std::atomic_uint64_t& logicalBytes,
+      std::atomic_bool& writtenChunk);
+
+  // Finalizes chunk encoding after all tasks complete: compacts each split
+  // stream, accounts freed logical bytes, and flushes its encoded byte count to
+  // stats.
+  void finalizeChunkEncoding(
+      ChunkEncodingPlan& plan,
+      std::atomic_uint64_t& logicalBytes);
+
   void ensureEncodingScratchBufferPools(uint32_t poolCount);
   void ensureEncodingBufferPools(uint32_t poolCount);
   velox::BufferPool* encodingScratchBufferPool(uint32_t index = 0);
@@ -470,5 +539,10 @@ class Writer : public velox::dwio::common::Writer {
 velox::RuntimeMetric runtimeStat(
     const folly::F14FastMap<std::string, velox::RuntimeMetric>& stats,
     std::string_view key);
+
+/// Returns whether a shared dictionary can hold values of 'type': integers and
+/// strings. Every other kind returns false, ARRAY, MAP and ROW included. A
+/// shared dictionary on an array or map column holds its innermost values.
+bool isSharedDictionaryLogicalType(const velox::Type& type);
 
 } // namespace facebook::nimble

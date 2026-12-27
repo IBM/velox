@@ -942,6 +942,17 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
   velox_set_source(GTest)
   velox_resolve_dependency(GTest)
   set(VELOX_GTEST_INCUDE_DIR "${gtest_SOURCE_DIR}/include" PARENT_SCOPE)
+  if(DEFINED googletest_SOURCE_DIR)
+    # Prefer the pinned googletest headers over any system ones. System
+    # header/library pairs have shipped mismatched (and macOS ships no
+    # gmock headers at all), breaking tests that use gmock matchers.
+    include_directories(
+      BEFORE
+      SYSTEM
+      "${googletest_SOURCE_DIR}/googlemock/include"
+      "${googletest_SOURCE_DIR}/googletest/include"
+    )
+  endif()
 endif()
 
 velox_set_source(xsimd)

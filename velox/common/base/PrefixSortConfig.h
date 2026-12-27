@@ -27,10 +27,12 @@ struct PrefixSortConfig {
   PrefixSortConfig(
       uint32_t _maxNormalizedKeyBytes,
       uint32_t _minNumRows,
-      uint32_t _maxStringPrefixLength)
+      uint32_t _maxStringPrefixLength,
+      bool _packedPrefixEnabled = true)
       : maxNormalizedKeyBytes(_maxNormalizedKeyBytes),
         minNumRows(_minNumRows),
-        maxStringPrefixLength(_maxStringPrefixLength) {}
+        maxStringPrefixLength(_maxStringPrefixLength),
+        packedPrefixEnabled(_packedPrefixEnabled) {}
 
   /// Maximum bytes that can be used to store normalized keys in prefix-sort
   /// buffer per entry. Same with QueryConfig kPrefixSortNormalizedKeyMaxBytes.
@@ -41,7 +43,13 @@ struct PrefixSortConfig {
   uint32_t minNumRows{128};
 
   /// Maximum number of bytes to be stored in prefix-sort buffer for a string
-  /// column.
+  /// column in fixed-slot mode (or when column max length stats are unknown in
+  /// packed mode).
   uint32_t maxStringPrefixLength{16};
+
+  /// Enables variable-length KeyEncoder prefix packing instead of fixed-width
+  /// per-key slots. In packed mode, keys after strings also normalize and known
+  /// string column lengths are bounded only by 'maxNormalizedKeyBytes'.
+  bool packedPrefixEnabled{true};
 };
 } // namespace facebook::velox::common

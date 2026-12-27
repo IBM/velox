@@ -17,8 +17,8 @@
 #pragma once
 
 #include "velox/common/file/FileSystems.h"
-#include "velox/exec/PrefixSort.h"
 #include "velox/exec/Spiller.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/exec/window/WindowBuild.h"
 
 namespace facebook::velox::exec::window {

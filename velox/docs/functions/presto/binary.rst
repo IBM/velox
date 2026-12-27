@@ -22,6 +22,10 @@ Binary Functions
 
     Computes the FNV-1a 64-bit hash of ``binary``.
 
+.. function:: from_base32(string) -> varbinary
+
+    Decodes binary data from the base32 encoded ``string``.
+
 .. function:: from_base64(string) -> varbinary
 
     Decodes a Base64-encoded ``string`` back into its original binary form.
@@ -135,6 +139,10 @@ Binary Functions
 .. function:: spooky_hash_v2_64(binary) -> varbinary
 
     Computes the 64-bit SpookyHashV2 hash of ``binary``.
+
+.. function:: to_base32(binary) -> varchar
+
+    Encodes ``binary`` into a base32 string representation.
 
 .. function:: to_base64(binary) -> varchar
 

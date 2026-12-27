@@ -52,16 +52,16 @@ VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t diffTimestamp(
   if (LIKELY(timeZone != nullptr)) {
     // sessionTimeZone not null means that the config
     // adjust_timestamp_to_timezone is on.
-    Timestamp fromZonedTimestamp = fromTimestamp;
-    fromZonedTimestamp.toTimezone(*timeZone);
+    const auto fromOffset =
+        timeZone->utcOffset(std::chrono::seconds(fromTimestamp.getSeconds()))
+            .count();
+    const Timestamp fromZonedTimestamp(
+        fromTimestamp.getSeconds() + fromOffset, fromTimestamp.getNanos());
 
     Timestamp toZonedTimestamp = toTimestamp;
     if (isTimeUnit(unit)) {
-      const int64_t offset =
-          static_cast<Timestamp>(fromTimestamp).getSeconds() -
-          fromZonedTimestamp.getSeconds();
       toZonedTimestamp = Timestamp(
-          toZonedTimestamp.getSeconds() - offset, toZonedTimestamp.getNanos());
+          toTimestamp.getSeconds() + fromOffset, toTimestamp.getNanos());
     } else {
       toZonedTimestamp.toTimezone(*timeZone);
     }
@@ -103,16 +103,17 @@ VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE Timestamp addToTimestamp(
   if (LIKELY(timeZone != nullptr)) {
     // timeZone not null means that the config
     // adjust_timestamp_to_timezone is on.
-    Timestamp zonedTimestamp = timestamp;
-    zonedTimestamp.toTimezone(*timeZone);
+    const auto offset =
+        timeZone->utcOffset(std::chrono::seconds(timestamp.getSeconds()))
+            .count();
+    const Timestamp zonedTimestamp(
+        timestamp.getSeconds() + offset, timestamp.getNanos());
 
     Timestamp resultTimestamp = addToTimestamp(zonedTimestamp, unit, value);
 
     if (isTimeUnit(unit)) {
-      const int64_t offset =
-          timestamp.getSeconds() - zonedTimestamp.getSeconds();
       result = Timestamp(
-          resultTimestamp.getSeconds() + offset, resultTimestamp.getNanos());
+          resultTimestamp.getSeconds() - offset, resultTimestamp.getNanos());
     } else {
       result = Timestamp(
           timeZone

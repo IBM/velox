@@ -49,6 +49,13 @@ class ArrayAggAggregate {
     return true;
   }
 
+  // A group without input has a null intermediate result, as in
+  // writeIntermediateResult().
+  static bool fillEmptyIntermediate(
+      exec::out_type<Array<Generic<T1>>>& /*out*/) {
+    return false;
+  }
+
   struct AccumulatorType {
     ValueList elements_;
 

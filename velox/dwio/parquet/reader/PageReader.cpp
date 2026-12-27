@@ -208,24 +208,25 @@ const char* PageReader::readBytes(int32_t size, BufferPtr& copy) {
   return copy->as<char>();
 }
 
-const char* PageReader::decompressData(
-    const char* pageData,
+void decompressPage(
+    common::CompressionKind codec,
+    const char* input,
     uint32_t compressedSize,
-    uint32_t uncompressedSize) {
-  dwio::common::ensureCapacity<char>(
-      decompressedData_, uncompressedSize, &pool_);
-  auto* dest = decompressedData_->asMutable<char>();
-
-  switch (codec_) {
+    char* output,
+    uint32_t uncompressedSize,
+    memory::MemoryPool& pool,
+    folly::FunctionRef<std::string()> streamName) {
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  switch (codec) {
     case common::CompressionKind::CompressionKind_SNAPPY: {
       size_t actualUncompressedSize;
       VELOX_CHECK(
           snappy::GetUncompressedLength(
-              pageData, compressedSize, &actualUncompressedSize),
+              input, compressedSize, &actualUncompressedSize),
           "Snappy: failed to get uncompressed length from corrupt data");
       VELOX_CHECK_EQ(actualUncompressedSize, uncompressedSize);
       VELOX_CHECK(
-          snappy::RawUncompress(pageData, compressedSize, dest),
+          snappy::RawUncompress(input, compressedSize, output),
           "Snappy decompression failed");
       break;
     }
@@ -234,7 +235,7 @@ const char* PageReader::decompressData(
           ZSTD_createDCtx(), ZSTD_freeDCtx};
       VELOX_CHECK_NOT_NULL(zstdCtx);
       const auto actualUncompressedSize = ZSTD_decompressDCtx(
-          zstdCtx.get(), dest, uncompressedSize, pageData, compressedSize);
+          zstdCtx.get(), output, uncompressedSize, input, compressedSize);
       VELOX_CHECK(
           !ZSTD_isError(actualUncompressedSize),
           "ZSTD decompression failed: {}",
@@ -252,9 +253,9 @@ const char* PageReader::decompressData(
       const auto inflateGuard = folly::makeGuard([&] { inflateEnd(&stream); });
       // zlib's next_in is not const even though inflate only reads it.
       // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-      stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(pageData));
+      stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input));
       stream.avail_in = compressedSize;
-      stream.next_out = reinterpret_cast<Bytef*>(dest);
+      stream.next_out = reinterpret_cast<Bytef*>(output);
       stream.avail_out = uncompressedSize;
       ret = inflate(&stream, Z_FINISH);
       VELOX_CHECK(
@@ -270,25 +271,40 @@ const char* PageReader::decompressData(
       // page, which the shared decompressor handles correctly.
       std::unique_ptr<dwio::common::SeekableInputStream> inputStream =
           std::make_unique<dwio::common::SeekableArrayInputStream>(
-              pageData, compressedSize, 0);
-      auto streamDebugInfo =
-          fmt::format("Page Reader: Stream {}", inputStream_->getName());
+              input, compressedSize, 0);
       std::unique_ptr<dwio::common::SeekableInputStream> decompressedStream =
           dwio::common::compression::createDecompressor(
-              codec_,
+              codec,
               std::move(inputStream),
               uncompressedSize,
-              pool_,
-              getParquetDecompressionOptions(codec_),
-              streamDebugInfo,
+              pool,
+              getParquetDecompressionOptions(codec),
+              streamName(),
               nullptr,
               true,
               compressedSize);
-      decompressedStream->readFully(dest, uncompressedSize);
+      decompressedStream->readFully(output, uncompressedSize);
       break;
     }
   }
+}
 
+const char* PageReader::decompressData(
+    const char* pageData,
+    uint32_t compressedSize,
+    uint32_t uncompressedSize) {
+  dwio::common::ensureCapacity<char>(
+      decompressedData_, uncompressedSize, &pool_);
+  decompressPage(
+      codec_,
+      pageData,
+      compressedSize,
+      decompressedData_->asMutable<char>(),
+      uncompressedSize,
+      pool_,
+      [&]() {
+        return fmt::format("Page Reader: Stream {}", inputStream_->getName());
+      });
   return decompressedData_->as<char>();
 }
 

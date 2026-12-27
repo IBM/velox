@@ -31,7 +31,7 @@ namespace {
 /// - index starts at 1 for arrays.
 class ElementAtFunction : public SubscriptImpl<
                               /* allowNegativeIndices */ true,
-                              /* nullOnNegativeIndices */ false,
+                              /* nullOnIndicesBelowStart */ false,
                               /* allowOutOfBound */ true,
                               /* indexStartsAtOne */ true> {
  public:

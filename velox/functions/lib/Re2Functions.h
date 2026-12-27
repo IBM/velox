@@ -243,10 +243,18 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> likeSignatures();
 ///
 /// If group_id parameter is not specified, extracts and returns the entire
 /// match.
+///
+/// After an empty match, the search resumes at the next byte. If
+/// 'emptyMatchAdvancesByCharacter' is true, it resumes at the next UTF-8 code
+/// point instead, as in Spark. Unlike Spark, it never resumes between the two
+/// UTF-16 code units of a character outside the Basic Multilingual Plane. A
+/// malformed UTF-8 sequence is skipped as the single replacement character that
+/// Java decodes it into.
 std::shared_ptr<exec::VectorFunction> makeRe2ExtractAll(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
-    const core::QueryConfig& config);
+    const core::QueryConfig& config,
+    bool emptyMatchAdvancesByCharacter);
 
 std::vector<std::shared_ptr<exec::FunctionSignature>> re2ExtractAllSignatures();
 

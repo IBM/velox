@@ -537,6 +537,10 @@ TimeZone::seconds TimeZone::toLocalChecked(TimeZone::seconds timestamp) const {
   }
 }
 
+TimeZone::seconds TimeZone::utcOffset(TimeZone::seconds timestamp) const {
+  return toLocalChecked(timestamp) - timestamp;
+}
+
 TimeZone::seconds TimeZone::toSysChecked(TimeZone::seconds timestamp) const {
   try {
     return to_sys(timestamp);

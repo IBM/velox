@@ -156,6 +156,10 @@ bool CudfHiveConfig::serializeIoRequestsSession(
       config_->get<bool>(kSerializeIoRequests, false));
 }
 
+std::size_t CudfHiveConfig::parsedFooterCacheBytes() const {
+  return config_->get<std::size_t>(kParsedFooterCacheBytes, 0);
+}
+
 bool CudfHiveConfig::immutableFiles() const {
   return config_->get<bool>(kImmutableFiles, false);
 }

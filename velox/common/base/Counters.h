@@ -363,6 +363,12 @@ constexpr std::string_view kMetricStorageGlobalThrottled{
 constexpr std::string_view kMetricStorageNetworkThrottled{
     "velox.storage_network_throttled_count"};
 
+constexpr std::string_view kMetricZeroCopySegmentBytes{
+    "velox.zero_copy_segment_bytes"};
+
+constexpr std::string_view kMetricNimbleInputCopyBytes{
+    "velox.nimble_input_copy_bytes"};
+
 constexpr std::string_view kMetricIndexLookupResultRawBytes{
     "velox.index_lookup_result_raw_bytes"};
 

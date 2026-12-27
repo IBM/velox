@@ -19,6 +19,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 
 namespace {
@@ -50,9 +51,11 @@ std::optional<int32_t> fieldIdOf(
 
 std::optional<TypePtr> resolveExposedType(
     const TypePtr& requestedType,
-    const dwio::common::ParquetFieldId& requestedFieldId,
+    const dwio::common::FieldId& requestedFieldId,
     const facebook::nimble::Type& fileType,
-    std::string_view fieldIdAttributeKey) {
+    std::string_view fieldIdAttributeKey,
+    bool requireFieldIds,
+    std::string_view dataFileName) {
   switch (requestedType->kind()) {
     case TypeKind::ROW: {
       if (!fileType.isRow()) {
@@ -61,6 +64,12 @@ std::optional<TypePtr> resolveExposedType(
       const auto& requestedRow = requestedType->asRow();
       const auto& fileRow = fileType.asRow();
       if (requestedFieldId.children.size() != requestedRow.size()) {
+        if (requireFieldIds) {
+          NIMBLE_USER_FAIL(
+              "Field-ID column mapping must have a field ID per field of each "
+              "table ROW: {}",
+              dataFileName);
+        }
         return std::nullopt;
       }
       // Index the requested Row children by their `iceberg.id`, so each file
@@ -94,6 +103,14 @@ std::optional<TypePtr> resolveExposedType(
       for (size_t f = 0; f < fileRow.childrenCount(); ++f) {
         const auto& fileChild = *fileRow.childAt(f);
         const auto fileId = fieldIdOf(fileChild, fieldIdAttributeKey);
+        if (requireFieldIds) {
+          NIMBLE_USER_CHECK(
+              fileId.has_value(),
+              "File column must have a field ID in field-ID column mapping "
+              "mode: {} in {}",
+              fileRow.nameAt(f),
+              dataFileName);
+        }
         std::optional<size_t> requestedIdx;
         if (fileId.has_value()) {
           const auto it = requestedChildrenById.find(*fileId);
@@ -106,7 +123,9 @@ std::optional<TypePtr> resolveExposedType(
               requestedRow.childAt(*requestedIdx),
               requestedFieldId.children[*requestedIdx],
               fileChild,
-              fieldIdAttributeKey);
+              fieldIdAttributeKey,
+              requireFieldIds,
+              dataFileName);
           if (!resolvedChild.has_value()) {
             return std::nullopt;
           }
@@ -149,7 +168,9 @@ std::optional<TypePtr> resolveExposedType(
           requestedType->asArray().elementType(),
           requestedFieldId.children[0],
           *fileType.asArray().elements(),
-          fieldIdAttributeKey);
+          fieldIdAttributeKey,
+          requireFieldIds,
+          dataFileName);
       if (!resolvedElement.has_value()) {
         return std::nullopt;
       }
@@ -169,7 +190,9 @@ std::optional<TypePtr> resolveExposedType(
           requestedType->asMap().keyType(),
           requestedFieldId.children[0],
           *fileType.asMap().keys(),
-          fieldIdAttributeKey);
+          fieldIdAttributeKey,
+          requireFieldIds,
+          dataFileName);
       if (!resolvedKey.has_value()) {
         return std::nullopt;
       }
@@ -177,7 +200,9 @@ std::optional<TypePtr> resolveExposedType(
           requestedType->asMap().valueType(),
           requestedFieldId.children[1],
           *fileType.asMap().values(),
-          fieldIdAttributeKey);
+          fieldIdAttributeKey,
+          requireFieldIds,
+          dataFileName);
       if (!resolvedValue.has_value()) {
         return std::nullopt;
       }
@@ -196,19 +221,31 @@ std::optional<TypePtr> resolveExposedType(
 
 std::optional<FieldIdSchemaResolution> resolveSchema(
     const RowTypePtr& requestedSchema,
-    const std::vector<dwio::common::ParquetFieldId>& requestedFieldIds,
+    const std::vector<dwio::common::FieldId>& requestedFieldIds,
     const facebook::nimble::Type& fileSchema,
-    std::string_view fieldIdAttributeKey) {
-  // Synthesize a top-level ParquetFieldId wrapping the per-column
+    std::string_view fieldIdAttributeKey,
+    bool requireFieldIds,
+    std::string_view dataFileName) {
+  // Synthesize a top-level FieldId wrapping the per-column
   // field-id tree, mirroring the wrapper shape produced by
   // `IcebergDataSink::createWriterOptions`. The wrapper's own `fieldId`
   // is never matched -- only its `children` are consumed by the Row
   // dispatch arm below.
-  dwio::common::ParquetFieldId rootFieldId{
+  dwio::common::FieldId rootFieldId{
       .fieldId = -1, .children = requestedFieldIds};
   auto exposed = resolveExposedType(
-      requestedSchema, rootFieldId, fileSchema, fieldIdAttributeKey);
+      requestedSchema,
+      rootFieldId,
+      fileSchema,
+      fieldIdAttributeKey,
+      requireFieldIds,
+      dataFileName);
   if (!exposed.has_value()) {
+    if (requireFieldIds) {
+      NIMBLE_USER_FAIL(
+          "File schema must match the table schema by field ID: {}",
+          dataFileName);
+    }
     return std::nullopt;
   }
   auto tableNamedSchema =

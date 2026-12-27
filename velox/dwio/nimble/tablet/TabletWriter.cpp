@@ -62,6 +62,8 @@ TabletWriter::TabletWriter(
                         .minAvgChunksPerStream =
                             options_.chunkStatsMinAvgChunks,
                         .maxStringStatSize = options_.maxChunkStringStatSize,
+                        .recordChunkBoundaryOrder =
+                            options_.recordChunkBoundaryOrder,
                     })
               : nullptr},
       stripeGroupFlushPolicy_{options_.metadataFlushThreshold} {
@@ -204,6 +206,35 @@ struct StreamEqual {
   }
 };
 
+// Returns the bytes of all chunks of 'stream'.
+uint64_t streamContentSize(const Stream& stream) {
+  uint64_t size{0};
+  for (const auto& chunk : stream.chunks) {
+    size += chunk.contentSize();
+  }
+  return size;
+}
+
+// Returns, for each stream of 'streams', whether another stream has its size.
+// Only streams of equal size can be equal, so the other streams need no hash of
+// their bytes to find duplicates. This saves a pass over the bytes of a stripe
+// whose streams all differ in size, such as one with a single large stream.
+std::vector<bool> streamsWithSharedSize(const std::vector<Stream>& streams) {
+  std::vector<uint64_t> sizes;
+  sizes.reserve(streams.size());
+  folly::F14FastMap<uint64_t, uint32_t> numStreamsBySize;
+  numStreamsBySize.reserve(streams.size());
+  for (const auto& stream : streams) {
+    sizes.push_back(streamContentSize(stream));
+    ++numStreamsBySize[sizes.back()];
+  }
+  std::vector<bool> sharedSize(streams.size());
+  for (size_t i = 0; i < streams.size(); ++i) {
+    sharedSize[i] = numStreamsBySize[sizes[i]] > 1;
+  }
+  return sharedSize;
+}
+
 } // namespace
 
 void TabletWriter::close() {
@@ -335,11 +366,16 @@ void TabletWriter::writeStripe(uint32_t rowCount, std::vector<Stream> streams) {
   }
 
   // Maps a stream's content to the index of the original, the first copy
-  // written in this stripe. Empty unless stream deduplication is enabled.
+  // written in this stripe. Holds only streams whose size another stream of the
+  // stripe shares, and is empty unless stream deduplication is enabled.
   folly::F14FastMap<const Stream*, uint32_t, StreamHash, StreamEqual>
       uniqueStreams;
+  const auto sharedSize = options_.streamDeduplicationEnabled
+      ? streamsWithSharedSize(streams)
+      : std::vector<bool>{};
 
-  for (const auto& stream : streams) {
+  for (size_t streamIndex = 0; streamIndex < streams.size(); ++streamIndex) {
+    const auto& stream = streams[streamIndex];
     const uint32_t index = stream.offset;
     NIMBLE_DCHECK_GT(
         stripeStreamOffsets.size(),
@@ -354,7 +390,7 @@ void TabletWriter::writeStripe(uint32_t rowCount, std::vector<Stream> streams) {
     // Keep each stream's own chunk stats, including duplicates.
     addStreamChunkStats(index, stream.chunks);
 
-    if (options_.streamDeduplicationEnabled) {
+    if (options_.streamDeduplicationEnabled && sharedSize[streamIndex]) {
       const auto [it, inserted] = uniqueStreams.emplace(&stream, index);
       if (!inserted) {
         // This is a duplicate stream, so it references the original stream

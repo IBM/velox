@@ -217,6 +217,8 @@ struct KllSketch {
   std::vector<T, Allocator> items_;
   std::vector<uint32_t, AllocU32> levels_;
   bool isLevelZeroSorted_;
+  uint8_t capacityNumLevels_{0};
+  uint32_t totalCapacity_{0};
 };
 
 } // namespace facebook::velox::functions::kll

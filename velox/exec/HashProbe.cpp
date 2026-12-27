@@ -19,6 +19,7 @@
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/common/time/Timer.h"
 #include "velox/exec/HashProbeStatNames.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
@@ -78,16 +79,62 @@ RowTypePtr HashProbe::makeTableType(
 }
 
 namespace {
+// Wraps the 'buildVectors' columns of 'projections' in dictionaries over 'rows'
+// in 'resultVectors'.  A null row gives a null.
+void wrapBuildVectors(
+    const HashJoinBridge::BuildVectors& buildVectors,
+    RowSpan rows,
+    folly::Range<const IdentityProjection*> projections,
+    memory::MemoryPool* pool,
+    std::vector<VectorPtr>& resultVectors) {
+  if (projections.empty()) {
+    return;
+  }
+  const auto numRows = static_cast<vector_size_t>(rows.size());
+  auto indices = allocateIndices(numRows, pool);
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  BufferPtr nulls;
+  for (vector_size_t i = 0; i < numRows; ++i) {
+    if (rows[i] == nullptr) {
+      if (nulls == nullptr) {
+        nulls = allocateNulls(numRows, pool);
+      }
+      bits::setNull(nulls->asMutable<uint64_t>(), i);
+      continue;
+    }
+    const auto it = buildVectors.rowIndices.find(rows[i]);
+    VELOX_CHECK(
+        it != buildVectors.rowIndices.end(),
+        "Hash table row is missing from the build vectors");
+    rawIndices[i] = it->second;
+  }
+  for (const auto& projection : projections) {
+    VELOX_CHECK_LT(projection.outputChannel, resultVectors.size());
+    VELOX_CHECK_LT(projection.inputChannel, buildVectors.columns.size());
+    const auto& column = buildVectors.columns[projection.inputChannel];
+    VELOX_CHECK_NOT_NULL(
+        column, "Build vectors are missing a projected column");
+    resultVectors[projection.outputChannel] =
+        BaseVector::wrapInDictionary(nulls, indices, numRows, column);
+  }
+}
+
 // Copy values from 'rows' of 'table' according to 'projections' in
-// 'result'. Reuses 'result' children where possible.
+// 'result'.  Reuses 'result' children where possible.  Wraps the columns of
+// 'buildVectors' instead if not null.
 void extractColumns(
     BaseHashTable* table,
+    const HashJoinBridge::BuildVectors* buildVectors,
     RowSpan rows,
     folly::Range<const IdentityProjection*> projections,
     memory::MemoryPool* pool,
     const std::vector<TypePtr>& resultTypes,
     std::vector<VectorPtr>& resultVectors) {
   VELOX_CHECK_EQ(resultTypes.size(), resultVectors.size());
+  if (buildVectors != nullptr) {
+    wrapBuildVectors(*buildVectors, rows, projections, pool, resultVectors);
+    return;
+  }
   for (auto projection : projections) {
     const auto resultChannel = projection.outputChannel;
     VELOX_CHECK_LT(resultChannel, resultVectors.size());
@@ -379,7 +426,10 @@ void HashProbe::initializeResultIter() {
   uint64_t fixedSizeListColumnsSizeSum{0};
   varSizeListColumns.reserve(tableOutputProjections_.size());
   for (const auto column : listColumns) {
-    if (table_->rows()->columnTypes()[column]->isFixedWidth()) {
+    if (buildVectors_ != nullptr) {
+      // A dictionary over the build vectors takes an index per row.
+      fixedSizeListColumnsSizeSum += sizeof(vector_size_t);
+    } else if (table_->rows()->columnTypes()[column]->isFixedWidth()) {
       fixedSizeListColumnsSizeSum += table_->rows()->fixedSizeAt(column);
     } else {
       varSizeListColumns.push_back(column);
@@ -559,10 +609,12 @@ void HashProbe::asyncWaitForHashTable() {
     buildSideHasNullKeys_ = true;
   }
 
+  VELOX_CHECK_NOT_NULL(hashBuildResult->table);
+  if (!setupBuildVectors(*hashBuildResult->table)) {
+    return;
+  }
   table_ = std::move(hashBuildResult->table);
   initializeResultIter();
-
-  VELOX_CHECK_NOT_NULL(table_);
 
   maybeSetupSpillInputReader(hashBuildResult->restoredPartitionId);
   maybeSetupInputSpiller(hashBuildResult->spillPartitionIds);
@@ -604,6 +656,111 @@ void HashProbe::asyncWaitForHashTable() {
     // keys.
     pushdownDynamicFilters();
   }
+}
+
+namespace {
+// Returns true if 'table' has at most 'hash_probe_dictionary_build_max_rows'
+// rows of at least 'hash_probe_dictionary_build_min_row_bytes' on average.
+// Extracting such rows once is cheaper than copying them into every output
+// row.
+bool hasFewLargeRows(
+    const BaseHashTable& table,
+    const core::QueryConfig& config) {
+  const auto maxRows = config.hashProbeDictionaryBuildMaxRows();
+  if (maxRows == 0) {
+    return false;
+  }
+  uint64_t numRows{0};
+  uint64_t numBytes{0};
+  for (const auto* container : table.allRows()) {
+    numRows += container->numRows();
+    numBytes += container->estimateRowSize().value_or(0) * container->numRows();
+  }
+  return numRows > 0 && numRows <= maxRows &&
+      numBytes / numRows >= config.hashProbeDictionaryBuildMinRowBytes();
+}
+
+// Extracts the columns of all rows of 'table' that 'outputProjections' and
+// 'filterProjections' read.
+std::shared_ptr<const HashJoinBridge::BuildVectors> extractBuildVectors(
+    BaseHashTable& table,
+    folly::Range<const IdentityProjection*> outputProjections,
+    folly::Range<const IdentityProjection*> filterProjections,
+    memory::MemoryPool* pool) {
+  std::vector<char*> rows;
+  BaseHashTable::RowsIterator iterator;
+  char* batch[kBatchSize];
+  while (const auto numListed = table.listRows(
+             &iterator,
+             RowContainer::ProbedFilter::kAll,
+             std::span(batch),
+             RowContainer::kUnlimited)) {
+    rows.insert(rows.end(), batch, batch + numListed);
+  }
+  const auto numRows = static_cast<vector_size_t>(rows.size());
+
+  auto buildVectors = std::make_shared<HashJoinBridge::BuildVectors>();
+  buildVectors->rowIndices.reserve(numRows);
+  for (vector_size_t i = 0; i < numRows; ++i) {
+    buildVectors->rowIndices.emplace(rows[i], i);
+  }
+  const auto& types = table.rows()->columnTypes();
+  buildVectors->columns.resize(types.size());
+  for (const auto* projections : {&outputProjections, &filterProjections}) {
+    for (const auto& projection : *projections) {
+      auto& column = buildVectors->columns[projection.inputChannel];
+      if (column == nullptr) {
+        column =
+            BaseVector::create(types[projection.inputChannel], numRows, pool);
+        table.extractColumn(
+            rows, static_cast<int32_t>(projection.inputChannel), column);
+      }
+    }
+  }
+  return buildVectors;
+}
+
+// Returns true for the joins that output build rows only after all probe
+// input: right semi and right anti joins.
+bool isRightSemiOrAntiJoin(core::JoinType joinType) {
+  return isRightSemiFilterJoin(joinType) || isRightSemiProjectJoin(joinType) ||
+      isRightAntiJoin(joinType);
+}
+} // namespace
+
+bool HashProbe::setupBuildVectors(BaseHashTable& table) {
+  VELOX_CHECK_NULL(buildVectors_);
+  // Right semi and right anti joins output each build row at most once, so only
+  // their filter reads the build row of every match.
+  const auto outputProjections = isRightSemiOrAntiJoin(joinType_)
+      ? folly::Range<const IdentityProjection*>{}
+      : folly::range(tableOutputProjections_);
+  if (canSpill() ||
+      (outputProjections.empty() && filterTableProjections_.empty()) ||
+      !hasFewLargeRows(table, operatorCtx_->driverCtx()->queryConfig())) {
+    return true;
+  }
+  buildVectors_ = joinBridge_->buildVectorsOrFuture(&future_);
+  if (future_.valid()) {
+    VELOX_CHECK_NULL(buildVectors_);
+    setState(ProbeOperatorState::kWaitForBuild);
+    return false;
+  }
+  if (buildVectors_ == nullptr) {
+    uint64_t extractionWallNanos{0};
+    {
+      NanosecondWallTimer timer{&extractionWallNanos};
+      buildVectors_ = extractBuildVectors(
+          table, outputProjections, filterTableProjections_, pool());
+    }
+    addRuntimeStat(
+        std::string(HashProbeStatNames::kBuildVectorsExtractionWallNanos),
+        RuntimeCounter(
+            static_cast<int64_t>(extractionWallNanos),
+            RuntimeCounter::Unit::kNanos));
+    joinBridge_->setBuildVectors(buildVectors_);
+  }
+  return true;
 }
 
 bool HashProbe::isSpillInput() const {
@@ -997,6 +1154,7 @@ void HashProbe::fillOutput(vector_size_t size) {
   } else {
     extractColumns(
         table_.get(),
+        buildVectors_.get(),
         RowSpan(outputTableRows_->as<char*>(), size),
         tableOutputProjections_,
         pool(),
@@ -1064,8 +1222,10 @@ RowVectorPtr HashProbe::getBuildSideOutput() {
         outputType_->childAt(out), numOut, pool());
   }
 
+  // Right semi and right anti joins extract only the columns of their filter.
   extractColumns(
       table_.get(),
+      isRightSemiOrAntiJoin(joinType_) ? nullptr : buildVectors_.get(),
       std::span<char*>(outputTableRows, numOut),
       tableOutputProjections_,
       pool(),
@@ -1109,8 +1269,7 @@ bool HashProbe::needLastProbe() const {
 bool HashProbe::skipProbeOnEmptyBuild() const {
   return isInnerJoin(joinType_) || isLeftSemiFilterJoin(joinType_) ||
       isCountingLeftSemiFilterJoin(joinType_) || isRightJoin(joinType_) ||
-      isRightSemiFilterJoin(joinType_) || isRightSemiProjectJoin(joinType_) ||
-      isRightAntiJoin(joinType_);
+      isRightSemiOrAntiJoin(joinType_);
 }
 
 bool HashProbe::canSpill() const {
@@ -1416,8 +1575,7 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
     // Right semi and right anti joins only return the build side output when
     // the probe side is fully complete. Do not return anything here.
-    if (isRightSemiFilterJoin(joinType_) || isRightSemiProjectJoin(joinType_) ||
-        isRightAntiJoin(joinType_)) {
+    if (isRightSemiOrAntiJoin(joinType_)) {
       if (resultIter_->atEnd()) {
         input_ = nullptr;
       }
@@ -1471,6 +1629,7 @@ RowVectorPtr HashProbe::createFilterInput(vector_size_t size) {
 
   extractColumns(
       table_.get(),
+      buildVectors_.get(),
       RowSpan(outputTableRows_->as<char*>(), size),
       filterTableProjections_,
       pool(),
@@ -2343,9 +2502,7 @@ void HashProbe::spillOutput() {
     if (input_ == nullptr) {
       break;
     }
-    VELOX_CHECK(
-        isRightSemiFilterJoin(joinType_) || isRightSemiProjectJoin(joinType_) ||
-        isRightAntiJoin(joinType_));
+    VELOX_CHECK(isRightSemiOrAntiJoin(joinType_));
     VELOX_CHECK((output == nullptr) && (input_ != nullptr));
   }
   VELOX_CHECK_LE(outputSpiller->state().spilledPartitionIdSet().size(), 1);
@@ -2473,6 +2630,7 @@ void HashProbe::close() {
   joinBridge_.reset();
   inputSpiller_.reset();
   table_.reset();
+  buildVectors_.reset();
   spillInputReader_.reset();
   restoringPartitionId_.reset();
   spillOutputPartitionSet_.clear();

@@ -29,13 +29,13 @@ namespace facebook::velox::functions::axiom {
 /// - array_prepend(T, array(T)) -> array(T): the array with the element added
 ///   at the start, with the same rules for NULLs.
 /// - array_contains(array(T), T) -> boolean: true if an entry equals the
-///   element. NULL compares as a value: a NULL entry equals a NULL element, and
-///   ROWs with NULL fields in the same places can be equal. A NULL array gives
-///   NULL.
+///   element. T must be comparable. NULL compares as a value: a NULL entry
+///   equals a NULL element, and ROWs with NULL fields in the same places can
+///   be equal. A NULL array gives NULL.
 /// - arrays_overlap(array(T), array(T)) -> boolean: true if an entry of the
-///   first equals an entry of the second, comparing as array_contains does. A
-///   NULL array gives NULL. Compares each pair of entries, so its cost is the
-///   product of the arrays' sizes.
+///   first equals an entry of the second, comparing as array_contains does.
+///   T must be comparable. A NULL array gives NULL. Compares each pair of
+///   entries, so its cost is the product of the arrays' sizes.
 void registerFunctions(std::string_view prefix);
 
 } // namespace facebook::velox::functions::axiom

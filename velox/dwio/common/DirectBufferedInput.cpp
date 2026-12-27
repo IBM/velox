@@ -16,6 +16,15 @@
 
 #include "velox/dwio/common/DirectBufferedInput.h"
 
+#include <algorithm>
+#include <cstring>
+#include <optional>
+
+#include <folly/container/F14Map.h>
+#include <folly/io/Cursor.h>
+
+#include "velox/common/base/Counters.h"
+#include "velox/common/base/StatsReporter.h"
 #include "velox/common/memory/Allocation.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/DirectInputStream.h"
@@ -56,6 +65,125 @@ DirectBufferedInput::DirectBufferedInput(
       fileSize_(input_->getLength()),
       options_(readerOptions) {}
 
+ExternalMemoryCharge::ExternalMemoryCharge(
+    memory::MemoryPool* pool,
+    int64_t bytes)
+    : pool_(pool), bytes_(bytes) {
+  pool_->reportExternalAllocation(bytes_);
+}
+
+ExternalMemoryCharge::~ExternalMemoryCharge() {
+  pool_->reportExternalFree(bytes_);
+}
+
+std::vector<ChargedIOBuf> readChargedIOBufs(
+    ReadFileInputStream& input,
+    folly::Range<const Region*> regions,
+    memory::MemoryPool* pool,
+    IoStatistics& ioStats,
+    uint64_t& readUs) {
+  int64_t requestedBytes{0};
+  for (const auto& region : regions) {
+    requestedBytes += static_cast<int64_t>(region.length);
+  }
+  std::optional<ExternalMemoryCharge> reservation;
+  if (requestedBytes > 0) {
+    reservation.emplace(pool, requestedBytes);
+  }
+
+  std::vector<folly::IOBuf> iobufs(regions.size());
+  readUs = 0;
+  {
+    MicrosecondWallTimer timer(&readUs);
+    input.vread(
+        regions,
+        folly::Range<folly::IOBuf*>(iobufs.data(), iobufs.size()),
+        LogType::FILE);
+  }
+
+  // The file reports its buffers only after the read, so they are charged
+  // after it, by the buffer they are in. The reservation is released first so
+  // the bytes are not counted twice.
+  reservation.reset();
+  folly::F14FastMap<const uint8_t*, std::shared_ptr<const ExternalMemoryCharge>>
+      bufferCharges;
+  std::vector<ChargedIOBuf> result(regions.size());
+  uint64_t keptBytes = 0;
+  for (size_t i = 0; i < regions.size(); ++i) {
+    VELOX_CHECK_EQ(
+        iobufs[i].computeChainDataLength(),
+        regions[i].length,
+        "IOBuf read returned a wrong number of bytes");
+    auto& charges = result[i].charges;
+    const folly::IOBuf* segment = &iobufs[i];
+    do {
+      if (segment->length() > 0) {
+        ioStats.zeroCopySegmentBytes().increment(segment->length());
+        keptBytes += segment->length();
+      }
+      if (segment->capacity() > 0) {
+        auto& charge = bufferCharges[segment->buffer()];
+        if (charge == nullptr) {
+          charge = std::make_shared<const ExternalMemoryCharge>(
+              pool, static_cast<int64_t>(segment->capacity()));
+        }
+        if (charges.empty() || charges.back() != charge) {
+          charges.push_back(charge);
+        }
+      }
+      segment = segment->next();
+    } while (segment != &iobufs[i]);
+    result[i].data = std::move(iobufs[i]);
+  }
+  if (keptBytes > 0) {
+    RECORD_METRIC_VALUE(kMetricZeroCopySegmentBytes, keptBytes);
+  }
+  return result;
+}
+
+IOBufReadFile::IOBufReadFile(ChargedIOBuf data, std::string name)
+    : data_(std::move(data)), name_(std::move(name)) {
+  for (const auto segment : data_.data) {
+    if (segment.empty()) {
+      continue;
+    }
+    segments_.push_back(segment);
+    segmentOffsets_.push_back(size_);
+    size_ += segment.size();
+  }
+}
+
+folly::Range<const char*> IOBufReadFile::contiguousData(
+    uint64_t offset,
+    uint64_t length) const {
+  VELOX_CHECK_LT(offset, size_, "Offset exceeds preloaded size");
+  const auto index =
+      std::upper_bound(segmentOffsets_.begin(), segmentOffsets_.end(), offset) -
+      segmentOffsets_.begin() - 1;
+  const auto& segment = segments_[index];
+  const auto offsetInSegment = offset - segmentOffsets_[index];
+  return {
+      reinterpret_cast<const char*>(segment.data()) + offsetInSegment,
+      std::min<uint64_t>(length, segment.size() - offsetInSegment)};
+}
+
+std::string_view IOBufReadFile::pread(
+    uint64_t offset,
+    uint64_t length,
+    void* buf,
+    const FileIoContext& /*context*/) const {
+  VELOX_CHECK_LE(offset + length, size_, "Read past the end of {}", name_);
+  bytesRead_ += length;
+  auto* out = static_cast<char*>(buf);
+  uint64_t copied{0};
+  while (copied < length) {
+    const auto range = contiguousData(offset + copied, length - copied);
+    std::memcpy(out + copied, range.data(), range.size());
+    copied += range.size();
+  }
+  return {out, length};
+}
+
 std::unique_ptr<SeekableInputStream> DirectBufferedInput::enqueue(
     Region region,
     const StreamIdentifier* sid = nullptr) {
@@ -94,6 +222,14 @@ std::unique_ptr<SeekableInputStream> DirectBufferedInput::enqueue(
     requests_.back().stream = stream.get();
   }
   return stream;
+}
+
+uint64_t DirectBufferedInput::nextFetchSize() const {
+  uint64_t size{0};
+  for (const auto& request : requests_) {
+    size += request.region.length;
+  }
+  return size;
 }
 
 bool DirectBufferedInput::isBuffered(uint64_t /*offset*/, uint64_t /*length*/)
@@ -227,7 +363,8 @@ void DirectBufferedInput::readRegion(
       groupId_.id(),
       requests,
       pool_,
-      options_.loadQuantum());
+      options_.loadQuantum(),
+      zeroCopyIOBufReads());
   coalescedLoads_.push_back(load);
   streamToCoalescedLoad_.withWLock([&](auto& loads) {
     for (auto& request : requests) {
@@ -319,70 +456,122 @@ void appendRanges(
   }
 }
 
-bool duplicateRegion(const LoadRequest& source, const LoadRequest& duplicate) {
-  return duplicate.region.offset == source.region.offset &&
-      duplicate.region.length == source.region.length;
+// Returns true if 'request' starts where 'previous', the request before it,
+// starts. Requests are sorted by offset and then by decreasing length, so it is
+// a duplicate of the first request at that offset or a shorter region at the
+// same offset. It gets its bytes from that request instead of being read, since
+// the file may reject overlapping ranges.
+bool readBySource(const LoadRequest& previous, const LoadRequest& request) {
+  return request.region.offset == previous.region.offset;
 }
 
-// Gives 'duplicate' its own copy of the source's bytes, unless it can share the
-// source's slice of the shared allocation. Duplicates left uncopied resolve to
-// the source's slice in getData(), which finds the first request at the offset.
-// Gates on 'useSharedAllocation' rather than the source's 'sharedData' so a 3+
-// duplicate chain still copies correctly.
-void maybeCopyDuplicateRegion(
-    const LoadRequest& source,
-    LoadRequest& duplicate,
-    memory::MemoryPool* pool,
-    bool useSharedAllocation) {
-  if (useSharedAllocation &&
-      duplicate.region.length > DirectBufferedInput::kTinySize) {
+// Copies the first 'bytes' bytes of 'source', which is not an IOBuf, to
+// 'destination'.
+void copyPrefix(const LoadedBuffer& source, uint64_t bytes, char* destination) {
+  if (const auto* slice =
+          std::get_if<LoadedBuffer::SharedSlice>(&source.data)) {
+    std::memcpy(destination, slice->data, bytes);
     return;
   }
-  VELOX_CHECK_EQ(source.buffer.requestBytes, duplicate.buffer.requestBytes);
-  VELOX_CHECK(!source.buffer.empty(), "Duplicate region source is empty");
-  VELOX_CHECK(
-      duplicate.buffer.empty(), "Duplicate region destination is already set");
-  if (source.buffer.ownedData.numPages() > 0) {
-    const auto numPages =
-        memory::AllocationTraits::numPages(duplicate.buffer.requestBytes);
-    pool->allocateNonContiguous(numPages, duplicate.buffer.ownedData);
-    memory::Allocation::copy(
-        source.buffer.ownedData,
-        duplicate.buffer.ownedData,
-        duplicate.buffer.requestBytes);
-  } else {
-    VELOX_CHECK(
-        !source.buffer.tinyData.empty(),
-        "Duplicate tiny region source is empty");
-    duplicate.buffer.tinyData = source.buffer.tinyData;
+  if (const auto* tiny = std::get_if<std::string>(&source.data)) {
+    VELOX_CHECK_LE(bytes, tiny->size());
+    std::memcpy(destination, tiny->data(), bytes);
+    return;
   }
+  const auto& allocation = std::get<memory::Allocation>(source.data);
+  VELOX_CHECK_LE(bytes, allocation.byteSize());
+  uint64_t copied{0};
+  for (int32_t i = 0; copied < bytes; ++i) {
+    const auto run = allocation.runAt(i);
+    const auto runBytes = std::min<uint64_t>(run.numBytes(), bytes - copied);
+    std::memcpy(destination + copied, run.data<const char>(), runBytes);
+    copied += runBytes;
+  }
+}
+
+// Gives 'request' the first bytes of 'source', the first request at its
+// offset, after the read. Clones IOBufs, sharing their charges. Shares the
+// slice of the shared allocation for a non-tiny region, else copies into the
+// representation the read would have given 'request'.
+void fillFromSource(
+    const LoadRequest& source,
+    LoadRequest& request,
+    memory::MemoryPool* pool,
+    bool useSharedAllocation) {
+  const auto bytes = request.buffer.requestBytes;
+  VELOX_CHECK_LE(bytes, source.buffer.requestBytes);
+  VELOX_CHECK(!source.buffer.empty(), "Source region is empty");
+  VELOX_CHECK(request.buffer.empty(), "Region is already loaded");
+  if (const auto* chain = std::get_if<ChargedIOBuf>(&source.buffer.data)) {
+    ChargedIOBuf head{folly::IOBuf(), chain->charges};
+    folly::io::Cursor(&chain->data).clone(head.data, bytes);
+    request.buffer.data = std::move(head);
+    return;
+  }
+  if (request.region.length <= DirectBufferedInput::kTinySize) {
+    std::string tiny(bytes, '\0');
+    copyPrefix(source.buffer, bytes, tiny.data());
+    request.buffer.data = std::move(tiny);
+    return;
+  }
+  if (useSharedAllocation) {
+    request.buffer.data =
+        std::get<LoadedBuffer::SharedSlice>(source.buffer.data);
+    return;
+  }
+  memory::Allocation allocation;
+  pool->allocateNonContiguous(
+      memory::AllocationTraits::numPages(bytes), allocation);
+  memory::Allocation::copy(
+      std::get<memory::Allocation>(source.buffer.data), allocation, bytes);
+  request.buffer.data = std::move(allocation);
 }
 } // namespace
 
 void DirectBufferedInput::preload() {
   VELOX_CHECK(!preloadData_.has_value(), "preload() called more than once");
   VELOX_CHECK(requests_.empty(), "preload() must be called before enqueue()");
-  preloadData_.emplace();
-  preloadData_->size = fileSize_;
+  // Zero-copy reads keep the file's buffers without allocating pool pages, so
+  // they also cover tiny files: otherwise a footer reader would read a tiny
+  // file from the file again.
+  const bool zeroCopy = fileSize_ > 0 && zeroCopyIOBufReads();
   uint64_t storageReadUs{0};
-  {
+  // Build the data locally and publish it only after the read succeeds, so a
+  // throwing read leaves preloaded() false instead of reporting empty buffers.
+  PreloadData data;
+  data.size = fileSize_;
+  if (zeroCopy) {
+    const Region region{0, fileSize_};
+    auto iobufs = readChargedIOBufs(
+        *input_,
+        folly::Range<const Region*>(&region, 1),
+        pool_,
+        *ioStatistics_,
+        storageReadUs);
+    data.iobufFile = std::make_shared<IOBufReadFile>(
+        std::move(iobufs.front()), input_->getName());
+  } else {
     MicrosecondWallTimer timer(&storageReadUs);
     if (fileSize_ <= kTinySize) {
-      preloadData_->tinyData.resize(fileSize_);
-      input_->read(preloadData_->tinyData.data(), fileSize_, 0, LogType::FILE);
+      data.tinyData.resize(fileSize_);
+      input_->read(data.tinyData.data(), fileSize_, 0, LogType::FILE);
     } else {
       const auto numPages = memory::AllocationTraits::numPages(fileSize_);
-      pool_->allocateNonContiguous(numPages, preloadData_->data);
+      pool_->allocateNonContiguous(numPages, data.data);
       std::vector<folly::Range<char*>> buffers;
-      appendRanges(preloadData_->data, fileSize_, buffers);
+      appendRanges(data.data, fileSize_, buffers);
       input_->read(buffers, 0, LogType::FILE);
     }
   }
+  preloadData_.emplace(std::move(data));
   ioStatistics_->read().increment(fileSize_);
-  ioStatistics_->incRawBytesRead(fileSize_);
+  // vread() counts the raw bytes and the scan time itself.
+  if (!zeroCopy) {
+    ioStatistics_->incRawBytesRead(fileSize_);
+    ioStatistics_->incTotalScanTimeNs(storageReadUs * 1'000);
+  }
   ioStatistics_->queryThreadIoLatencyUs().increment(storageReadUs);
   ioStatistics_->storageReadLatencyUs().increment(storageReadUs);
-  ioStatistics_->incTotalScanTimeNs(storageReadUs * 1'000);
 }
 
 folly::Range<const char*> DirectBufferedInput::preloadedData(
@@ -393,6 +582,9 @@ folly::Range<const char*> DirectBufferedInput::preloadedData(
   VELOX_CHECK_LT(offset, preloadData_->size, "Offset exceeds preloaded size");
   const auto available =
       std::min<uint64_t>(length, preloadData_->size - offset);
+  if (preloadData_->iobufFile != nullptr) {
+    return preloadData_->iobufFile->contiguousData(offset, available);
+  }
   if (preloadData_->data.numPages() == 0) {
     return {preloadData_->tinyData.data() + offset, available};
   }
@@ -426,6 +618,14 @@ std::unique_ptr<SeekableInputStream> DirectBufferedInput::read(
 std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
   const int64_t avoidableAllocationBytes = computeLoadSizes();
 
+  // Zero-copy loads keep the file's IOBufs and allocate nothing from the pool.
+  if (zeroCopyIOBufReads_) {
+    loadIOBufs(prefetch);
+    TestValue::adjust(
+        "facebook::velox::cache::DirectCoalescedLoad::loadData", this);
+    return {};
+  }
+
   // The shared allocation has its own minimum run, so use it only when it
   // avoids more page padding and duplicate buffers than that minimum.
   constexpr int64_t kMinPaddingBytesToUseSharedAllocation =
@@ -453,11 +653,47 @@ std::vector<cache::CachePin> DirectCoalescedLoad::loadData(bool prefetch) {
     ioStatistics_->prefetch().increment(size + overread);
   }
 
-  fillDuplicates(useSharedAllocation);
+  fillFromSources(useSharedAllocation);
 
   TestValue::adjust(
       "facebook::velox::cache::DirectCoalescedLoad::loadData", this);
   return {};
+}
+
+void DirectCoalescedLoad::loadIOBufs(bool prefetch) {
+  // One region per request that is read. The file may still read the gaps
+  // between them, which readChargedIOBufs() charges.
+  std::vector<Region> regions;
+  std::vector<LoadRequest*> sources;
+  regions.reserve(requests_.size());
+  sources.reserve(requests_.size());
+  int64_t size = 0;
+  for (size_t i = 0; i < requests_.size(); ++i) {
+    auto& request = requests_[i];
+    if (i > 0 && readBySource(requests_[i - 1], request)) {
+      continue;
+    }
+    regions.emplace_back(
+        request.region.offset,
+        static_cast<uint64_t>(request.buffer.requestBytes));
+    sources.push_back(&request);
+    size += request.buffer.requestBytes;
+  }
+
+  // vread() counts the raw bytes and the scan time itself.
+  uint64_t usecs{0};
+  auto iobufs =
+      readChargedIOBufs(*input_, regions, pool_, *ioStatistics_, usecs);
+  for (size_t i = 0; i < sources.size(); ++i) {
+    sources[i]->buffer.data = std::move(iobufs[i]);
+  }
+  fillFromSources(/*useSharedAllocation=*/false);
+
+  ioStatistics_->read().increment(size);
+  ioStatistics_->storageReadLatencyUs().increment(usecs);
+  if (prefetch) {
+    ioStatistics_->prefetch().increment(size);
+  }
 }
 
 int64_t DirectCoalescedLoad::computeLoadSizes() {
@@ -465,8 +701,11 @@ int64_t DirectCoalescedLoad::computeLoadSizes() {
   for (size_t i = 0; i < requests_.size(); ++i) {
     auto& request = requests_[i];
     const auto& region = request.region;
-    if (i > 0 && duplicateRegion(requests_[i - 1], request)) {
-      request.buffer.requestBytes = requests_[i - 1].buffer.requestBytes;
+    if (i > 0 && readBySource(requests_[i - 1], request)) {
+      // Never longer than the request before it, which starts at the same
+      // offset.
+      request.buffer.requestBytes = static_cast<int32_t>(std::min<uint64_t>(
+          region.length, requests_[i - 1].buffer.requestBytes));
       if (request.buffer.requestBytes > DirectBufferedInput::kTinySize) {
         avoidableAllocationBytes +=
             static_cast<int64_t>(memory::AllocationTraits::roundUpPageBytes(
@@ -512,8 +751,8 @@ std::vector<folly::Range<char*>> DirectCoalescedLoad::buildReadRanges(
   for (size_t i = 0; i < requests_.size(); ++i) {
     auto& request = requests_[i];
     const auto& region = request.region;
-    if (i > 0 && duplicateRegion(requests_[i - 1], request)) {
-      // Shares the source's buffer; filled by fillDuplicates() after the read.
+    if (i > 0 && readBySource(requests_[i - 1], request)) {
+      // Filled from its source by fillFromSources() after the read.
       continue;
     }
     if (region.offset > lastEnd) {
@@ -526,19 +765,20 @@ std::vector<folly::Range<char*>> DirectCoalescedLoad::buildReadRanges(
     }
 
     if (region.length <= DirectBufferedInput::kTinySize) {
-      request.buffer.tinyData.resize(region.length);
-      buffers.emplace_back(request.buffer.tinyData.data(), region.length);
+      auto& tiny =
+          request.buffer.data.emplace<std::string>(region.length, '\0');
+      buffers.emplace_back(tiny.data(), region.length);
     } else if (useSharedAllocation) {
-      request.buffer.sharedData =
+      auto* slice =
           sharedAllocation_.allocateFixed(request.buffer.requestBytes);
-      buffers.emplace_back(
-          request.buffer.sharedData, request.buffer.requestBytes);
+      request.buffer.data = LoadedBuffer::SharedSlice{slice};
+      buffers.emplace_back(slice, request.buffer.requestBytes);
     } else {
       const auto numPages =
           memory::AllocationTraits::numPages(request.buffer.requestBytes);
-      pool_->allocateNonContiguous(numPages, request.buffer.ownedData);
-      appendRanges(
-          request.buffer.ownedData, request.buffer.requestBytes, buffers);
+      auto& allocation = request.buffer.data.emplace<memory::Allocation>();
+      pool_->allocateNonContiguous(numPages, allocation);
+      appendRanges(allocation, request.buffer.requestBytes, buffers);
     }
     lastEnd = region.offset + request.buffer.requestBytes;
     size += request.buffer.requestBytes;
@@ -546,18 +786,18 @@ std::vector<folly::Range<char*>> DirectCoalescedLoad::buildReadRanges(
   return buffers;
 }
 
-void DirectCoalescedLoad::fillDuplicates(bool useSharedAllocation) {
+void DirectCoalescedLoad::fillFromSources(bool useSharedAllocation) {
+  size_t source{0};
   for (size_t i = 0; i < requests_.size(); ++i) {
-    auto& request = requests_[i];
-    if (i == 0 || !duplicateRegion(requests_[i - 1], request)) {
+    if (i == 0 || !readBySource(requests_[i - 1], requests_[i])) {
+      source = i;
       continue;
     }
-    maybeCopyDuplicateRegion(
-        requests_[i - 1], request, pool_, useSharedAllocation);
+    fillFromSource(requests_[source], requests_[i], pool_, useSharedAllocation);
   }
 }
 
-LoadedBuffer DirectCoalescedLoad::getData(uint64_t offset) {
+LoadedBuffer DirectCoalescedLoad::getData(const Region& region) {
   // A failed read may have partially filled the request buffers. Only publish
   // them after the complete coalesced load has succeeded.
   if (state() != CoalescedLoad::State::kLoaded) {
@@ -566,31 +806,26 @@ LoadedBuffer DirectCoalescedLoad::getData(uint64_t offset) {
   auto it = std::lower_bound(
       requests_.begin(),
       requests_.end(),
-      offset,
+      region.offset,
       [](const auto& request, uint64_t targetOffset) {
         return request.region.offset < targetOffset;
       });
-  if (it == requests_.end() || it->region.offset != offset) {
-    return {};
+  for (; it != requests_.end() && it->region.offset == region.offset; ++it) {
+    if (it->region.length != region.length || it->bufferConsumed) {
+      continue;
+    }
+    // Streams of the region share a slice of the shared allocation.
+    if (const auto* slice =
+            std::get_if<LoadedBuffer::SharedSlice>(&it->buffer.data)) {
+      return LoadedBuffer{
+          .requestBytes = it->buffer.requestBytes,
+          .data = *slice,
+      };
+    }
+    it->bufferConsumed = true;
+    return std::move(it->buffer);
   }
-  if (it->buffer.sharedData != nullptr) {
-    // Duplicates backed by the shared allocation share one read-only slice;
-    // nothing is moved.
-    return LoadedBuffer{
-        .requestBytes = it->buffer.requestBytes,
-        .sharedData = it->buffer.sharedData,
-    };
-  }
-  // Skip buffers already handed to earlier duplicate streams.
-  while (it != requests_.end() && it->region.offset == offset &&
-         it->bufferConsumed) {
-    ++it;
-  }
-  if (it == requests_.end() || it->region.offset != offset) {
-    return {};
-  }
-  it->bufferConsumed = true;
-  return std::move(it->buffer);
+  return {};
 }
 
 } // namespace facebook::velox::dwio::common

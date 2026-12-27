@@ -66,8 +66,8 @@ function install_build_prerequisites {
     dnf update -y
   fi
   dnf_install autoconf automake ccache clang compiler-rt \
-    gcc-toolset-12 gcc-toolset-14 git libtool libunwind-devel \
-    llvm ninja-build python3-pip python3-devel wget which
+    gcc-toolset-12 gcc-toolset-14 gcc-toolset-13-libatomic-devel git libtool \
+    libunwind-devel llvm ninja-build python3-pip python3-devel wget which
 
   install_uv
   uv_install --force cmake@4.3.2

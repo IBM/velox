@@ -52,11 +52,10 @@ AbstractOperand* FOLLY_NULLABLE StructColumnReader::structOperand(
   if (isRoot || !operand) {
     return operand;
   }
-  // The scan defines and uses each column once. More uses read the whole
-  // struct.
-  VELOX_CHECK_LE(
-      operand->numUses, 1, "Reading a whole struct column is not supported");
-  return nullptr;
+  // A struct column that is read only for its fields has one use, the field
+  // access. More uses read the whole struct into a ROW vector whose fields
+  // the readers below the struct fill.
+  return operand->numUses > 1 ? operand : nullptr;
 }
 
 namespace {

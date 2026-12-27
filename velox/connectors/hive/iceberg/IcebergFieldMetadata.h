@@ -23,14 +23,14 @@
 namespace facebook::velox::connector::hive::iceberg {
 
 /// Iceberg V3 type-disambiguation attributes for a single schema node,
-/// carried alongside (not folded into) the format-agnostic
-/// dwio::common::ParquetFieldId so the Iceberg V3 vocabulary does not leak
-/// into the 23+ Parquet call sites that consume ParquetFieldId.
+/// carried alongside (not folded into) dwio::common::FieldId so the Iceberg V3
+/// vocabulary does not leak into the file readers and writers that consume
+/// FieldId.
 ///
 /// Each field is optional and only set when the planner derived it from the
 /// Iceberg schema; an all-empty instance stamps nothing, keeping output
 /// byte-identical to a writer that only emits `iceberg.id`. The `children`
-/// vector parallels `ParquetFieldId::children` so the two trees are walked in
+/// vector parallels `FieldId::children` so the two trees are walked in
 /// lockstep. Values map to the Iceberg V3 ORC Appendix A attribute keys.
 struct IcebergFieldMetadata {
   /// Maps to `iceberg.required` ("true"/"false").
@@ -51,7 +51,7 @@ struct IcebergFieldMetadata {
   /// Maps to `iceberg.length` (e.g. FixedType length, UUID length 16).
   std::optional<int32_t> length;
 
-  /// Per-child metadata, parallel to ParquetFieldId::children.
+  /// Per-child metadata, parallel to FieldId::children.
   std::vector<IcebergFieldMetadata> children;
 
   /// True when no attribute on this node is set (children are not

@@ -16,11 +16,24 @@
 
 #pragma once
 
+#include "velox/common/file/File.h"
 #include "velox/experimental/wave/dwio/ColumnReader.h"
 #include "velox/experimental/wave/dwio/ReaderTreeCache.h"
 #include "velox/experimental/wave/exec/WaveSplitReader.h"
 
 namespace facebook::velox::wave {
+
+/// A range of a file to read to 'destination'.
+struct DirectRead {
+  uint64_t fileOffset;
+  int64_t size;
+  char* destination;
+};
+
+/// Reads 'reads' from 'file' with one vectored read over the range that has
+/// them, skipping the bytes between them. Ranges that overlap an earlier one
+/// are read separately.
+void readDirect(const ReadFile& file, const std::vector<DirectRead>& reads);
 
 /// A WaveSplitReader that reads the stripes (row groups) of a split one at a
 /// time. A file format provides the stripes and makes the reader tree for a
@@ -88,6 +101,15 @@ class StripedSplitReader : public WaveSplitReader {
   /// Called after the driver is set.
   virtual void driverSet() {}
 
+  /// Returns the first row at or after 'row' of stripe 'index' with
+  /// 'numRows' rows that the scan reads, and the end of the rows from there
+  /// that it reads, e.g. of the pages that may have rows that pass the
+  /// filters. Returns 'numRows' as the first row if no more rows are read.
+  virtual std::pair<int32_t, int32_t>
+  rowRange(int32_t /*index*/, int32_t row, int32_t numRows) const {
+    return {row, numRows};
+  }
+
   /// True if the driver that reads the split is set.
   bool hasDriver() const {
     return defines_ != nullptr;
@@ -131,6 +153,9 @@ class StripedSplitReader : public WaveSplitReader {
   int32_t stripeRows_{0};
   // First unscheduled row of the current stripe.
   int32_t nextRow_{0};
+  // End of the range of rows from 'nextRow_' that the scan reads. See
+  // rowRange().
+  int32_t rangeEnd_{0};
   // Rows of the stripes before the current one.
   uint64_t completedRows_{0};
   // 1 if 'tree_' is made for 'this', 0 if another split made it.

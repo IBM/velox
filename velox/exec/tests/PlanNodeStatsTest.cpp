@@ -36,7 +36,7 @@ TEST(PlanNodeStatsTest, rawInput) {
   const std::string kRest =
       ", Output: 0 rows (0B, 0 batches), Cpu time: 0ns, Wall time: 0ns"
       ", Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0"
-      ", CPU breakdown: B/I/O/F (0ns/0ns/0ns/0ns)";
+      ", CPU breakdown: B/I/O/F/Bg (0ns/0ns/0ns/0ns/0ns)";
 
   PlanNodeStats stats;
   stats.inputRows = 100;
@@ -61,6 +61,22 @@ TEST(PlanNodeStatsTest, rawInput) {
   ASSERT_EQ(
       "Input: 100 rows (1000B, 0 batches), Raw Input: 200 rows (1000B)" + kRest,
       stats.toString(/*includeInputStats=*/true));
+}
+
+TEST(PlanNodeStatsTest, cpuAndWallTimeIncludeBackground) {
+  PlanNodeStats stats;
+  stats.isBlockedTiming = {.count = 1, .wallNanos = 10, .cpuNanos = 1};
+  stats.addInputTiming = {.count = 1, .wallNanos = 20, .cpuNanos = 2};
+  stats.getOutputTiming = {.count = 1, .wallNanos = 30, .cpuNanos = 3};
+  stats.finishTiming = {.count = 1, .wallNanos = 40, .cpuNanos = 4};
+  stats.cpuWallTiming = {.count = 4, .wallNanos = 100, .cpuNanos = 10};
+  stats.backgroundTiming = {.count = 1, .wallNanos = 50, .cpuNanos = 5};
+
+  ASSERT_EQ(
+      "Output: 0 rows (0B, 0 batches), Cpu time: 15ns, Wall time: 150ns"
+      ", Blocked wall time: 0ns, Peak memory: 0B, Memory allocations: 0"
+      ", CPU breakdown: B/I/O/F/Bg (1ns/2ns/3ns/4ns/5ns)",
+      stats.toString());
 }
 
 TEST(PlanNodeStatsTest, planNodeBoundary) {

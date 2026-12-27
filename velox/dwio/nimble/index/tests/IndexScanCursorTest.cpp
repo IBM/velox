@@ -501,7 +501,7 @@ TEST_P(IndexScanCursorTest, releasesSelectiveReaderStripeOwnership) {
   auto readerBase = ReaderBase::create(std::move(input), options);
   std::weak_ptr<ReaderBase> owner = readerBase;
   {
-    facebook::nimble::StripeStreams selectiveStreams{readerBase};
+    facebook::nimble::FileStripeStreams selectiveStreams{readerBase};
     readerBase.reset();
     selectiveStreams.setStripe(0);
     auto cursor = makeCursor();

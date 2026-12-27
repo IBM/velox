@@ -16,6 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <limits>
+
 #include "velox/common/memory/Memory.h"
 #include "velox/core/PlanNode.h"
 #include "velox/dwio/common/ScanSpec.h"
@@ -1801,5 +1804,253 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<SortOrder>& info) {
       return info.param.ascending ? "Ascending" : "Descending";
     });
+
+namespace {
+
+constexpr int64_t kMinInt64{std::numeric_limits<int64_t>::min()};
+constexpr int64_t kMaxInt64{std::numeric_limits<int64_t>::max()};
+
+// Result of searching chunks for a filter.
+struct ChunkSearch {
+  // Whether each chunk could hold a passing value.
+  std::vector<bool> kept;
+
+  // Tests the search ran.
+  int64_t numTests{0};
+};
+
+// Searches 'chunkBounds' for 'filter', testing a run of chunks against the
+// smaller of its end chunks' mins and the larger of their maxes, as the reader
+// does.
+ChunkSearch searchChunks(
+    const Filter& filter,
+    const std::vector<std::pair<int64_t, int64_t>>& chunkBounds) {
+  const uint32_t numChunks = static_cast<uint32_t>(chunkBounds.size());
+  ChunkSearch search;
+  search.kept.assign(numChunks, false);
+  const auto run =
+      findPassingChunkRun(numChunks, [&](uint32_t first, uint32_t last) {
+        ++search.numTests;
+        const auto [firstMin, firstMax] = chunkBounds[first];
+        const auto [lastMin, lastMax] = chunkBounds[last];
+        return filter.testInt64Range(
+            std::min(firstMin, lastMin),
+            std::max(firstMax, lastMax),
+            /*hasNull=*/false);
+      });
+  if (run.has_value()) {
+    for (uint32_t chunk = run->first; chunk <= run->second; ++chunk) {
+      search.kept[chunk] = true;
+    }
+  }
+  return search;
+}
+
+// Returns disjoint sorted bounds for 'numChunks' chunks: chunk i holds
+// [10 * i, 10 * i + 3], or the reverse when 'ascending' is false.
+std::vector<std::pair<int64_t, int64_t>> makeSortedBounds(
+    uint32_t numChunks,
+    bool ascending) {
+  std::vector<std::pair<int64_t, int64_t>> bounds;
+  bounds.reserve(numChunks);
+  for (uint32_t chunk = 0; chunk < numChunks; ++chunk) {
+    const int64_t base{
+        10 * static_cast<int64_t>(ascending ? chunk : numChunks - 1 - chunk)};
+    bounds.emplace_back(base, base + 3);
+  }
+  return bounds;
+}
+
+// Returns whether each chunk's range could pass 'filter'.
+std::vector<bool> expectedKeptChunks(
+    const Filter& filter,
+    const std::vector<std::pair<int64_t, int64_t>>& chunkBounds) {
+  std::vector<bool> kept(chunkBounds.size(), false);
+  for (size_t i = 0; i < chunkBounds.size(); ++i) {
+    kept[i] = filter.testInt64Range(
+        chunkBounds[i].first, chunkBounds[i].second, /*hasNull=*/false);
+  }
+  return kept;
+}
+
+} // namespace
+
+TEST_F(IndexFilterTest, isSingleRangeFilter) {
+  EXPECT_TRUE(isSingleRangeFilter(BigintRange(10, 20, /*nullAllowed=*/false)));
+  EXPECT_TRUE(isSingleRangeFilter(
+      DoubleRange(1.0, false, false, 2.0, false, false, false)));
+  EXPECT_TRUE(isSingleRangeFilter(
+      FloatRange(1.0f, false, false, 2.0f, false, false, false)));
+  EXPECT_TRUE(isSingleRangeFilter(
+      BytesRange("a", false, false, "z", false, false, false)));
+  EXPECT_TRUE(isSingleRangeFilter(
+      BytesValues(std::vector<std::string>{"a"}, /*nullAllowed=*/false)));
+  EXPECT_TRUE(isSingleRangeFilter(IsNotNull{}));
+  EXPECT_TRUE(isSingleRangeFilter(AlwaysFalse{}));
+
+  EXPECT_FALSE(
+      isSingleRangeFilter(NegatedBigintRange(10, 20, /*nullAllowed=*/false)));
+  EXPECT_FALSE(isSingleRangeFilter(
+      NegatedBytesRange("a", false, false, "z", false, false, false)));
+  EXPECT_FALSE(isSingleRangeFilter(
+      BytesValues(std::vector<std::string>{"a", "b"}, /*nullAllowed=*/false)));
+  EXPECT_FALSE(isSingleRangeFilter(NegatedBytesValues(
+      std::vector<std::string>{"a"}, /*nullAllowed=*/false)));
+  EXPECT_FALSE(isSingleRangeFilter(*createBigintValues({1, 3, 5}, false)));
+  EXPECT_FALSE(isSingleRangeFilter(*createBigintValues({1, 1'000'000}, false)));
+  EXPECT_FALSE(isSingleRangeFilter(*createNegatedBigintValues({1, 3}, false)));
+  EXPECT_FALSE(
+      isSingleRangeFilter(*createNegatedBigintValues({1, 1'000'000}, false)));
+  EXPECT_FALSE(isSingleRangeFilter(IsNull{}));
+  EXPECT_FALSE(isSingleRangeFilter(AlwaysTrue{}));
+  EXPECT_FALSE(isSingleRangeFilter(BoolValue(true, /*nullAllowed=*/false)));
+
+  std::vector<std::unique_ptr<BigintRange>> ranges;
+  ranges.push_back(std::make_unique<BigintRange>(1, 5, false));
+  ranges.push_back(std::make_unique<BigintRange>(10, 20, false));
+  EXPECT_FALSE(isSingleRangeFilter(BigintMultiRange(std::move(ranges), false)));
+
+  std::vector<std::unique_ptr<Filter>> children;
+  children.push_back(
+      std::make_unique<DoubleRange>(0, true, false, 1.0, false, true, false));
+  children.push_back(
+      std::make_unique<DoubleRange>(1.0, false, true, 0, true, false, false));
+  EXPECT_FALSE(isSingleRangeFilter(MultiRange(std::move(children), false)));
+}
+
+// Searching never runs more tests than testing each chunk, however many chunks
+// pass. On 64 chunks, findPassingChunkRun() takes at most
+// 3 + 2 * ceil(log2(63)) = 15 tests.
+TEST_F(IndexFilterTest, findPassingChunkRunTestsFewerThanEachChunk) {
+  constexpr uint32_t kNumChunks{64};
+  constexpr int64_t kMaxTests{15};
+  struct TestCase {
+    std::string name;
+    std::shared_ptr<const Filter> filter;
+
+    // Exact test count when the filter shape determines it alone.
+    std::optional<int64_t> expectedTests;
+  };
+  const std::vector<TestCase> testCases{
+      // A test of all chunks, of the first chunk and of the last chunk.
+      {"x >= 0, every chunk passes",
+       std::make_shared<BigintRange>(0, kMaxInt64, false),
+       3},
+      {"x <= 633, every chunk passes",
+       std::make_shared<BigintRange>(kMinInt64, 633, false),
+       3},
+      {"x IS NOT NULL", std::make_shared<IsNotNull>(), 3},
+
+      // A test of all chunks.
+      {"x > 633, no chunk passes",
+       std::make_shared<BigintRange>(634, kMaxInt64, false),
+       1},
+      {"always false", std::make_shared<AlwaysFalse>(), 1},
+      {"x = 1, end chunk only", std::make_shared<BigintRange>(1, 1, false), 8},
+      {"x = 631, other end chunk only",
+       std::make_shared<BigintRange>(631, 631, false),
+       8},
+      {"x >= 325",
+       std::make_shared<BigintRange>(325, kMaxInt64, false),
+       std::nullopt},
+      {"x <= 315",
+       std::make_shared<BigintRange>(kMinInt64, 315, false),
+       std::nullopt},
+      {"x = 50", std::make_shared<BigintRange>(50, 50, false), std::nullopt},
+      {"x = 55, between two chunks",
+       std::make_shared<BigintRange>(55, 55, false),
+       std::nullopt},
+      {"x = 625, gap before last chunk",
+       std::make_shared<BigintRange>(625, 625, false),
+       std::nullopt},
+      {"x BETWEEN 205 AND 405",
+       std::make_shared<BigintRange>(205, 405, false),
+       std::nullopt},
+  };
+
+  for (const bool ascending : {true, false}) {
+    SCOPED_TRACE(fmt::format("ascending: {}", ascending));
+    const auto bounds = makeSortedBounds(kNumChunks, ascending);
+    for (const auto& testCase : testCases) {
+      SCOPED_TRACE(testCase.name);
+      const auto search = searchChunks(*testCase.filter, bounds);
+      EXPECT_EQ(search.kept, expectedKeptChunks(*testCase.filter, bounds));
+      EXPECT_LE(search.numTests, kMaxTests);
+      EXPECT_LT(search.numTests, kNumChunks);
+      if (testCase.expectedTests.has_value()) {
+        EXPECT_EQ(search.numTests, *testCase.expectedTests);
+      }
+    }
+  }
+}
+
+// Sorted chunk bounds may overlap (each chunk's min and max only need to be at
+// least the previous chunk's). The search still keeps the exact passing run.
+TEST_F(IndexFilterTest, findPassingChunkRunOverlappingBounds) {
+  constexpr uint32_t kNumChunks{64};
+  constexpr int64_t kMaxTests{15};
+  const std::vector<std::shared_ptr<const Filter>> filters{
+      std::make_shared<BigintRange>(0, kMaxInt64, false),
+      std::make_shared<BigintRange>(0, 0, false),
+      std::make_shared<BigintRange>(100, 100, false),
+      std::make_shared<BigintRange>(100, 150, false),
+      std::make_shared<BigintRange>(200, kMaxInt64, false),
+      std::make_shared<BigintRange>(kMinInt64, 50, false),
+      std::make_shared<BigintRange>(10'000, 10'000, false),
+  };
+
+  for (const bool ascending : {true, false}) {
+    SCOPED_TRACE(fmt::format("ascending: {}", ascending));
+    std::vector<std::pair<int64_t, int64_t>> bounds;
+    bounds.reserve(kNumChunks);
+    for (uint32_t chunk = 0; chunk < kNumChunks; ++chunk) {
+      const int64_t base{
+          5 * static_cast<int64_t>(ascending ? chunk : kNumChunks - 1 - chunk)};
+      bounds.emplace_back(base, base + 12);
+    }
+    for (const auto& filter : filters) {
+      SCOPED_TRACE(filter->toString());
+      const auto search = searchChunks(*filter, bounds);
+      EXPECT_EQ(search.kept, expectedKeptChunks(*filter, bounds));
+      EXPECT_LE(search.numTests, kMaxTests);
+    }
+  }
+}
+
+// For every chunk count from kMinChunksForBinarySearch up, binary search takes
+// fewer tests than testing each chunk, and keeps the exact passing chunks.
+TEST_F(IndexFilterTest, findPassingChunkRunNeverTestsMoreThanEachChunk) {
+  const std::vector<std::shared_ptr<const Filter>> filters{
+      std::make_shared<BigintRange>(0, kMaxInt64, false),
+      std::make_shared<BigintRange>(1, 1, false),
+      std::make_shared<BigintRange>(5, 5, false),
+      std::make_shared<BigintRange>(50, 50, false),
+      std::make_shared<BigintRange>(325, 325, false),
+      std::make_shared<BigintRange>(50, 150, false),
+      std::make_shared<BigintRange>(100, kMaxInt64, false),
+      std::make_shared<BigintRange>(kMinInt64, 100, false),
+      std::make_shared<BigintRange>(10'000, 10'000, false),
+      std::make_shared<AlwaysFalse>(),
+  };
+
+  for (uint32_t numChunks = 1; numChunks <= 200; ++numChunks) {
+    for (const bool ascending : {true, false}) {
+      const auto bounds = makeSortedBounds(numChunks, ascending);
+      for (const auto& filter : filters) {
+        SCOPED_TRACE(
+            fmt::format(
+                "{} chunks, ascending: {}, filter: {}",
+                numChunks,
+                ascending,
+                filter->toString()));
+        const auto search = searchChunks(*filter, bounds);
+        EXPECT_EQ(search.kept, expectedKeptChunks(*filter, bounds));
+        if (numChunks >= kMinChunksForBinarySearch) {
+          EXPECT_LT(search.numTests, numChunks);
+        }
+      }
+    }
+  }
+}
 
 } // namespace facebook::nimble::index::test

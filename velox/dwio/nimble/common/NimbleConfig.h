@@ -93,6 +93,10 @@ class Config : public velox::config::ConfigBase {
   /// filters cannot skip it. Defaults to 64.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<uint32_t> CHUNK_STATS_MAX_STRING_SIZE;
+  /// Records the order of each stream's chunk bounds in each stripe. Only V2
+  /// chunk stats record it. Defaults to false.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> ENABLE_CHUNK_STATS_BOUNDARY_ORDER;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_LOW_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_TARGET_STRIPE_STORAGE_SIZE;
@@ -115,6 +119,51 @@ class Config : public velox::config::ConfigBase {
   /// comma-delimited SerDe option. Explicit encoding layouts take precedence.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<const std::vector<std::string>> SUBINTSPLIT_COLUMNS;
+
+  /// Turns on stripe shared dictionaries: one alphabet per stripe that every
+  /// chunk of a value stream indexes into. Without SHARED_DICTIONARY_COLUMNS,
+  /// every top-level column whose values are integers or strings gets one,
+  /// also when those values are the elements of an array or the values of a
+  /// map. Struct and flat-map columns, columns that SUBINTSPLIT_COLUMNS
+  /// targets and columns whose names the subfield path syntax cannot express,
+  /// such as 'a.b', are left out. A stripe keeps its dictionary when an
+  /// estimate of its distinct values is at most 70% of its non-null values for
+  /// integers, or 80% for strings (SharedDictionaryConfig's efficacy
+  /// thresholds). The writer measures the whole stripe, so it chunks these
+  /// streams only when the stripe flushes. Every reader of the table must
+  /// support SharedDictionary encoding.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> SHARED_DICTIONARY_ENABLED;
+
+  /// Ordinals, counted from 0 as in MAP_FLAT_COLS, of the top-level columns
+  /// that get a shared dictionary when SHARED_DICTIONARY_ENABLED is set,
+  /// instead of every eligible column. A listed column that the writer cannot
+  /// give a shared dictionary, such as a DOUBLE or struct column, fails the
+  /// write. Ordinals count the file's own columns. One past the file's last
+  /// column is ignored, and in a narrower schema, such as a delete file's, an
+  /// ordinal names whatever column the file has at that position.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<const std::vector<uint32_t>> SHARED_DICTIONARY_COLUMNS;
+
+  /// Ordinals of top-level columns that get no shared dictionary, also when
+  /// SHARED_DICTIONARY_COLUMNS lists them. E.g. SHARED_DICTIONARY_ENABLED with
+  /// 3 here gives every eligible column but the fourth one a dictionary.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<const std::vector<uint32_t>> SHARED_DICTIONARY_EXCLUDED_COLUMNS;
+
+  /// Compresses the alphabets of shared dictionary columns with the writer's
+  /// compression options. Off by default, since readers whose encoding views
+  /// cannot decompress a payload cannot read compressed alphabets.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> SHARED_DICTIONARY_COMPRESS_ALPHABET;
 
   /// Selects and tunes the writer flush policy via a comma-separated
   /// "key:value" spec whose "type" key chooses the policy. An absent key keeps
@@ -341,6 +390,14 @@ class Config : public velox::config::ConfigBase {
   /// candidates. See WriterOptions::mainlyConstantNestedEstimate.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<bool> MAINLY_CONSTANT_NESTED_ESTIMATE;
+
+  /// Comma-separated value types encoding selection may consider RLE for:
+  /// bool, integer, float (float and double) and string. Unset or empty, every
+  /// type is a candidate. Maps to WriterOptions::rleCandidateTypes.
+  // TODO: This key could be temporary. Typed encoding selection, which picks
+  // candidates and read factors per value type, would cover it.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<RleCandidateTypes> RLE_CANDIDATE_TYPES;
 
   /// Stores eligible FixedBitWidth chunks as typed lanes. Maps to
   /// WriterOptions::fixedBitWidthTypedLanes. Off by default.

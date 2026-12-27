@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <bit>
@@ -244,6 +245,18 @@ TEST(StatisticsTest, runValues) {
 
   const std::vector<int32_t> empty;
   EXPECT_TRUE(nimble::Statistics<int32_t>::create(empty).runValues().empty());
+}
+
+TEST(StatisticsTest, uniqueValues) {
+  const std::vector<uint32_t> data = {7, 3, 7, 9, 3, 1, 9};
+  const auto statistics = nimble::Statistics<uint32_t>::create(data);
+  const auto& uniqueValues = statistics.uniqueValues();
+  EXPECT_THAT(uniqueValues, testing::ElementsAre(7, 3, 9, 1));
+  EXPECT_EQ(&statistics.uniqueValues(), &uniqueValues);
+
+  const std::vector<uint32_t> empty;
+  EXPECT_TRUE(
+      nimble::Statistics<uint32_t>::create(empty).uniqueValues().empty());
 }
 
 TEST(StatisticsTest, minMaxBlocks) {
@@ -677,6 +690,39 @@ TYPED_TEST(StatisticsStringTests, create) {
         statistics.uniqueCounts().value().at(std::string(i + 1, 'a' + i)),
         currentRepeat--);
   }
+}
+
+TYPED_TEST(StatisticsStringTests, uniqueCountsOfLongStrings) {
+  // Strings longer than StringValueHash::kMaxShortStringBytes are hashed with
+  // XXH3 rather than absl::Hash. The two long values differ only in their last
+  // byte.
+  const std::string shortValue(8, 's');
+  const std::string longValue(3'072, 'v');
+  std::string otherLongValue = longValue;
+  otherLongValue.back() = 'w';
+  ASSERT_GT(
+      longValue.size(), nimble::detail::StringValueHash::kMaxShortStringBytes);
+  const std::vector<std::string> data{
+      longValue,
+      shortValue,
+      otherLongValue,
+      longValue,
+      longValue,
+      shortValue,
+  };
+
+  const auto statistics =
+      nimble::Statistics<std::string_view, std::string>::create(data);
+
+  const auto& uniqueCounts = statistics.uniqueCounts().value();
+  EXPECT_EQ(uniqueCounts.size(), 3);
+  EXPECT_EQ(uniqueCounts.at(longValue), 3);
+  EXPECT_EQ(uniqueCounts.at(otherLongValue), 1);
+  EXPECT_EQ(uniqueCounts.at(shortValue), 2);
+  EXPECT_EQ(
+      uniqueCounts.uniqueStringBytes(),
+      longValue.size() + otherLongValue.size() + shortValue.size());
+  EXPECT_EQ(uniqueCounts.mostFrequent()->first, longValue);
 }
 
 TYPED_TEST(StatisticsNumericTests, repeat) {

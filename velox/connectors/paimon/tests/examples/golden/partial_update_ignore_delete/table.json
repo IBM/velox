@@ -3,19 +3,31 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
-    "id" : 0
+    "paimonType" : "BIGINT NOT NULL",
+    "fieldId" : {
+      "id" : 0
+    }
   }, {
     "name" : "name",
     "type" : "string",
-    "id" : 1
+    "paimonType" : "STRING",
+    "fieldId" : {
+      "id" : 1
+    }
   }, {
     "name" : "score",
     "type" : "double",
-    "id" : 2
+    "paimonType" : "DOUBLE",
+    "fieldId" : {
+      "id" : 2
+    }
   }, {
     "name" : "count",
     "type" : "int",
-    "id" : 3
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 3
+    }
   } ],
   "primaryKeys" : [ "id" ],
   "partitionKeys" : [ ],
@@ -26,5 +38,68 @@
     "write-only" : "true",
     "manifest.format" : "parquet",
     "file.format" : "nimble"
-  }
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "name",
+      "type" : "string",
+      "paimonType" : "STRING",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "score",
+      "type" : "double",
+      "paimonType" : "DOUBLE",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "count",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "name",
+      "type" : "string",
+      "paimonType" : "STRING",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "score",
+      "type" : "double",
+      "paimonType" : "DOUBLE",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "count",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  } ]
 }

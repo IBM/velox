@@ -956,13 +956,13 @@ TEST_F(CudfIcebergReadTest, partitionEvolutionPreservesMigratedIdentityColumn) {
       "country",
       HiveColumnHandle::ColumnType::kRegular,
       VARCHAR(),
-      dwio::common::ParquetFieldId{.fieldId = 2, .children = {}});
+      dwio::common::FieldId{.fieldId = 2, .children = {}});
   ::facebook::velox::connector::ColumnHandleMap fileAssignments;
   fileAssignments["c0"] = std::make_shared<IcebergColumnHandle>(
       "c0",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      dwio::common::ParquetFieldId{.fieldId = 1, .children = {}});
+      dwio::common::FieldId{.fieldId = 1, .children = {}});
   auto fullAssignments = fileAssignments;
   fullAssignments["country"] = countryHandle;
 
@@ -2002,15 +2002,29 @@ TEST_F(CudfIcebergReadTest, subSplitAllInjectedProjection) {
                   .endTableScan()
                   .planNode();
 
+  // The rows come from the footer, so no row group is tested against its
+  // statistics and each of the file's two counts as processed, in the split
+  // that holds its first byte.
+  const auto expectFooterStrides = [&](const std::shared_ptr<Task>& task) {
+    const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+    ASSERT_TRUE(stats.hasCustomStat("processedStrides"));
+    EXPECT_EQ(stats.customSum("processedStrides"), 2);
+    EXPECT_FALSE(stats.hasCustomStat("skippedStrides"));
+    EXPECT_FALSE(stats.hasCustomStat(
+        cudf_velox::connector::hive::CudfHiveDataSource::
+            kCudfStatsTestedStrides));
+  };
+
   // Without deletes.
   auto expected = makeRowVector(
       {"country"}, {makeFlatVector<std::string>(10'001, [](vector_size_t) {
         return "US";
       })});
-  AssertQueryBuilder(plan)
-      .splits(makeIcebergSplits(
-          dataFile->getPath(), {}, partitionKeys, /*splitCount=*/2))
-      .assertResults({expected});
+  expectFooterStrides(
+      AssertQueryBuilder(plan)
+          .splits(makeIcebergSplits(
+              dataFile->getPath(), {}, partitionKeys, /*splitCount=*/2))
+          .assertResults({expected}));
 
   // With positional deletes.
   auto deleteFilePath = TempFilePath::create();
@@ -2036,13 +2050,13 @@ TEST_F(CudfIcebergReadTest, subSplitAllInjectedProjection) {
   auto expectedWithDeletes = makeRowVector(
       {"country"},
       {makeFlatVector<std::string>(9'999, [](vector_size_t) { return "US"; })});
-  AssertQueryBuilder(plan)
-      .splits(makeIcebergSplits(
-          dataFile->getPath(),
-          {deleteFile},
-          partitionKeys,
-          /*splitCount=*/2))
-      .assertResults({expectedWithDeletes});
+  expectFooterStrides(AssertQueryBuilder(plan)
+                          .splits(makeIcebergSplits(
+                              dataFile->getPath(),
+                              {deleteFile},
+                              partitionKeys,
+                              /*splitCount=*/2))
+                          .assertResults({expectedWithDeletes}));
 }
 
 /// A remaining filter on an unprojected column (`c1`) adds `c1` to the
@@ -2597,9 +2611,23 @@ TEST_F(CudfIcebergReadTest, subfieldFilterWithPositionalDeletes) {
 
   auto expected = makeRowVector({makeFlatVector<int64_t>({40})});
 
-  AssertQueryBuilder(plan)
-      .splits(makeIcebergSplits(dataFile->getPath(), {deleteFile}))
-      .assertResults({expected});
+  const auto task =
+      AssertQueryBuilder(plan)
+          .splits(makeIcebergSplits(dataFile->getPath(), {deleteFile}))
+          .assertResults({expected});
+
+  // Iceberg splits are not given the host row-group test
+  // (velox-foundation/velox#20173), which is on by default and decides this
+  // filter on a Hive scan: cuDF's statistics pass tests the row group.
+  const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  ASSERT_TRUE(stats.hasCustomStat(
+      cudf_velox::connector::hive::CudfHiveDataSource::
+          kCudfStatsTestedStrides));
+  EXPECT_EQ(
+      stats.customSum(
+          cudf_velox::connector::hive::CudfHiveDataSource::
+              kCudfStatsTestedStrides),
+      1);
 }
 
 TEST_F(CudfIcebergReadTest, singleBaseFileSinglePositionalDeleteFile) {

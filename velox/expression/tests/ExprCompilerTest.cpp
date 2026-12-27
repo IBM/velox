@@ -16,6 +16,7 @@
 #include "gtest/gtest.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/VectorFunctionListener.h"
@@ -354,6 +355,71 @@ TEST_F(ExprCompilerTest, constantFromFlatVector) {
 
   auto exprSet = compile(expression);
   ASSERT_EQ("137:BIGINT", compile(expression)->toString());
+}
+
+TEST_F(ExprCompilerTest, complexConstantSlice) {
+  // Returns the value of the ConstantExpr compiled from plan constant 'value'.
+  auto compiledValue = [&](const VectorPtr& value) {
+    ExprSet exprSet(
+        std::vector<core::TypedExprPtr>{
+            std::make_shared<core::ConstantTypedExpr>(value)},
+        execCtx_.get());
+    return std::dynamic_pointer_cast<ConstantExpr>(exprSet.expr(0))->value();
+  };
+
+  const auto array = makeArrayVector<int64_t>({{1, 2}, {3, 4, 5}});
+  const auto dictionaryArray = makeArrayVector(
+      {0},
+      wrapInDictionary(
+          makeIndices({2, 0, 1}), makeFlatVector<int32_t>({1, 2, 3})));
+  const auto map =
+      makeMapVectorFromJson<int64_t, int64_t>({"{1:10}", "{2:20, 3:30}"});
+  const auto flatMap =
+      makeFlatMapVectorFromJson<int64_t, int64_t>({"{2:99, 7:70}"});
+  // Strings longer than 12 bytes are not inlined.
+  const auto rowWithStrings = makeRowVector(
+      {makeFlatVector<std::string>({"inlined", "a string that is not inlined"}),
+       makeFlatVector<int64_t>({1, 2})});
+  // Nulls at index 1 of the base vector and in nested values.
+  const auto nullableArray =
+      makeArrayVectorFromJson<int64_t>({"[1]", "null", "[2, null, 3]"});
+  const auto nestedNulls = makeRowVector(
+      {makeNullableFlatVector<int64_t>({1, std::nullopt}),
+       makeNestedArrayVectorFromJson<int64_t>(
+           {"[[1]]", "[[1, null], null, []]"})},
+      [](auto row) { return row == 0; });
+  // wrapInConstant() would replace the null row with a new one-row vector.
+  const VectorPtr nullRow = std::make_shared<ConstantVector<ComplexType>>(
+      pool(), 1, 1, nullableArray);
+
+  // Each ExprSet wraps its own base vector, with the encoding and values of
+  // the plan's base vector.
+  for (const auto& value :
+       {BaseVector::wrapInConstant(1, 1, array),
+        BaseVector::wrapInConstant(1, 0, dictionaryArray),
+        BaseVector::wrapInConstant(1, 1, map),
+        BaseVector::wrapInConstant(1, 0, flatMap),
+        BaseVector::createNullConstant(ARRAY(BIGINT()), 1, pool()),
+        BaseVector::wrapInConstant(1, 1, rowWithStrings),
+        nullRow,
+        BaseVector::wrapInConstant(1, 2, nullableArray),
+        BaseVector::wrapInConstant(1, 1, nestedNulls)}) {
+    SCOPED_TRACE(value->toString(0));
+    const auto first = compiledValue(value);
+    const auto second = compiledValue(value);
+    ASSERT_NE(first->valueVector().get(), value->valueVector().get());
+    ASSERT_NE(first->valueVector().get(), second->valueVector().get());
+    ASSERT_EQ(
+        first->valueVector()->encoding(), value->valueVector()->encoding());
+    velox::test::assertEqualVectors(value, first);
+    velox::test::assertEqualVectors(value, second);
+  }
+
+  // A non-null constant shares the data of the plan's base vector.
+  const auto value = BaseVector::wrapInConstant(1, 1, array);
+  ASSERT_EQ(
+      compiledValue(value)->valueVector()->as<ArrayVector>()->elements().get(),
+      array->elements().get());
 }
 
 TEST_F(ExprCompilerTest, customTypeConstant) {

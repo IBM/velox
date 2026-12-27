@@ -126,4 +126,20 @@ void StripeBinding::keepGriddizeBuffers(std::vector<WaveBufferPtr> buffers) {
       std::make_move_iterator(buffers.end()));
 }
 
+void checkScalarType(
+    const Type& requestedType,
+    const Type& fileType,
+    const common::ScanSpec& scanSpec) {
+  if (requestedType.equivalent(fileType) ||
+      ((requestedType.isVarchar() || requestedType.isVarbinary()) &&
+       (fileType.isVarchar() || fileType.isVarbinary()))) {
+    return;
+  }
+  VELOX_NYI(
+      "Reading a column as a type other than its type in the file is not supported in the Wave reader: {} {}, file type {}",
+      scanSpec.fieldName(),
+      requestedType.toString(),
+      fileType.toString());
+}
+
 } // namespace facebook::velox::wave

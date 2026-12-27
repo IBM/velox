@@ -383,7 +383,9 @@ PlanBuilder::TableScanBuilder::buildConnectorTableHandle(
       filterColumnHandles_,
       sampleRate_,
       /*dbName=*/"",
-      dataColumnFieldIds_);
+      dataColumnFieldIds_,
+      /*bucketProperty=*/nullptr,
+      requiredSubfieldsComplete_);
 }
 
 core::PlanNodePtr PlanBuilder::TableWriterBuilder::build(core::PlanNodeId id) {

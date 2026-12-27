@@ -17,8 +17,9 @@
 
 // The golden digests of the options-off fixture files (OptionsOffFixtures.h):
 // fileDigest() of each file as written by the writer before the typed-lanes
-// options existed. The digests and the tests that compare with them are
-// internal-only (fb/OptionsOffFbTest.cpp). The files carry no writer metadata
+// options existed, updated for deliberate changes to the stored bytes. The
+// digests and the tests that compare with them are internal-only
+// (fb/OptionsOffFbTest.cpp). The files carry no writer metadata
 // (fixtureOptions() leaves WriterOptions::metadata empty), so the digests don't
 // depend on the host. They do depend on the build: a digest covers the whole
 // file, whose bytes depend on library versions as well as on the writer.

@@ -17,6 +17,7 @@
 #include <boost/multiprecision/cpp_dec_float.hpp>
 #include <cmath>
 #include <variant>
+#include "velox/common/base/VeloxException.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/prestosql/tests/CastBaseTest.h"
@@ -833,6 +834,43 @@ TEST_F(SparkCastExprTest, realDoubleToTimestamp) {
           Timestamp(0, 0),
       }));
 
+  // Spark multiplies DOUBLE seconds by 1'000'000 in DOUBLE precision and then
+  // truncates. The magnitude of each exact product is just below a whole number
+  // of microseconds, and the DOUBLE product rounds to that number.
+  testAllModes(
+      makeFlatVector<double>({
+          2.675,
+          1.15,
+          -35.855,
+          123'456'789.123,
+          3.14159,
+      }),
+      makeFlatVector<Timestamp>({
+          Timestamp(2, 675'000'000),
+          Timestamp(1, 150'000'000),
+          Timestamp(-36, 145'000'000),
+          Timestamp(123'456'789, 123'000'000),
+          Timestamp(3, 141'590'000),
+      }));
+
+  // This is the largest DOUBLE whose DOUBLE product is below 2^63. That
+  // product, 2^63 - 2048, is 322.5 microseconds more than the exact product.
+  testAllModes(
+      makeFlatVector<double>({9'223'372'036'854.7734375}),
+      makeFlatVector<Timestamp>({Timestamp(9'223'372'036'854, 773'760'000)}));
+
+  // The DOUBLE products of these values are 2^63 and -2^63. Spark returns the
+  // max and min timestamps for them in every mode.
+  testAllModes(
+      makeFlatVector<double>({
+          9'223'372'036'854.775390625,
+          -9'223'372'036'854.775390625,
+      }),
+      makeFlatVector<Timestamp>({
+          Timestamp(9'223'372'036'854, 775'807'000),
+          Timestamp(-9'223'372'036'855, 224'192'000),
+      }));
+
   // Legacy casts saturate on overflow.
   testAllModes(
       makeFlatVector<float>({std::numeric_limits<float>::max()}),
@@ -1538,6 +1576,31 @@ TEST_F(SparkCastExprTest, stringToIntegral) {
          .ansi = "Cannot cast VARCHAR '2147483648' to INTEGER",
          .tryCast = expected});
   }
+
+  {
+    SCOPED_TRACE("Legacy overflow returns null without throwing");
+    setAnsiSupport(false);
+    const auto input = makeFlatVector<std::string>({
+        "2147483648",
+        "-2147483649",
+        "3000000000",
+        "-3000000000",
+        "2147483647.9",
+        "-2147483648.9",
+    });
+    const auto expected = makeNullableFlatVector<int32_t>({
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::min(),
+    });
+    const auto throwsBefore = threadNumVeloxThrow();
+    const auto result = evaluateCast("cast", INTEGER(), input);
+    EXPECT_EQ(throwsBefore, threadNumVeloxThrow());
+    assertEqualVectors(expected, result);
+  }
 }
 
 TEST_F(SparkCastExprTest, stringToRealDouble) {
@@ -1920,6 +1983,12 @@ TEST_F(SparkCastExprTest, stringToTimestamp) {
            "2015-03-18 UTC",
            "2015-03-18  12:00:00",
            "2015-03-18 x",
+           // A year has at most 6 digits, leading zeros included.
+           "4674534",
+           // Exceeds the range of a 32-bit integer.
+           "2200000000",
+           "0002020",
+           "0002020-01-01",
        }) {
     SCOPED_TRACE(value);
     testInvalid(
@@ -1940,6 +2009,41 @@ TEST_F(SparkCastExprTest, stringToTimestamp) {
            Timestamp(0, 0),
            Timestamp(59, 0),
            Timestamp(-8 * 3'600, 0)}));
+
+  // After the time zone is applied, a timestamp must fit in 64-bit
+  // microseconds since the epoch.
+  setTimezone("America/Los_Angeles");
+  testAllModes(
+      makeFlatVector<std::string>({
+          "294247",
+          "-290307",
+          "+002020-01-01 10:00:00",
+          "294247-01-09 20:00:54.775807",
+          "-290308-12-21 12:06:07.224192",
+      }),
+      makeFlatVector<Timestamp>({
+          Timestamp(9'223'371'273'600, 0),
+          Timestamp(-9'223'371'130'022, 0),
+          Timestamp(1'577'901'600, 0),
+          Timestamp(9'223'372'036'854, 775'807'000),
+          Timestamp(-9'223'372'036'855, 224'192'000),
+      }));
+  for (const auto* value : {
+           "294248",
+           "-290308",
+           "294247-01-09 20:00:54.775808",
+           "-290308-12-21 12:06:07.224191",
+           // The time zone in the string replaces the session time zone.
+           "294247-01-10 04:00:54.775808Z",
+       }) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<std::string>({value}),
+        TIMESTAMP(),
+        fmt::format(
+            "The value cannot be cast to TIMESTAMP due to an overflow: \"{}\"",
+            value));
+  }
 }
 
 TEST_F(SparkCastExprTest, stringToTimestampUtc) {
@@ -2003,6 +2107,32 @@ TEST_F(SparkCastExprTest, stringToTimestampUtc) {
       makeFlatVector<std::string>({"INVALID"}),
       TIMESTAMP_UTC(),
       "Unable to parse timestamp value");
+
+  // A year has 4 to 6 digits, and the timestamp must fit in 64-bit
+  // microseconds since the epoch.
+  testInvalid(
+      makeFlatVector<std::string>({"4674534"}),
+      TIMESTAMP_UTC(),
+      "Unable to parse timestamp value");
+  testAllModes(
+      makeFlatVector<std::string>(
+          {"294247-01-10 04:00:54.775807", "-290308-12-21 19:59:05.224192"}),
+      makeFlatVector<Timestamp>(
+          {
+              Timestamp(9'223'372'036'854, 775'807'000),
+              Timestamp(-9'223'372'036'855, 224'192'000),
+          },
+          TIMESTAMP_UTC()));
+  for (const auto* value :
+       {"294247-01-10 04:00:54.775808", "-290308-12-21 19:59:05.224191"}) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<std::string>({value}),
+        TIMESTAMP_UTC(),
+        fmt::format(
+            "The value cannot be cast to TIMESTAMP due to an overflow: \"{}\"",
+            value));
+  }
 }
 
 TEST_F(SparkCastExprTest, stringToDate) {
@@ -2050,6 +2180,11 @@ TEST_F(SparkCastExprTest, stringToDate) {
           {3'789'391, 16'436, 16'495, 16'512, 16'512, 16'512, 16'512, 16'512},
           DATE()));
 
+  // A 7-digit year, leading zeros included, is valid.
+  testAllModes(
+      makeFlatVector<std::string>({"0002020-01-01"}),
+      makeFlatVector<int32_t>({18'262}, DATE()));
+
   for (const auto* value : {
            "2012-Oct-23", // Invalid format.
            "2015-03-18X",
@@ -2063,6 +2198,11 @@ TEST_F(SparkCastExprTest, stringToDate) {
            "-11-1-1",
            "-111-1-1",
            "- 1111-1-1",
+           // A year has at most 7 digits, leading zeros included.
+           "00002020",
+           "00002020-01-01",
+           // Exceeds the range of a 32-bit integer.
+           "2200000000",
        }) {
     SCOPED_TRACE(value);
     testInvalid(

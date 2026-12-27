@@ -33,9 +33,7 @@ EnforceDistinct::EnforceDistinct(
       errorMessage_{planNode->errorMessage()} {
   const auto& inputType = planNode->sources()[0]->outputType();
 
-  for (auto i = 0; i < inputType->size(); ++i) {
-    identityProjections_.emplace_back(i, i);
-  }
+  identityProjections_ = IdentityProjection::passThrough(inputType->size());
 
   groupingSet_ = GroupingSet::createForDistinct(
       inputType,

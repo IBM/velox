@@ -60,7 +60,7 @@ OrderBy::OrderBy(
     sortCompareFlags.push_back(
         fromSortOrderToCompareFlags(orderByNode->sortingOrders()[i]));
   }
-  sortBuffer_ = std::make_unique<SortBuffer>(
+  sorter_ = std::make_unique<ExternalSorter>(
       outputType_,
       sortColumnIndices,
       sortCompareFlags,
@@ -73,7 +73,7 @@ OrderBy::OrderBy(
 
 void OrderBy::addInput(RowVectorPtr input) {
   loadLazyReclaimable(input);
-  sortBuffer_->addInput(input);
+  sorter_->addInput(input);
 }
 
 void OrderBy::reclaim(
@@ -83,14 +83,14 @@ void OrderBy::reclaim(
   VELOX_CHECK(!nonReclaimableSection_);
 
   // The memory pool outlives the operator, so an arbitration reclaim can
-  // arrive after close() has reset 'sortBuffer_'.
-  if (sortBuffer_ == nullptr) {
+  // arrive after close() has reset 'sorter_'.
+  if (sorter_ == nullptr) {
     return;
   }
 
   // TODO: support fine-grain disk spilling based on 'targetBytes' after
   // having row container memory compaction support later.
-  sortBuffer_->spill();
+  sorter_->spill();
 
   // Release the minimum reserved memory.
   pool()->release();
@@ -98,8 +98,8 @@ void OrderBy::reclaim(
 
 void OrderBy::noMoreInput() {
   Operator::noMoreInput();
-  sortBuffer_->noMoreInput(operatorCtx_->task()->getCancellationToken());
-  maxOutputRows_ = outputBatchRows(sortBuffer_->estimateOutputRowSize());
+  sorter_->noMoreInput(operatorCtx_->task()->getCancellationToken());
+  maxOutputRows_ = outputBatchRows(sorter_->estimateOutputRowSize());
 }
 
 RowVectorPtr OrderBy::getOutput() {
@@ -107,13 +107,13 @@ RowVectorPtr OrderBy::getOutput() {
     return nullptr;
   }
 
-  RowVectorPtr output = sortBuffer_->getOutput(maxOutputRows_);
+  RowVectorPtr output = sorter_->getOutput(maxOutputRows_);
   finished_ = (output == nullptr);
   return output;
 }
 
 void OrderBy::close() {
   Operator::close();
-  sortBuffer_.reset();
+  sorter_.reset();
 }
 } // namespace facebook::velox::exec

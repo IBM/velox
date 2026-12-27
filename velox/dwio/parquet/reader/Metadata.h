@@ -16,11 +16,25 @@
 
 #pragma once
 
+#include <optional>
+#include <utility>
+
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/compression/Compression.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 
 namespace facebook::velox::parquet {
+
+/// Returns the statistics of a column chunk or page of 'numRows' rows of
+/// 'type' from 'stats', e.g. the min, max and null count of a page in the
+/// column index.
+std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
+    const thrift::Statistics& stats,
+    const velox::Type& type,
+    uint64_t numRows,
+    thrift::Type physicalType,
+    std::optional<thrift::ConvertedType> convertedType,
+    const std::optional<thrift::LogicalType>& logicalType);
 
 /// ColumnChunkMetaDataPtr is a proxy around pointer to thrift::ColumnChunk.
 class ColumnChunkMetaDataPtr {
@@ -45,6 +59,12 @@ class ColumnChunkMetaDataPtr {
   /// Check the presence of the offset index (per-page byte offsets and row
   /// ranges) for this column chunk.
   bool hasOffsetIndex() const;
+
+  /// Returns the file offset and byte length of the column index, if any.
+  std::optional<std::pair<int64_t, int32_t>> columnIndexRange() const;
+
+  /// Returns the file offset and byte length of the offset index, if any.
+  std::optional<std::pair<int64_t, int32_t>> offsetIndexRange() const;
 
   /// Check the presence of the index page offset in ColumnChunk metadata.
   bool hasIndexPage() const;

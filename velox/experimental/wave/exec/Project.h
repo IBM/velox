@@ -56,6 +56,8 @@ class Project : public WaveOperator {
 
   std::vector<AdvanceResult> canAdvance(WaveStream& Stream) override;
 
+  std::vector<AdvanceResult> finish(WaveStream& stream) override;
+
   bool needsRetry(WaveStream& stream) const override;
 
   void schedule(WaveStream& stream, int32_t maxRows = 0) override;

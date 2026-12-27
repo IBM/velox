@@ -1,0 +1,209 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "s",
+    "type" : "struct<x:bigint,y:int,z2:string>",
+    "paimonType" : "ROW<`x` BIGINT, `y` INT, `z2` STRING>",
+    "fieldId" : {
+      "id" : 1,
+      "children" : [ {
+        "id" : 2
+      }, {
+        "id" : 12
+      }, {
+        "id" : 3
+      } ]
+    }
+  }, {
+    "name" : "a",
+    "type" : "array<struct<q:int,p:int>>",
+    "paimonType" : "ARRAY<ROW<`q` INT, `p` INT>>",
+    "fieldId" : {
+      "id" : 4,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 13
+        }, {
+          "id" : 5
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "m",
+    "type" : "map<string,struct<w:int,u:int,v:int>>",
+    "paimonType" : "MAP<STRING, ROW<`w` INT, `u` INT, `v` INT>>",
+    "fieldId" : {
+      "id" : 7,
+      "children" : [ {
+        "id" : -1
+      }, {
+        "id" : -1,
+        "children" : [ {
+          "id" : 14
+        }, {
+          "id" : 8
+        }, {
+          "id" : 9
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "t",
+    "type" : "struct<k2:int>",
+    "paimonType" : "ROW<`k2` INT>",
+    "fieldId" : {
+      "id" : 10,
+      "children" : [ {
+        "id" : 15
+      } ]
+    }
+  } ],
+  "primaryKeys" : [ ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "-1",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:int,z:string>",
+      "paimonType" : "ROW<`x` INT, `z` STRING>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<struct<p:int,q:int>>",
+      "paimonType" : "ARRAY<ROW<`p` INT, `q` INT>>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : -1,
+          "children" : [ {
+            "id" : 5
+          }, {
+            "id" : 6
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "m",
+      "type" : "map<string,struct<U:int,v:int>>",
+      "paimonType" : "MAP<STRING, ROW<`U` INT, `v` INT>>",
+      "fieldId" : {
+        "id" : 7,
+        "children" : [ {
+          "id" : -1
+        }, {
+          "id" : -1,
+          "children" : [ {
+            "id" : 8
+          }, {
+            "id" : 9
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "t",
+      "type" : "struct<k:int>",
+      "paimonType" : "ROW<`k` INT>",
+      "fieldId" : {
+        "id" : 10,
+        "children" : [ {
+          "id" : 11
+        } ]
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:bigint,y:int,z2:string>",
+      "paimonType" : "ROW<`x` BIGINT, `y` INT, `z2` STRING>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 12
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<struct<q:int,p:int>>",
+      "paimonType" : "ARRAY<ROW<`q` INT, `p` INT>>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : -1,
+          "children" : [ {
+            "id" : 13
+          }, {
+            "id" : 5
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "m",
+      "type" : "map<string,struct<w:int,u:int,v:int>>",
+      "paimonType" : "MAP<STRING, ROW<`w` INT, `u` INT, `v` INT>>",
+      "fieldId" : {
+        "id" : 7,
+        "children" : [ {
+          "id" : -1
+        }, {
+          "id" : -1,
+          "children" : [ {
+            "id" : 14
+          }, {
+            "id" : 8
+          }, {
+            "id" : 9
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "t",
+      "type" : "struct<k2:int>",
+      "paimonType" : "ROW<`k2` INT>",
+      "fieldId" : {
+        "id" : 10,
+        "children" : [ {
+          "id" : 15
+        } ]
+      }
+    } ]
+  } ]
+}

@@ -459,11 +459,8 @@ class GroupingSet {
   // The row with the current merge state, allocated from 'mergeRow_'.
   char* mergeState_ = nullptr;
 
-  // Intermediate vector for passing arguments to aggregate in merging spill.
-  std::vector<VectorPtr> mergeArgs_;
-
-  // Indicates the element in mergeArgs_[0] that corresponds to the accumulator
-  // to merge.
+  // Indicates the element in the merge argument vector that corresponds to the
+  // accumulator to merge.
   SelectivityVector mergeSelection_;
 
   // True if partial aggregation has been given up as non-productive.

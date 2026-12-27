@@ -19,6 +19,8 @@
 #include <folly/container/F14Set.h>
 #include <algorithm>
 
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
+
 namespace facebook::velox::connector::paimon {
 
 // static
@@ -180,7 +182,7 @@ void PaimonPartialUpdateMergeFunction::write(
     if (value.vector == nullptr) {
       column.setNull(row, true);
     } else {
-      column.copy(value.vector, row, value.row, 1);
+      aggregate::writeValue(*value.vector, value.row, row, column);
     }
   }
 }

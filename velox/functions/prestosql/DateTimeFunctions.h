@@ -186,11 +186,20 @@ struct DateFormatFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
-      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<TimestampWithTimezone>* timestamp,
       const arg_type<Varchar>* formatString) {
+    initialize(inputTypes, config, timestamp, formatString, /*zone=*/nullptr);
     this->initializeTimeZoneSupport(config);
+  }
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& /*config*/,
+      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<Varchar>* formatString,
+      const arg_type<Varchar>* /*zone*/) {
     if (formatString != nullptr) {
       setFormatter(*formatString);
       isConstFormat_ = true;
@@ -204,11 +213,7 @@ struct DateFormatFunction : public TimestampWithTimezoneSupport<T> {
     if (!isConstFormat_) {
       setFormatter(formatString);
     }
-
-    result.reserve(maxResultSize_);
-    const auto resultSize = mysqlDateTime_->format(
-        timestamp, sessionTimeZone_, maxResultSize_, result.data());
-    result.resize(resultSize);
+    format(timestamp, sessionTimeZone_, result);
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -219,7 +224,25 @@ struct DateFormatFunction : public TimestampWithTimezoneSupport<T> {
     call(result, timestamp, formatString);
   }
 
+  FOLLY_ALWAYS_INLINE void call(
+      out_type<Varchar>& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& formatString,
+      const arg_type<Varchar>& zone) {
+    call(result, this->toTimestamp(timestampWithTimezone, zone), formatString);
+  }
+
  private:
+  void format(
+      const Timestamp& timestamp,
+      const tz::TimeZone* timeZone,
+      out_type<Varchar>& result) const {
+    result.reserve(maxResultSize_);
+    const auto resultSize = mysqlDateTime_->format(
+        timestamp, timeZone, maxResultSize_, result.data());
+    result.resize(resultSize);
+  }
+
   FOLLY_ALWAYS_INLINE void setFormatter(const arg_type<Varchar> formatString) {
     mysqlDateTime_ =
         buildMysqlDateTimeFormatter(
@@ -372,15 +395,12 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
-      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<TimestampWithTimezone>* timestamp,
       const arg_type<Varchar>* formatString) {
+    initialize(inputTypes, config, timestamp, formatString, /*zone=*/nullptr);
     this->initializeTimeZoneSupport(config);
-    if (formatString != nullptr) {
-      setFormatter(*formatString);
-      isConstFormat_ = true;
-    }
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -388,12 +408,32 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
       const arg_type<TimestampWithTimezone>& timestampWithTimezone,
       const arg_type<Varchar>& formatString) {
     ensureFormatter(formatString);
+    formatInZone(
+        *timestampWithTimezone,
+        this->renderZone(timestampWithTimezone),
+        result);
+  }
 
-    const auto timestamp = unpackTimestampUtc(*timestampWithTimezone);
-    const auto* timezonePtr = this->renderZone(timestampWithTimezone);
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& /*config*/,
+      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<Varchar>* formatString,
+      const arg_type<Varchar>* /*zone*/) {
+    if (formatString != nullptr) {
+      setFormatter(*formatString);
+      isConstFormat_ = true;
+    }
+  }
 
-    const auto maxResultSize = jodaDateTime_->maxResultSize(timezonePtr);
-    format(timestamp, timezonePtr, maxResultSize, result);
+  /// Zone fields in 'formatString' render 'zone'.
+  FOLLY_ALWAYS_INLINE void call(
+      out_type<Varchar>& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& formatString,
+      const arg_type<Varchar>& zone) {
+    ensureFormatter(formatString);
+    formatInZone(*timestampWithTimezone, this->renderZone(zone), result);
   }
 
  private:
@@ -405,12 +445,13 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void setFormatter(const arg_type<Varchar>& formatString) {
-    buildJodaDateTimeFormatter(
-        std::string_view(formatString.data(), formatString.size()))
-        .thenOrThrow([this](auto formatter) {
-          jodaDateTime_ = formatter;
-          maxResultSize_ = jodaDateTime_->maxResultSize(sessionTimeZone_);
-        });
+    jodaDateTime_ =
+        buildJodaDateTimeFormatter(
+            std::string_view(formatString.data(), formatString.size()))
+            .thenOrThrow(std::identity{}, [&](const Status& status) {
+              VELOX_USER_FAIL("{}", status.message());
+            });
+    maxResultSize_ = jodaDateTime_->maxResultSize(sessionTimeZone_);
   }
 
   void format(
@@ -422,6 +463,18 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
     const auto resultSize = jodaDateTime_->format(
         timestamp, timeZone, maxResultSize, result.data());
     result.resize(resultSize);
+  }
+
+  // Formats the instant of 'timestampWithTimezone' as read in 'timeZone'.
+  void formatInZone(
+      int64_t timestampWithTimezone,
+      const tz::TimeZone* timeZone,
+      out_type<Varchar>& result) const {
+    format(
+        unpackTimestampUtc(timestampWithTimezone),
+        timeZone,
+        jodaDateTime_->maxResultSize(timeZone),
+        result);
   }
 
   const tz::TimeZone* sessionTimeZone_ = nullptr;
@@ -592,6 +645,16 @@ struct ToISO8601Function : public TimestampWithTimezoneSupport<T> {
     const auto* timeZone = this->renderZone(timestampWithTimezone);
 
     toIso8601(timestamp, timeZone, result);
+  }
+
+  FOLLY_ALWAYS_INLINE void call(
+      out_type<Varchar>& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& zone) {
+    toIso8601(
+        unpackTimestampUtc(*timestampWithTimezone),
+        this->renderZone(zone),
+        result);
   }
 
  private:
@@ -783,17 +846,18 @@ struct CurrentTimeFunction {
     const tz::TimeZone* timeZone = getTimeZoneFromConfig(config);
     VELOX_USER_CHECK_NOT_NULL(timeZone, "Timezone cannot be null");
 
-    auto sessionStartTimeMs = config.sessionStartTimeMs();
+    const std::chrono::milliseconds sessionStart{config.sessionStartTimeMs()};
+    const auto currentOffset = timeZone->utcOffset(
+        std::chrono::floor<std::chrono::seconds>(sessionStart));
 
-    auto localMillis =
-        timeZone->to_local(std::chrono::milliseconds{sessionStartTimeMs});
+    const auto localMillis = sessionStart + currentOffset;
     auto localMillisSinceMidnight =
         localMillis - std::chrono::floor<std::chrono::days>(localMillis);
 
-    auto currentOffset = localMillis.count() - sessionStartTimeMs;
     // Safe since timezone offsets are bounded [-840, 840] minutes
-    auto currentOffsetMinutes =
-        static_cast<int16_t>(currentOffset / (60 * 1000));
+    auto currentOffsetMinutes = static_cast<int16_t>(
+        std::chrono::duration_cast<std::chrono::minutes>(currentOffset)
+            .count());
 
     auto encodedOffset = util::biasEncode(currentOffsetMinutes);
     currentTime_ = util::pack(localMillisSinceMidnight.count(), encodedOffset);

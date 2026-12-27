@@ -3501,6 +3501,206 @@ TEST_F(VectorTest, rowCopyRangesWithGap) {
   test::assertEqualVectors(expected, target);
 }
 
+TEST_F(VectorTest, rowCopyOneRowAllocatesNothing) {
+  constexpr vector_size_t kSize{100'000};
+  auto target = makeRowVector(
+      {makeFlatVector<int64_t>(kSize, [](auto row) { return row; })});
+  auto source = makeRowVector({makeFlatVector<int64_t>({-1, -2})});
+
+  // Copying one row to the end of a large target must not allocate buffers
+  // in proportion to the target's size.
+  const auto numAllocs = pool()->stats().numAllocs;
+  target->copy(source.get(), kSize - 1, 1, 1);
+  EXPECT_EQ(pool()->stats().numAllocs, numAllocs);
+
+  auto expected = makeRowVector({makeFlatVector<int64_t>(
+      kSize, [](auto row) { return row == kSize - 1 ? -2 : row; })});
+  test::assertEqualVectors(expected, target);
+}
+
+TEST_F(VectorTest, rowCopyNullChild) {
+  const auto type = ROW({"a", "b"}, BIGINT());
+  auto source = std::make_shared<RowVector>(
+      pool(),
+      type,
+      nullptr,
+      2,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({3, 4}), nullptr});
+
+  {
+    auto target = makeRowVector(
+        {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({1, 2})});
+    target->copy(source.get(), 0, 1, 1);
+    test::assertEqualVectors(
+        makeFlatVector<int64_t>({4, 2}), target->childAt(0));
+    EXPECT_EQ(target->childAt(1), nullptr);
+  }
+
+  {
+    auto target = makeRowVector(
+        {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({1, 2})});
+    const BaseVector::CopyRange range{
+        .sourceIndex = 1, .targetIndex = 0, .count = 1};
+    target->copyRanges(source.get(), folly::Range(&range, 1));
+    test::assertEqualVectors(
+        makeFlatVector<int64_t>({4, 2}), target->childAt(0));
+    EXPECT_EQ(target->childAt(1), nullptr);
+  }
+}
+
+TEST_F(VectorTest, rowCopyNullChildAllocatesNothing) {
+  constexpr vector_size_t kSize{100'000};
+  const auto type = ROW({"a", "b"}, BIGINT());
+  auto source = std::make_shared<RowVector>(
+      pool(),
+      type,
+      nullptr,
+      2,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({-1, -2}), nullptr});
+  auto target = makeRowVector(
+      {makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(kSize, [](auto row) { return row; })});
+
+  // The first copy drops the child that the source lacks. Later copies must
+  // not make a target-sized child only to drop it again.
+  target->copy(source.get(), kSize - 2, 0, 1);
+  EXPECT_EQ(target->childAt(1), nullptr);
+  const auto numAllocs = pool()->stats().numAllocs;
+  target->copy(source.get(), kSize - 1, 1, 1);
+  EXPECT_EQ(pool()->stats().numAllocs, numAllocs);
+  EXPECT_EQ(target->childAt(1), nullptr);
+
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>(
+          kSize,
+          [](auto row) {
+            return row == kSize - 2 ? -1 : (row == kSize - 1 ? -2 : row);
+          }),
+      target->childAt(0));
+}
+
+TEST_F(VectorTest, rowCopyOneRowFromEncodedSourceAllocatesNothing) {
+  constexpr vector_size_t kSize{100'000};
+  auto base = makeRowVector(
+      {makeFlatVector<int64_t>(kSize, [](auto row) { return row; })});
+  base->setNull(0, true);
+  auto indices = makeIndicesInReverse(kSize);
+  struct TestParam {
+    std::string name;
+    VectorPtr source;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  std::vector<TestParam> testSettings = {
+      {"dictionaryOverNulls", wrapInDictionary(indices, kSize, base)},
+      {"twoDictionaries",
+       wrapInDictionary(
+           indices, kSize, wrapInDictionary(indices, kSize, base))},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto target = makeRowVector({makeFlatVector<int64_t>({1, 2})});
+    target->setNull(0, true);
+
+    // Copying one row of a large source must not allocate buffers in
+    // proportion to the source's size.
+    const auto numAllocs = pool()->stats().numAllocs;
+    const BaseVector::CopyRange range{
+        .sourceIndex = 10, .targetIndex = 1, .count = 1};
+    target->copyRanges(testData.source.get(), folly::Range(&range, 1));
+    EXPECT_EQ(pool()->stats().numAllocs, numAllocs);
+    EXPECT_TRUE(target->equalValueAt(testData.source.get(), 1, 10));
+  }
+}
+
+TEST_F(VectorTest, rowCopyRangesEncodedSources) {
+  constexpr vector_size_t kSize{8};
+  auto makeBase = [&](vector_size_t size) {
+    return makeRowVector(
+        {makeFlatVector<int64_t>(
+             size, [](auto row) { return row; }, nullEvery(3)),
+         makeFlatVector<std::string>(
+             size, [](auto row) { return std::string(20, 'a' + row); }),
+         makeFlatVector<bool>(
+             size, [](auto row) { return row % 2 == 0; }, nullEvery(4)),
+         makeArrayVector<int32_t>(
+             size,
+             [](auto row) { return row % 3; },
+             [](auto row) { return row; }),
+         makeRowVector({makeFlatVector<int32_t>(
+             size, [](auto row) { return row * 10; })})});
+  };
+  auto base = makeBase(kSize);
+  auto nullableBase = makeBase(kSize);
+  nullableBase->setNull(1, true);
+  nullableBase->setNull(6, true);
+
+  // A source whose children are shorter than the parent, which is null at the
+  // rows past the children.
+  auto shortChildren = makeBase(kSize - 2)->children();
+  auto shortSource = std::make_shared<RowVector>(
+      pool(),
+      base->type(),
+      makeNulls(kSize, [](auto row) { return row >= kSize - 2; }),
+      kSize,
+      shortChildren);
+
+  auto shuffle = makeIndices(kSize, [](auto row) { return (row * 3) % kSize; });
+  struct TestParam {
+    std::string name;
+    VectorPtr source;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  std::vector<TestParam> testSettings = {
+      {"flat", base},
+      {"flatWithNulls", nullableBase},
+      {"shortChildren", shortSource},
+      {"dictionary", wrapInDictionary(shuffle, kSize, base)},
+      {"dictionaryWithNulls",
+       BaseVector::wrapInDictionary(
+           makeNulls(kSize, nullEvery(4)), shuffle, kSize, base)},
+      {"dictionaryOverNulls", wrapInDictionary(shuffle, kSize, nullableBase)},
+      {"twoDictionaries",
+       wrapInDictionary(
+           shuffle, kSize, wrapInDictionary(shuffle, kSize, nullableBase))},
+      {"constant", BaseVector::wrapInConstant(kSize, 2, base)},
+      {"nullConstant", BaseVector::wrapInConstant(kSize, 1, nullableBase)},
+  };
+  const std::vector<BaseVector::CopyRange> ranges = {
+      {.sourceIndex = 1, .targetIndex = 2, .count = 3},
+      {.sourceIndex = 5, .targetIndex = 6, .count = 3},
+      {.sourceIndex = 0, .targetIndex = 10, .count = 1},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto original = makeBase(12);
+    auto target = BaseVector::copy(*original);
+    target->copyRanges(testData.source.get(), ranges);
+
+    std::vector<bool> copied(target->size(), false);
+    for (const auto& range : ranges) {
+      for (auto i = 0; i < range.count; ++i) {
+        const auto row = range.targetIndex + i;
+        copied[row] = true;
+        EXPECT_TRUE(target->equalValueAt(
+            testData.source.get(), row, range.sourceIndex + i))
+            << "target row " << row;
+      }
+    }
+    for (auto row = 0; row < target->size(); ++row) {
+      if (!copied[row]) {
+        EXPECT_TRUE(target->equalValueAt(original.get(), row, row))
+            << "untouched row " << row;
+      }
+    }
+  }
+}
+
 TEST_F(VectorTest, containsNullAtIntegers) {
   VectorPtr data = makeFlatVector<int32_t>({1, 2, 3});
   for (auto i = 0; i < data->size(); ++i) {

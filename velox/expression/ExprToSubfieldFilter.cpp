@@ -77,6 +77,7 @@ std::optional<ComparisonKind> comparisonKind(FunctionKind functionKind) {
     case FunctionKind::kIn:
     case FunctionKind::kIsNull:
     case FunctionKind::kIsNotNull:
+    case FunctionKind::kStartsWith:
     case FunctionKind::kNot:
     case FunctionKind::kRand:
       return std::nullopt;
@@ -381,6 +382,7 @@ const auto& functionKindNames() {
               {FunctionKind::kIn, "IN"},
               {FunctionKind::kIsNull, "IS_NULL"},
               {FunctionKind::kIsNotNull, "IS_NOT_NULL"},
+              {FunctionKind::kStartsWith, "STARTS_WITH"},
               {FunctionKind::kNot, "NOT"},
               {FunctionKind::kRand, "RAND"},
           };
@@ -1024,6 +1026,60 @@ std::unique_ptr<common::Filter> makeBetweenFilter(
   }
 }
 
+// Returns the smallest string greater than every string that starts with
+// 'prefix', or std::nullopt if every byte of 'prefix' is 0xFF.
+std::optional<std::string> prefixUpperBound(std::string_view prefix) {
+  std::string upper{prefix};
+  while (!upper.empty()) {
+    if (static_cast<uint8_t>(upper.back()) != 0xFF) {
+      ++upper.back();
+      return upper;
+    }
+    upper.pop_back();
+  }
+  return std::nullopt;
+}
+
+// Returns the filter that accepts the strings that start with the constant
+// 'prefixExpr', or, if 'negated', the strings that don't.
+std::unique_ptr<common::Filter> makeStartsWithFilter(
+    const core::TypedExprPtr& prefixExpr,
+    core::ExpressionEvaluator* evaluator,
+    bool negated) {
+  auto constant = toConstant(prefixExpr, evaluator);
+  if (!constant) {
+    return nullptr;
+  }
+  if (constant->isNullAt(0)) {
+    return std::make_unique<common::AlwaysFalse>();
+  }
+  std::string prefix{singleValue<StringView>(constant)};
+  if (prefix.empty()) {
+    if (negated) {
+      return std::make_unique<common::AlwaysFalse>();
+    }
+    return common::Filter::isNotNull();
+  }
+
+  auto upper = prefixUpperBound(prefix);
+  if (!upper.has_value()) {
+    return negated ? common::Filter::lessThan(std::move(prefix))
+                   : common::Filter::greaterThanOrEqual(std::move(prefix));
+  }
+  if (negated) {
+    return std::make_unique<common::NegatedBytesRange>(
+        std::move(prefix),
+        /*lowerUnbounded=*/false,
+        /*lowerExclusive=*/false,
+        std::move(*upper),
+        /*upperUnbounded=*/false,
+        /*upperExclusive=*/true,
+        /*nullAllowed=*/false);
+  }
+  return common::Filter::betweenUpperExclusive(
+      std::move(prefix), std::move(*upper));
+}
+
 // True if 'kind' is an IN-list element type for which a subfield filter is
 // built (string BytesValues or widened-int BigintValues).
 bool isSupportedInElementKind(TypeKind kind) {
@@ -1147,6 +1203,13 @@ DefaultSubfieldFilterParser::callToSubfieldFilter(
               elementKind,
               evaluator,
               negated));
+    }
+  } else if (callKind == FunctionKind::kStartsWith) {
+    VELOX_CHECK_EQ(call.inputs().size(), 2);
+    if (auto subfield = toSubfield(*leftSide)) {
+      return tryMakePair(
+          std::move(*subfield),
+          makeStartsWithFilter(call.inputs()[1], evaluator, negated));
     }
   } else if (
       callKind == FunctionKind::kIsNull ||

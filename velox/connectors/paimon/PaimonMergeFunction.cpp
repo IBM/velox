@@ -78,6 +78,12 @@ class AggregateMergeFunction final : public PaimonMergeFunction {
     return deleted_ ? PaimonRowKind::kDelete : PaimonRowKind::kInsert;
   }
 
+  // Every row sets the sequence number, as in Paimon Java's
+  // AggregateMergeFunction.
+  bool setsSequenceNumber(PaimonRowKind /*kind*/) const override {
+    return true;
+  }
+
   void write(vector_size_t row, RowVector& output) const override {
     for (size_t i = 0; i < channels_.size(); ++i) {
       aggregators_[i]->write(row, *output.childAt(channels_[i]));

@@ -368,7 +368,7 @@ OperatorStats Operator::stats(bool clear) {
     lockedStats->clear();
   }
 
-  stats.memoryStats = MemoryStats::memStatsFromPool(pool());
+  stats.memoryStats = MemoryStats::fromPool(pool());
   stats.planNodeBoundary = planNodeBoundary();
   return stats;
 }
@@ -595,109 +595,6 @@ std::vector<column_index_t> calculateOutputChannels(
     outputChannels.clear();
   }
   return outputChannels;
-}
-
-void OperatorStats::addRuntimeStat(
-    std::string_view name,
-    const RuntimeCounter& value) {
-  addOperatorRuntimeStats(name, value, runtimeStats);
-}
-
-void OperatorStats::setRuntimeStat(
-    std::string_view name,
-    const RuntimeMetric& metric) {
-  setOperatorRuntimeStats(name, metric, runtimeStats);
-}
-
-void OperatorStats::add(const OperatorStats& other) {
-  numSplits += other.numSplits;
-  rawInputBytes += other.rawInputBytes;
-  rawInputPositions += other.rawInputPositions;
-
-  addInputTiming.add(other.addInputTiming);
-  inputBytes += other.inputBytes;
-  inputPositions += other.inputPositions;
-  inputVectors += other.inputVectors;
-
-  getOutputTiming.add(other.getOutputTiming);
-  outputBytes += other.outputBytes;
-  outputPositions += other.outputPositions;
-  outputVectors += other.outputVectors;
-
-  physicalWrittenBytes += other.physicalWrittenBytes;
-
-  blockedWallNanos += other.blockedWallNanos;
-
-  finishTiming.add(other.finishTiming);
-
-  isBlockedTiming.add(other.isBlockedTiming);
-
-  backgroundTiming.add(other.backgroundTiming);
-
-  memoryStats.add(other.memoryStats);
-
-  for (const auto& [name, stats] : other.runtimeStats) {
-    if (UNLIKELY(runtimeStats.count(name) == 0)) {
-      runtimeStats.insert(std::make_pair(name, stats));
-    } else {
-      runtimeStats.at(name).merge(stats);
-    }
-  }
-
-  for (const auto& [name, exprStats] : other.expressionStats) {
-    if (UNLIKELY(expressionStats.count(name) == 0)) {
-      expressionStats.insert(std::make_pair(name, exprStats));
-    } else {
-      expressionStats.at(name).add(exprStats);
-    }
-  }
-
-  numDrivers += other.numDrivers;
-  spilledInputBytes += other.spilledInputBytes;
-  spilledBytes += other.spilledBytes;
-  spilledRows += other.spilledRows;
-  spilledPartitions += other.spilledPartitions;
-  spilledFiles += other.spilledFiles;
-
-  numNullKeys += other.numNullKeys;
-
-  dynamicFilterStats.add(other.dynamicFilterStats);
-}
-
-void OperatorStats::clear() {
-  numSplits = 0;
-  rawInputBytes = 0;
-  rawInputPositions = 0;
-
-  addInputTiming.clear();
-  inputBytes = 0;
-  inputPositions = 0;
-
-  getOutputTiming.clear();
-  outputBytes = 0;
-  outputPositions = 0;
-
-  physicalWrittenBytes = 0;
-
-  blockedWallNanos = 0;
-
-  finishTiming.clear();
-
-  backgroundTiming.clear();
-
-  memoryStats.clear();
-
-  runtimeStats.clear();
-  expressionStats.clear();
-
-  numDrivers = 0;
-  spilledInputBytes = 0;
-  spilledBytes = 0;
-  spilledRows = 0;
-  spilledPartitions = 0;
-  spilledFiles = 0;
-
-  dynamicFilterStats.clear();
 }
 
 bool Operator::isDraining() const {

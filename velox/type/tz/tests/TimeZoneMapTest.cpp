@@ -440,6 +440,38 @@ TEST(TimeZoneMapTest, offset) {
   }
 }
 
+TEST(TimeZoneMapTest, utcOffset) {
+  using namespace date;
+
+  {
+    const auto* tz = locateZone("America/Los_Angeles");
+    ASSERT_NE(tz, nullptr);
+
+    // 01:30 local happens twice on 2023-11-05: at 08:30 UTC in daylight time
+    // and at 09:30 UTC in standard time.
+    const auto fallBack =
+        seconds(sys_days{year(2023) / 11 / 5}.time_since_epoch());
+    EXPECT_EQ(hours(-7), tz->utcOffset(fallBack + hours(8) + minutes(30)));
+    EXPECT_EQ(hours(-8), tz->utcOffset(fallBack + hours(9) + minutes(30)));
+
+    // Clocks jump from 02:00 to 03:00 local at 10:00 UTC on 2023-03-12.
+    const auto springForward =
+        seconds(sys_days{year(2023) / 3 / 12}.time_since_epoch());
+    EXPECT_EQ(hours(-8), tz->utcOffset(springForward + hours(9)));
+    EXPECT_EQ(hours(-7), tz->utcOffset(springForward + hours(10)));
+
+    VELOX_ASSERT_THROW(
+        tz->utcOffset(seconds{std::numeric_limits<int64_t>::max()}),
+        "Timepoint is outside of supported timestamp seconds since epoch range:");
+  }
+
+  {
+    const auto* tz = locateZone("+05:30");
+    ASSERT_NE(tz, nullptr);
+    EXPECT_EQ(hours(5) + minutes(30), tz->utcOffset(seconds{0}));
+  }
+}
+
 TEST(TimeZoneMapTest, invalid) {
   VELOX_ASSERT_THROW(getTimeZoneName(99999999), "Unable to resolve timeZoneID");
   VELOX_ASSERT_THROW(getTimeZoneID("This is a test"), "Unknown time zone");

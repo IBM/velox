@@ -26,6 +26,8 @@
 
 #include "folly/ScopeGuard.h"
 #include "velox/common/Casts.h"
+#include "velox/common/hyperloglog/DenseHll.h"
+#include "velox/common/hyperloglog/Murmur3Hash128.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/DataTypeDispatch.h"
@@ -81,6 +83,19 @@ class SharedDictionaryWriter {
     /// type. Required for external dictionaries, and for file dictionaries when
     /// useExternalAlphabet is set.
     std::shared_ptr<const ExternalDictionaryResolver> resolver;
+
+    /// See SharedDictionaryConfig::integerEfficacyThreshold.
+    float integerEfficacyThreshold{0.7};
+
+    /// See SharedDictionaryConfig::stringEfficacyThreshold.
+    float stringEfficacyThreshold{0.8};
+
+    /// Compresses the stored alphabet. Unset leaves it uncompressed, which
+    /// costs the whole alphabet at full size: the per-chunk alphabets a shared
+    /// one replaces are compressed, so an uncompressed alphabet can outweigh
+    /// every copy it removed. Setting it narrows alphabet encoding to the
+    /// encodings whose views decompress.
+    std::optional<CompressionOptions> alphabetCompressionOptions;
   };
 
   virtual ~SharedDictionaryWriter() = default;
@@ -155,6 +170,28 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
   /// Returns whether any chunk used the shared dictionary.
   bool hasUsedDictionary() const final {
     return hasUsedDictionary_;
+  }
+
+  /// Evaluates once whether stripeIndex uses the dictionary, from the stripe's
+  /// non-null values: it keeps the dictionary when the estimated distinct /
+  /// values is at most the type's efficacy threshold. Every chunk of the
+  /// stripe follows the result. No-op once evaluated. 'values' must not be
+  /// empty: a stripe with no values has nothing to measure.
+  void evaluate(std::span<const T> values, size_t stripeIndex) {
+    NIMBLE_CHECK_EQ(options_.scope, SharedDictionaryScope::Stripe);
+    NIMBLE_CHECK(
+        !values.empty(),
+        "Stripe shared dictionary {} cannot evaluate a stripe without values.",
+        options_.dictionaryId);
+    ensureBuilder(stripeIndex);
+    if (useDictionary_.has_value()) {
+      return;
+    }
+    if (estimateDistinct(values) <= efficacyThreshold() * values.size()) {
+      selectDictionary();
+    } else {
+      rejectStripeDictionary();
+    }
   }
 
   /// Returns alphabet bytes, ready for the caller to store as a stripe
@@ -236,7 +273,8 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
         alphabet,
         options_.alphabetEncodings,
         buffer,
-        alphabetEncodingOptions());
+        alphabetEncodingOptions(),
+        options_.alphabetCompressionOptions);
     // TODO: Populate bounds from the encoded shared dictionary alphabet.
     return Chunk{
         .rowCount = rowCount,
@@ -301,22 +339,13 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
       if (writer_->options_.scope != SharedDictionaryScope::Stripe) {
         return selectDictionary(logicalValues);
       }
-      if (writer_->useDictionary_.has_value()) {
-        if (!writer_->useDictionary_.value()) {
-          return selectNonSharedEncoding(values, statistics, notNulls, options);
-        }
-        return selectDictionary(logicalValues);
-      }
-
-      // Decide against the regular value encoding, not the nullable wrapper.
-      const auto nonSharedSelection =
-          selectNonSharedEncoding(values, statistics, std::nullopt, options);
-      if (nonSharedSelection.encodingType != EncodingType::Dictionary) {
-        writer_->abandonStripeDictionary();
-        if (notNulls.has_value()) {
-          return selectNonSharedEncoding(values, statistics, notNulls, options);
-        }
-        return nonSharedSelection;
+      // The writer evaluates the stripe before encoding any of its chunks.
+      NIMBLE_CHECK(
+          writer_->useDictionary_.has_value(),
+          "Stripe shared dictionary {} was not evaluated before encoding.",
+          writer_->options_.dictionaryId);
+      if (!writer_->useDictionary_.value()) {
+        return selectNonSharedEncoding(values, statistics, notNulls, options);
       }
       return selectDictionary(logicalValues);
     }
@@ -332,7 +361,6 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
           std::unique_ptr<::facebook::nimble::EncodingSelectionPolicy<T>>(
               static_cast<::facebook::nimble::EncodingSelectionPolicy<T>*>(
                   policy.release()));
-      writer_->validateNonSharedValuePolicy(*nonSharedEncodingPolicy_);
       auto selection = notNulls.has_value()
           ? nonSharedEncodingPolicy_->selectNullable(
                 values, *notNulls, statistics, options)
@@ -543,9 +571,9 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
     hasUsedDictionary_ = true;
   }
 
-  // Drops lookup-inserted stripe entries when the first chunk chooses
-  // non-shared encoding; the rest of the stripe stays non-shared.
-  void abandonStripeDictionary() {
+  // Drops the stripe's builder when the stripe decides against the
+  // dictionary; the rest of the stripe stays non-shared.
+  void rejectStripeDictionary() {
     NIMBLE_CHECK_EQ(options_.scope, SharedDictionaryScope::Stripe);
     NIMBLE_CHECK_NOT_NULL(builder_);
     builder_.reset();
@@ -567,30 +595,34 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
     return policy;
   }
 
-  // Stripe scope can select shared dictionary only when regular value
-  // selection can choose Dictionary. Manual policies expose that candidate set,
-  // so fail early for manual configs that remove this path.
-  template <typename PolicyT>
-  void validateNonSharedValuePolicy(
-      const ::facebook::nimble::EncodingSelectionPolicy<PolicyT>& policy)
-      const {
-    if (options_.scope != SharedDictionaryScope::Stripe) {
-      return;
-    }
-    const auto* manualPolicy =
-        dynamic_cast<const ManualEncodingSelectionPolicy<PolicyT>*>(&policy);
-    if (manualPolicy == nullptr) {
-      return;
-    }
-    for (const auto& readFactor :
-         manualPolicy->candidateEncodingReadFactors()) {
-      if (readFactor.first == EncodingType::Dictionary) {
-        return;
+  double efficacyThreshold() const {
+    return TypeTraits<T>::dataType == DataType::String
+        ? options_.stringEfficacyThreshold
+        : options_.integerEfficacyThreshold;
+  }
+
+  // Estimates the distinct count with a fixed 2KB HyperLogLog (standard error
+  // ~2.3%): one hash and one bucket update per value, with no value copies or
+  // table growth, which exact counting would pay on every rejected stripe.
+  double estimateDistinct(std::span<const T> values) const {
+    static constexpr int8_t kIndexBitLength{12};
+    velox::common::hll::DenseHll<velox::memory::MemoryPool> hll{
+        kIndexBitLength, pool_};
+    for (const auto& value : values) {
+      if constexpr (std::is_same_v<T, std::string_view>) {
+        hll.insertHash(
+            static_cast<uint64_t>(velox::common::hll::Murmur3Hash128::hash64(
+                value.data(),
+                static_cast<int32_t>(value.size()),
+                /*seed=*/0)));
+      } else {
+        hll.insertHash(
+            static_cast<uint64_t>(
+                velox::common::hll::Murmur3Hash128::hash64ForLong(
+                    static_cast<int64_t>(value), /*seed=*/0)));
       }
     }
-    NIMBLE_USER_FAIL(
-        "Stripe shared dictionary selection requires regular Dictionary in "
-        "the non-shared value encoding candidates.");
+    return static_cast<double>(hll.cardinality());
   }
 
   SharedDictionaryBuilder<T>& builder() {

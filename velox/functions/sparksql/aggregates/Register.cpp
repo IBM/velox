@@ -15,6 +15,7 @@
  */
 
 #include "velox/functions/sparksql/aggregates/Register.h"
+#include "velox/functions/Registerer.h"
 
 #include "velox/functions/sparksql/aggregates/ApproxPercentileAggregate.h"
 #include "velox/functions/sparksql/aggregates/AverageAggregate.h"
@@ -66,12 +67,17 @@ void registerAggregateFunctions(
   registerBitwiseAggregates(prefix, withCompanionFunctions, overwrite);
   registerBloomFilterAggAggregate(
       prefix + "bloom_filter_agg", withCompanionFunctions, overwrite);
-  registerAverage(prefix + "avg", withCompanionFunctions, overwrite);
+  registerAverage(
+      prefixedNames(prefix, {"avg", "mean"}),
+      withCompanionFunctions,
+      overwrite);
   registerSum(prefix + "sum", withCompanionFunctions, overwrite);
   registerCentralMomentsAggregate(prefix, withCompanionFunctions, overwrite);
   registerCollectSetAggAggregate(prefix, withCompanionFunctions, overwrite);
   registerCollectListAggregate(
-      {prefix + "collect_list"}, withCompanionFunctions, overwrite);
+      prefixedNames(prefix, {"collect_list", "array_agg"}),
+      withCompanionFunctions,
+      overwrite);
   registerRegrReplacementAggregate(prefix, withCompanionFunctions, overwrite);
   registerModeAggregate(prefix, withCompanionFunctions, overwrite);
   registerVarianceAggregate(prefix, withCompanionFunctions, overwrite);

@@ -198,9 +198,10 @@ class CachedBufferedInput : public BufferedInput {
     return executor_;
   }
 
-  uint64_t nextFetchSize() const override {
-    VELOX_NYI();
-  }
+  /// Returns the total size of the regions enqueued since the last load(),
+  /// before coalescing and without subtracting cache hits. This is an upper
+  /// bound on what the next load() reads.
+  uint64_t nextFetchSize() const override;
 
   /// Resets the buffered input for reuse across different operations.
   void reset() override;

@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/sparksql/Bitwise.h"
 
@@ -31,14 +32,11 @@ void registerBitwiseFunctions(const std::string& prefix) {
   registerFunction<BitCountFunction, int32_t, int32_t>({prefix + "bit_count"});
   registerFunction<BitCountFunction, int32_t, int64_t>({prefix + "bit_count"});
 
-  registerFunction<BitGetFunction, int8_t, int8_t, int32_t>(
-      {prefix + "bit_get"});
-  registerFunction<BitGetFunction, int8_t, int16_t, int32_t>(
-      {prefix + "bit_get"});
-  registerFunction<BitGetFunction, int8_t, int32_t, int32_t>(
-      {prefix + "bit_get"});
-  registerFunction<BitGetFunction, int8_t, int64_t, int32_t>(
-      {prefix + "bit_get"});
+  const auto bitGetNames = prefixedNames(prefix, {"bit_get", "getbit"});
+  registerFunction<BitGetFunction, int8_t, int8_t, int32_t>(bitGetNames);
+  registerFunction<BitGetFunction, int8_t, int16_t, int32_t>(bitGetNames);
+  registerFunction<BitGetFunction, int8_t, int32_t, int32_t>(bitGetNames);
+  registerFunction<BitGetFunction, int8_t, int64_t, int32_t>(bitGetNames);
 
   registerFunction<ShiftLeftFunction, int32_t, int32_t, int32_t>(
       {prefix + "shiftleft"});

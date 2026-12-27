@@ -323,6 +323,36 @@ std::optional<HashJoinBridge::HashBuildResult> HashJoinBridge::tableOrFuture(
   return std::nullopt;
 }
 
+std::shared_ptr<const HashJoinBridge::BuildVectors>
+HashJoinBridge::buildVectorsOrFuture(ContinueFuture* future) {
+  std::lock_guard<std::mutex> l(mutex_);
+  VELOX_CHECK(!cancelled_, "Getting build vectors after join is aborted");
+  if (buildVectors_ != nullptr) {
+    return buildVectors_;
+  }
+  if (!makingBuildVectors_) {
+    makingBuildVectors_ = true;
+    return nullptr;
+  }
+  promises_.emplace_back("HashJoinBridge::buildVectorsOrFuture");
+  *future = promises_.back().getSemiFuture();
+  return nullptr;
+}
+
+void HashJoinBridge::setBuildVectors(
+    std::shared_ptr<const BuildVectors> buildVectors) {
+  VELOX_CHECK_NOT_NULL(buildVectors);
+  std::vector<ContinuePromise> promises;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    VELOX_CHECK(makingBuildVectors_);
+    VELOX_CHECK_NULL(buildVectors_);
+    buildVectors_ = std::move(buildVectors);
+    promises = std::move(promises_);
+  }
+  notify(std::move(promises));
+}
+
 void HashJoinBridge::probeFinished(bool restart) {
   std::vector<ContinuePromise> promises;
   {

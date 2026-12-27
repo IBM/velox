@@ -24,7 +24,9 @@
 namespace facebook::nimble {
 
 /// The readers of one key of a FlatMap column: the decoder of the key's in-map
-/// stream, null if the stripe has none, and the reader of the key's values.
+/// stream, and the reader of the key's values. 'inMap' is null until the first
+/// stripe with an in-map stream for the key. After that, it is kept and stays
+/// unbound in the stripes without the stream.
 struct FlatMapKeyNodeBase {
   std::unique_ptr<ChunkedDecoder> inMap;
   std::unique_ptr<velox::dwio::common::SelectiveColumnReader> reader;
@@ -68,7 +70,8 @@ class FlatMapKeyNodePool {
 
  private:
   // The kept readers of each key, by the key's in-map stream, which identifies
-  // both the key and its FlatMap column in the file.
+  // both the key and its FlatMap column in the file. While a stripe uses the
+  // readers of a key, the key keeps an empty entry here.
   folly::F14FastMap<uint32_t, FlatMapKeyNodeBase> nodes_;
 
   // Key nodes reused instead of built, reported as numReusedFlatMapKeyNodes.

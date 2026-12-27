@@ -677,7 +677,7 @@ VectorizedFileStats::deserializeVectorizedStatistic(
 struct SchemaInfo {
   std::vector<uint32_t> flatmapNodeIds;
   std::vector<uint32_t> hybridFlatMapNodeIds;
-  std::vector<uint32_t> slidingWindowMapNodeIds;
+  std::vector<uint32_t> mapWithOffsetsNodeIds;
   std::vector<uint32_t> arrayWithOffsetsNodeIds;
 
   bool isFlatmapNode(uint32_t nodeId) const {
@@ -692,11 +692,11 @@ struct SchemaInfo {
                nodeId) != hybridFlatMapNodeIds.end();
   }
 
-  bool isSlidingWindowMapNode(uint32_t nodeId) const {
+  bool isMapWithOffsetsNode(uint32_t nodeId) const {
     return std::find(
-               slidingWindowMapNodeIds.begin(),
-               slidingWindowMapNodeIds.end(),
-               nodeId) != slidingWindowMapNodeIds.end();
+               mapWithOffsetsNodeIds.begin(),
+               mapWithOffsetsNodeIds.end(),
+               nodeId) != mapWithOffsetsNodeIds.end();
   }
 
   bool isArrayWithOffsetsNode(uint32_t nodeId) const {
@@ -770,13 +770,13 @@ void populateSchemaInfo(
         schemaInfo.flatmapNodeIds.push_back(currentNodeId);
       } else if (nimbleType->isHybridFlatMap()) {
         schemaInfo.hybridFlatMapNodeIds.push_back(currentNodeId);
-      } else if (nimbleType->isSlidingWindowMap()) {
-        schemaInfo.slidingWindowMapNodeIds.push_back(currentNodeId);
-        const auto& slidingWindowMap = nimbleType->asSlidingWindowMap();
+      } else if (nimbleType->isMapWithOffsets()) {
+        schemaInfo.mapWithOffsetsNodeIds.push_back(currentNodeId);
+        const auto& mapWithOffsets = nimbleType->asMapWithOffsets();
         populateSchemaInfo(
-            schema->childAt(0), slidingWindowMap.keys(), nodeId, schemaInfo);
+            schema->childAt(0), mapWithOffsets.keys(), nodeId, schemaInfo);
         populateSchemaInfo(
-            schema->childAt(1), slidingWindowMap.values(), nodeId, schemaInfo);
+            schema->childAt(1), mapWithOffsets.values(), nodeId, schemaInfo);
       } else {
         const auto& map = nimbleType->asMap();
         populateSchemaInfo(schema->childAt(0), map.keys(), nodeId, schemaInfo);

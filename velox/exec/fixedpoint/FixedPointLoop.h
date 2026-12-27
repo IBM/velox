@@ -178,6 +178,9 @@ class FixedPointLoop {
     return phase_ == Phase::kFinalized;
   }
 
+  /// True once the loop has finished, successfully or not, or was abandoned.
+  bool finished() const;
+
   /// Number of iterations the loop ran (converged early or hit maxIterations).
   int64_t iterations() const {
     return iterations_;

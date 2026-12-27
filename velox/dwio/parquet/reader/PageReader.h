@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/Function.h>
 #include <folly/lang/Bits.h>
 
 #include "velox/common/compression/Compression.h"
@@ -34,6 +35,18 @@
 #include "velox/dwio/parquet/reader/StringDecoder.h"
 
 namespace facebook::velox::parquet {
+
+/// Decompresses the 'compressedSize' bytes at 'input', compressed with 'codec',
+/// into the 'uncompressedSize' bytes at 'output'. 'streamName' returns the name
+/// of the data for errors of the stream based codecs, LZ4 and LZO.
+void decompressPage(
+    common::CompressionKind codec,
+    const char* input,
+    uint32_t compressedSize,
+    char* output,
+    uint32_t uncompressedSize,
+    memory::MemoryPool& pool,
+    folly::FunctionRef<std::string()> streamName);
 
 /// Manages access to pages inside a ColumnChunk. Interprets page headers and
 /// encodings and presents the combination of pages and encoded values as a

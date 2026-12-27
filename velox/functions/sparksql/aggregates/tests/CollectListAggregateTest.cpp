@@ -77,6 +77,16 @@ TEST_F(CollectListAggregateTest, global) {
       .assertResults(expected);
 }
 
+TEST_F(CollectListAggregateTest, alias) {
+  auto data = makeRowVector({makeFlatVector<int32_t>({3, 1, 2})});
+  AggregationTester(*this)
+      .inputs(data)
+      .aggregates({"spark_array_agg(c0)"})
+      .project({"array_sort(a0)"})
+      .assertResults(
+          makeRowVector({makeArrayVectorFromJson<int32_t>({"[1, 2, 3]"})}));
+}
+
 TEST_F(CollectListAggregateTest, ignoreNulls) {
   auto input = makeRowVector({makeNullableFlatVector<int32_t>(
       {1, 2, std::nullopt, 4, std::nullopt, 6})});

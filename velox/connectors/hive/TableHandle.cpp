@@ -172,16 +172,18 @@ HiveTableHandle::HiveTableHandle(
     double sampleRate,
     std::string dbName,
     std::vector<int32_t> dataColumnFieldIds,
-    HiveBucketPropertyPtr bucketProperty)
+    HiveBucketPropertyPtr bucketProperty,
+    bool requiredSubfieldsComplete)
     : connector::FileTableHandle(
           std::move(connectorId),
           tableName,
+          std::move(dbName),
           std::move(subfieldFilters),
           remainingFilter,
           dataColumns,
           tableParameters,
           sampleRate,
-          std::move(dbName)),
+          requiredSubfieldsComplete),
       dataColumnFieldIds_(std::move(dataColumnFieldIds)),
       indexColumns_(std::move(indexColumns)),
       filterColumnHandles_(std::move(filterColumnHandles)),
@@ -217,7 +219,7 @@ HiveTableHandle::HiveTableHandle(
 
 std::string HiveTableHandle::toString() const {
   std::stringstream out;
-  out << "table: " << tableName();
+  out << "table: " << name();
   if (!subfieldFilters().empty()) {
     // Sort filters by subfield for deterministic output.
     std::map<std::string, common::Filter*> orderedFilters;
@@ -274,6 +276,9 @@ std::string HiveTableHandle::toString() const {
   if (bucketProperty_) {
     out << ", bucket property: " << bucketProperty_->toString();
   }
+  if (requiredSubfieldsComplete()) {
+    out << ", required subfields complete";
+  }
   return out.str();
 }
 
@@ -314,6 +319,9 @@ folly::dynamic HiveTableHandle::serialize() const {
   auto obj = serializeHiveFields("HiveTableHandle");
   if (bucketProperty_) {
     obj["bucketProperty"] = bucketProperty_->serialize();
+  }
+  if (requiredSubfieldsComplete()) {
+    obj["requiredSubfieldsComplete"] = true;
   }
   return obj;
 }
@@ -413,6 +421,8 @@ ConnectorTableHandlePtr HiveTableHandle::create(
   if (auto it = obj.find("bucketProperty"); it != obj.items().end()) {
     bucketProperty = HiveBucketProperty::deserialize(it->second, context);
   }
+  const bool requiredSubfieldsComplete =
+      obj.getDefault("requiredSubfieldsComplete", false).asBool();
 
   return std::make_shared<const HiveTableHandle>(
       std::move(connectorId),
@@ -426,7 +436,8 @@ ConnectorTableHandlePtr HiveTableHandle::create(
       sampleRate,
       std::move(dbName),
       std::move(dataColumnFieldIds),
-      std::move(bucketProperty));
+      std::move(bucketProperty),
+      requiredSubfieldsComplete);
 }
 
 void HiveTableHandle::registerSerDe() {

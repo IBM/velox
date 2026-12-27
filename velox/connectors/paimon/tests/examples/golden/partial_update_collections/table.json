@@ -3,27 +3,66 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
-    "id" : 0
+    "paimonType" : "BIGINT NOT NULL",
+    "fieldId" : {
+      "id" : 0
+    }
   }, {
     "name" : "g",
     "type" : "bigint",
-    "id" : 1
+    "paimonType" : "BIGINT",
+    "fieldId" : {
+      "id" : 1
+    }
   }, {
     "name" : "items",
     "type" : "array<struct<k:int,v:string>>",
-    "id" : 2
+    "paimonType" : "ARRAY<ROW<`k` INT, `v` STRING>>",
+    "fieldId" : {
+      "id" : 2,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 3
+        }, {
+          "id" : 4
+        } ]
+      } ]
+    }
   }, {
     "name" : "swapped",
     "type" : "array<struct<k:int,v:string>>",
-    "id" : 5
+    "paimonType" : "ARRAY<ROW<`k` INT, `v` STRING>>",
+    "fieldId" : {
+      "id" : 5,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 6
+        }, {
+          "id" : 7
+        } ]
+      } ]
+    }
   }, {
     "name" : "attrs",
     "type" : "map<string,int>",
-    "id" : 8
+    "paimonType" : "MAP<STRING, INT>",
+    "fieldId" : {
+      "id" : 8,
+      "children" : [ {
+        "id" : -1
+      }, {
+        "id" : -1
+      } ]
+    }
   }, {
     "name" : "e",
     "type" : "string",
-    "id" : 9
+    "paimonType" : "STRING",
+    "fieldId" : {
+      "id" : 9
+    }
   } ],
   "primaryKeys" : [ "id" ],
   "partitionKeys" : [ ],

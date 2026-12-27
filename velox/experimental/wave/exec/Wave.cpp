@@ -192,8 +192,14 @@ WaveVector* Executable::operandVector(OperandId id, const TypePtr& type) {
 WaveStream::~WaveStream() {
   // Wait for device side activity. Memory accessed from device is live until
   // the streams are deleted, so block here.
+  // A device error, e.g. a kernel fault, is reported by the operation that
+  // saw it first. Throwing from a destructor would terminate the process.
   for (auto& stream : streams_) {
-    stream->wait();
+    try {
+      stream->wait();
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Error waiting for a stream in ~WaveStream: " << e.what();
+    }
   }
   for (auto& exe : executables_) {
     if (exe->releaser) {
@@ -335,24 +341,27 @@ void WaveStream::releaseEvent(std::unique_ptr<Event>&& event) {
 }
 
 OperatorState* WaveStream::operatorState(int32_t id) {
-  auto it = taskStateMap_->states.find(id);
-  if (it != taskStateMap_->states.end()) {
-    return it->second.get();
-  }
-  return nullptr;
+  return operatorStateShared(id).get();
 }
 
 std::shared_ptr<OperatorState> WaveStream::operatorStateShared(int32_t id) {
-  auto it = taskStateMap_->states.find(id);
-  if (it != taskStateMap_->states.end()) {
-    return it->second;
+  auto findState =
+      [id](OperatorStateMap& map) -> std::shared_ptr<OperatorState> {
+    std::lock_guard<std::mutex> lock(map.mutex);
+    const auto it = map.states.find(id);
+    return it == map.states.end() ? nullptr : it->second;
+  };
+  // State ids are unique in the Task, so a state is in one of the maps.
+  if (auto state = findState(*driverStateMap_)) {
+    return state;
   }
-  return nullptr;
+  return findState(*taskStateMap_);
 }
 
 OperatorState* WaveStream::newState(ProgramState& init) {
   auto stateShared = init.create(*this);
-  taskStateMap_->states[init.stateId] = stateShared;
+  auto* states = init.isDriverLocal ? driverStateMap_ : taskStateMap_;
+  states->states[init.stateId] = stateShared;
   return stateShared.get();
 }
 
@@ -607,11 +616,14 @@ void WaveStream::ensureVector(
   VELOX_CHECK_NOT_NULL(vector);
   bool nullable = isNullable(op);
   vector->resize(numRows < 0 ? numRows_ : numRows, nullable);
-  if (!op.inputs.empty() && (op.type->isArray() || op.type->isMap())) {
+  if ((!op.inputs.empty() || op.childOverrides) &&
+      (op.type->isArray() || op.type->isMap())) {
     vector->ensureOverrides();
   }
-  if (!op.inputs.empty() && op.type->isRow()) {
-    vector->ensureFields();
+  // A struct from an expression or a whole struct column of a scan, whose
+  // field vectors the scan fills.
+  if (op.type->isRow()) {
+    vector->ensureFields(!op.inputs.empty());
   }
   if (op.varlenAllocates || op.varlenMayGiveUp) {
     std::vector<WaveVector::BodySite> body;
@@ -1185,6 +1197,31 @@ void AggregateOperatorState::headerToDevice(Stream& stream) {
   stream.hostToDeviceAsync(deviceHead, hostHead(), headSize);
 }
 
+void AggregateOperatorState::resetSink() {
+  VELOX_CHECK_NOT_NULL(partialRows);
+  auto stream = WaveStream::streamFromReserve();
+  headerToHost(*stream);
+  stream->memset(buckets->as<char>(), 0, buckets->size());
+  hostTable()->numDistinct = 0;
+  const auto capacity = static_cast<uint32_t>(partialRows->size());
+  new (hostAllocators()) HashPartitionAllocator(
+      partialRows->as<char>(), capacity, capacity, rowSize);
+  clearFreeRowBits(hostAllocators()->ranges[0], *stream);
+  auto& accumulatorArena = hostHead()->accumulatorArena;
+  accumulatorArena.fill = 0;
+  accumulatorArena.bytesNeeded = 0;
+  setSizesToSafe();
+  headerToDevice(*stream);
+  stream->wait();
+  WaveStream::releaseStream(std::move(stream));
+  isNew = true;
+  ranges.clear();
+  rangeIdx = 0;
+  rowIdx = 0;
+  numRows = 0;
+  bytes = 0;
+}
+
 void clearFreeRowBits(const AllocationRange& range, Stream& stream) {
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
   stream.memset(reinterpret_cast<char*>(range.base), 0, range.firstRowOffset);
@@ -1217,7 +1254,9 @@ void initHashTable(
       numBuckets - 1,
       0,
       reinterpret_cast<RowAllocator*>(state.hashTable + 1));
-  WaveBufferPtr rows = arena.allocate<char>(rowSize * numRows);
+  // The range starts with a bit per row for freed rows.
+  WaveBufferPtr rows =
+      arena.allocate<char>(rowSize * numRows + bits::roundUp(numRows, 64) / 8);
   state.buffers.push_back(rows);
   new (state.hostAllocators()) HashPartitionAllocator(
       rows->as<char>(), rows->size(), rows->size(), rowSize);
@@ -1260,6 +1299,16 @@ void WaveStream::makeAggregate(
     control.rowSize = inst.rowSize();
     reinterpret_cast<WaveKernelStream*>(stream.get())
         ->setupAggregation(control, 0, nullptr);
+  } else if (inst.isResettableSink()) {
+    // A partial group by gets its full size at once and does not grow. The
+    // table is at most 5/6 full, see GpuHashTableBase::maxEntries.
+    const auto maxRows = static_cast<int32_t>(inst.maxPartialRows);
+    const auto numBuckets = static_cast<int32_t>(bits::nextPowerOfTwo(
+        bits::divRoundUp(maxRows * 6 / 5 + 32, GpuBucketMembers::kNumSlots)));
+    initHashTable(
+        state, *arena_, inst.rowSize(), numBuckets, true, maxRows, *stream);
+    VELOX_CHECK(!state.buffers.empty());
+    state.partialRows = state.buffers.back();
   } else {
     const auto numBuckets = static_cast<int32_t>(
         bits::nextPowerOfTwo(FLAGS_wave_init_group_by_buckets));
@@ -1399,23 +1448,16 @@ void Program::getOperatorStates(WaveStream& stream, std::vector<void*>& ptrs) {
   ptrs.resize(operatorStates_.size());
   for (auto i = 0; i < operatorStates_.size(); ++i) {
     auto& operatorState = *operatorStates_[i];
-    if (operatorState.isGlobal) {
-      auto* taskStates = stream.taskStateMap();
-      std::lock_guard<std::mutex> l(taskStates->mutex);
-      auto* state = stream.operatorState(operatorState.stateId);
-      if (!state) {
-        VELOX_CHECK_NOT_NULL(operatorState.create);
-        state = stream.newState(operatorState);
-      }
-      ptrs[i] = state->devicePtr();
-    } else {
-      auto* state = stream.operatorState(operatorState.stateId);
-      if (!state) {
-        VELOX_CHECK_NOT_NULL(operatorState.create);
-        state = stream.newState(operatorState);
-      }
-      ptrs[i] = state->devicePtr();
+    auto* states = operatorState.isDriverLocal ? stream.driverStateMap()
+                                               : stream.taskStateMap();
+    std::lock_guard<std::mutex> lock(states->mutex);
+    const auto it = states->states.find(operatorState.stateId);
+    auto* state = it == states->states.end() ? nullptr : it->second.get();
+    if (!state) {
+      VELOX_CHECK_NOT_NULL(operatorState.create);
+      state = stream.newState(operatorState);
     }
+    ptrs[i] = state->devicePtr();
   }
 }
 
@@ -1511,6 +1553,23 @@ AdvanceResult Program::canAdvance(
       state = stream.operatorState(stateId.value());
     }
     auto result = instruction->canAdvance(stream, control, state, i);
+    if (!result.empty()) {
+      result.instructionIdx = i;
+      result.programIdx = programIdx;
+      return result;
+    }
+  }
+  return {};
+}
+
+AdvanceResult Program::finish(WaveStream& stream, int32_t programIdx) {
+  for (auto i = static_cast<int32_t>(instructions_.size()) - 1; i >= 0; --i) {
+    auto* instruction = instructions_[i].get();
+    OperatorState* state = nullptr;
+    if (auto stateId = instruction->stateId()) {
+      state = stream.operatorState(stateId.value());
+    }
+    auto result = instruction->finish(stream, state);
     if (!result.empty()) {
       result.instructionIdx = i;
       result.programIdx = programIdx;

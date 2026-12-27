@@ -186,6 +186,23 @@ TEST_F(HiveConnectorSerDeTest, hiveTableHandle) {
               "c4", core::SortOrder{true, true})}));
   ASSERT_NE(bucketedTableHandle->bucketProperty(), nullptr);
   testSerde(*bucketedTableHandle);
+
+  auto completeTableHandle = std::make_shared<HiveTableHandle>(
+      exec::test::kHiveConnectorId,
+      "hive_table",
+      common::SubfieldFilters{},
+      parseExpr("c1 > c4", rowType),
+      rowType,
+      /*indexColumns=*/std::vector<std::string>{},
+      /*tableParameters=*/std::unordered_map<std::string, std::string>{},
+      /*filterColumnHandles=*/std::vector<HiveColumnHandlePtr>{},
+      /*sampleRate=*/1.0,
+      /*dbName=*/"",
+      /*dataColumnFieldIds=*/std::vector<int32_t>{},
+      /*bucketProperty=*/nullptr,
+      /*requiredSubfieldsComplete=*/true);
+  ASSERT_TRUE(completeTableHandle->requiredSubfieldsComplete());
+  testSerde(*completeTableHandle);
 }
 
 TEST_F(HiveConnectorSerDeTest, hiveColumnHandle) {

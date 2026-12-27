@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+
 #include "velox/dwio/nimble/common/MetricsLogger.h"
 
 namespace facebook::nimble::test {
@@ -92,6 +94,34 @@ TEST(MetricsLoggerTest, fileCloseMetricsSerialize) {
   EXPECT_EQ(obj["encodingWallNs"].asInt(), 3000000);
 }
 
+// --- FileOpenMetrics::serialize ---
+
+TEST(MetricsLoggerTest, fileOpenMetricsSerialize) {
+  FileOpenMetrics metrics;
+  metrics.readerBuildTime = "2026-12-17T00:00:00Z";
+  metrics.readerPackage = "presto_cpp";
+  metrics.readerCapabilities = 0x5;
+  metrics.readerRevision = "abc123";
+
+  auto obj = metrics.serialize();
+  EXPECT_EQ(obj["reader_build_time"].asString(), "2026-12-17T00:00:00Z");
+  EXPECT_EQ(obj["reader_package"].asString(), "presto_cpp");
+  EXPECT_EQ(obj["reader_capabilities"].asInt(), 5);
+  EXPECT_EQ(obj["reader_revision"].asString(), "abc123");
+}
+
+TEST(MetricsLoggerTest, fileOpenMetricsDefaults) {
+  FileOpenMetrics metrics;
+  EXPECT_EQ(metrics.readerCapabilities, FileOpenMetrics::kCurrentCapabilities);
+  auto obj = metrics.serialize();
+  EXPECT_TRUE(obj["reader_build_time"].asString().empty());
+  EXPECT_TRUE(obj["reader_package"].asString().empty());
+  EXPECT_EQ(
+      obj["reader_capabilities"].asInt(),
+      static_cast<int64_t>(FileOpenMetrics::kCurrentCapabilities));
+  EXPECT_TRUE(obj["reader_revision"].asString().empty());
+}
+
 // --- LoggingScope ---
 
 TEST(MetricsLoggerTest, loggingScopeNullInitially) {
@@ -133,6 +163,7 @@ TEST(MetricsLoggerTest, defaultMethodsAreNoOps) {
   logger.logStripeLoad(StripeLoadMetrics{});
   logger.logStripeFlush(StripeFlushMetrics{});
   logger.logFileClose(FileCloseMetrics{});
+  logger.logFileOpen(FileOpenMetrics{});
   logger.logCompressionContext("test context");
 }
 

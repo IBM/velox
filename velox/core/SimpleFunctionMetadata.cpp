@@ -14,12 +14,14 @@
  * limitations under the License.
  */
 #include "velox/core/SimpleFunctionMetadata.h"
-#include <boost/algorithm/string/case_conv.hpp>
+#include <folly/String.h>
 
 namespace facebook::velox::core::detail {
 
 std::string strToLowerCopy(const std::string& str) {
-  return boost::algorithm::to_lower_copy(str);
+  auto lower = str;
+  folly::toLowerAscii(lower);
+  return lower;
 }
 
 } // namespace facebook::velox::core::detail

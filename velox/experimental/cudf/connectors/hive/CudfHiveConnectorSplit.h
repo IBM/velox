@@ -76,6 +76,10 @@ struct CudfHiveConnectorSplit
   /// 'properties' first and else from the $file_size info column.
   std::optional<int64_t> fileSize() const;
 
+  /// Positive modification time from properties or $file_modified_time.
+  /// Zero and negative values mean the file version is unknown.
+  std::optional<int64_t> fileModificationTime() const;
+
   const cudf::io::source_info& getCudfSourceInfo() const {
     return *cudfSourceInfo;
   }

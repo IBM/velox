@@ -264,11 +264,17 @@ bool AggregateRegistry::registerGenerator(
 
 const AggregateGenerator* AggregateRegistry::getGenerator(
     const AggregateUpdate& update) {
-  auto it = generators_.find(update.name);
-  if (it == generators_.end()) {
+  const auto* generator = findGenerator(update.name);
+  if (generator == nullptr) {
     VELOX_USER_FAIL("No aggregate {}", update.name);
   }
-  return it->second.get();
+  return generator;
+}
+
+const AggregateGenerator* AggregateRegistry::findGenerator(
+    std::string_view name) const {
+  auto it = generators_.find(std::string(name));
+  return it == generators_.end() ? nullptr : it->second.get();
 }
 
 void registerWave() {

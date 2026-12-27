@@ -488,7 +488,8 @@ CudfHiveDataSource::CudfHiveDataSource(
     facebook::velox::FileHandleFactory* fileHandleFactory,
     folly::Executor* executor,
     const ConnectorQueryCtx* connectorQueryCtx,
-    const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig)
+    const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
+    std::shared_ptr<ParquetFooterCache> footerCache)
     : CudfHiveDataSource(
           outputType,
           tableHandle,
@@ -497,7 +498,9 @@ CudfHiveDataSource::CudfHiveDataSource(
           executor,
           connectorQueryCtx,
           cudfHiveConfig,
-          PartitionKeySource::kDataSource) {}
+          PartitionKeySource::kDataSource) {
+  footerCache_ = std::move(footerCache);
+}
 
 CudfHiveDataSource::CudfHiveDataSource(
     const RowTypePtr& outputType,
@@ -711,7 +714,7 @@ CudfHiveDataSource::CudfHiveDataSource(
 }
 
 std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
-  return std::make_unique<CudfSplitReader>(
+  auto reader = std::make_unique<CudfSplitReader>(
       split_,
       tableHandle_,
       readerOutputType_,
@@ -723,6 +726,22 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
       ioStatistics_,
       ioStats_,
       subfieldFilterAst_);
+  // The host statistics test takes the subfield filters the pushed-down AST
+  // was built from, prepared for the first split that is going to be opened.
+  // Only Hive splits get it. CudfIcebergDataSource::createCudfSplitReader()
+  // replaces this function and leaves its splits to cuDF's statistics pass:
+  // the test finds a filtered column in the file by its table name, while an
+  // Iceberg column is identified by its field id
+  // (velox-foundation/velox#20173). Code the two data sources share must not
+  // set it.
+  if (!subfieldFilters_.empty() && !remainingFilterRejectsAllRows_) {
+    if (!hostRowGroupPruningFilters_.has_value()) {
+      hostRowGroupPruningFilters_ =
+          prepareRowGroupPruningFilters(subfieldFilters_, *getTableRowType());
+    }
+    reader->setHostRowGroupPruning(&*hostRowGroupPruningFilters_);
+  }
+  return reader;
 }
 
 void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
@@ -788,6 +807,13 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   }
 
   cudfSplitReader_ = createCudfSplitReader();
+  if (footerCache_ && split->cacheable) {
+    const auto* hiveSplit =
+        dynamic_cast<const HiveConnectorSplit*>(split.get());
+    if (!hiveSplit || !hiveSplit->extraFileInfo) {
+      cudfSplitReader_->setFooterCache(footerCache_);
+    }
+  }
 
   // No row of the split can pass the filter, so open nothing.
   if (remainingFilterRejectsAllRows_) {
@@ -849,8 +875,9 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
     }
   }
   cudfSplitReader_->prepareSplit(runtimeStats_);
+  cudfStatsTestedStrides_ += cudfSplitReader_->statsTestedStrides();
 
-  // An ignored missing file leaves nothing to read.
+  // Missing files and splits covering no rows need no partition scalars.
   if (cudfSplitReader_->emptySplit()) {
     return;
   }
@@ -905,6 +932,10 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
       preparedSource->runtimeStats_.processedSplits;
   runtimeStats_.skippedSplitBytes +=
       preparedSource->runtimeStats_.skippedSplitBytes;
+  runtimeStats_.skippedStrides += preparedSource->runtimeStats_.skippedStrides;
+  runtimeStats_.processedStrides +=
+      preparedSource->runtimeStats_.processedStrides;
+  cudfStatsTestedStrides_ += preparedSource->cudfStatsTestedStrides_;
   completedBytes_ += preparedSource->completedBytes_;
   completedRows_ += preparedSource->completedRows_;
 
@@ -1088,6 +1119,10 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
 std::unordered_map<std::string, RuntimeMetric>
 CudfHiveDataSource::getRuntimeStats() {
   auto result = runtimeStats_.toRuntimeMetricMap();
+  if (cudfStatsTestedStrides_ > 0) {
+    result.emplace(
+        kCudfStatsTestedStrides, RuntimeMetric(cudfStatsTestedStrides_));
+  }
   io::addIoStatsToRuntimeStats(*ioStatistics_, "", result);
   if (const auto it = result.find(std::string(io::kStorageReadBytes));
       it != result.end()) {

@@ -37,6 +37,10 @@ See https://github.com/google/re2/wiki/Syntax for more information.
         SELECT like('abc', '%b%'); -- true
         SELECT like('a_c', '%#_%', '#'); -- true
 
+.. spark:function:: regexp(string, pattern) -> boolean
+
+    This is an alias for :spark:func:`rlike`.
+
 .. spark:function:: regexp_extract(string, pattern) -> varchar
 
     Returns the first substring matched by the regular expression ``pattern``
@@ -73,6 +77,17 @@ See https://github.com/google/re2/wiki/Syntax for more information.
 
         SELECT regexp_extract_all('1a 2b 14m', '(\d+)([a-z]+)', 2); -- ['a', 'b', 'm']
 
+    For both signatures, after an empty match the search resumes at the next
+    character, i.e. UTF-8 code point, as in Spark::
+
+        SELECT regexp_extract_all('ΟΣ', 'x*', 0); -- ['', '', '']
+
+    Unlike Spark, the search does not resume between the two UTF-16 code units
+    of a character outside the Basic Multilingual Plane, such as an emoji, so
+    an empty match there is not returned::
+
+        SELECT regexp_extract_all('😀', 'x*', 0); -- ['', ''] (Spark returns ['', '', ''])
+
 .. spark:function:: regexp_instr(string, pattern) -> integer
 
     Returns the 1-based character position of the first substring in ``string``
@@ -86,6 +101,10 @@ See https://github.com/google/re2/wiki/Syntax for more information.
         SELECT regexp_instr('hello world', 'world'); -- 7
         SELECT regexp_instr('abc123def', '[0-9]+'); -- 4
         SELECT regexp_instr('hello', 'xyz'); -- 0
+
+.. spark:function:: regexp_like(string, pattern) -> boolean
+
+    This is an alias for :spark:func:`rlike`.
 
 .. spark:function:: rlike(string, pattern) -> boolean
 

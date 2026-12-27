@@ -71,6 +71,11 @@ class StreamChunker {
   /// Returns the next chunk of stream data.
   virtual std::optional<StreamDataView> next() = 0;
 
+  /// Returns all remaining chunks as simultaneously valid views (until
+  /// compact() is called). Subclasses that reuse an internal buffer across
+  /// next() calls must override this so returned views remain disjoint.
+  virtual std::vector<StreamDataView> drain();
+
   /// Erases processed data to reclaim memory.
   virtual void compact() = 0;
 
@@ -81,6 +86,9 @@ class StreamChunker {
   struct ChunkSize {
     size_t dataElementCount{0};
     size_t nullElementCount{0};
+
+    // Cumulative raw bytes (data, nulls, and string payload) selected for the
+    // current chunk.
     uint64_t rollingChunkSize{0};
     uint64_t extraMemory{0};
   };
@@ -606,15 +614,55 @@ class NullableContentStringStreamChunker final : public StreamChunker {
     if (omitStream_) {
       return std::nullopt;
     }
-    const auto& chunkSize = nextChunkSize();
+    const auto chunkSize = nextChunkSize();
     if (chunkSize.rollingChunkSize == 0) {
       return std::nullopt;
     }
+    return materializeChunk(chunkSize, /*resetOutput=*/true);
+  }
 
-    // Content
+  std::vector<StreamDataView> drain() override {
+    std::vector<StreamDataView> views;
+    if (omitStream_) {
+      return views;
+    }
+    const auto firstChunk = nextChunkSize();
+    if (firstChunk.rollingChunkSize == 0) {
+      return views;
+    }
     auto& output = streamData_->mutableStringViews();
     output.resize(0);
-    output.reserve(chunkSize.dataElementCount);
+
+    // Reserve an upper bound across all remaining chunks so output.data()
+    // never reallocates and each view stays disjoint until compact().
+    output.reserve(streamData_->mutableData().lengths.size() - lengthsOffset_);
+    const void* const reservedBase = output.data();
+    views.push_back(materializeChunk(firstChunk, /*resetOutput=*/false));
+    while (true) {
+      const auto chunkSize = nextChunkSize();
+      if (chunkSize.rollingChunkSize == 0) {
+        break;
+      }
+      views.push_back(materializeChunk(chunkSize, /*resetOutput=*/false));
+      NIMBLE_CHECK_EQ(
+          static_cast<const void*>(output.data()),
+          reservedBase,
+          "stringViews reallocated during drain()");
+    }
+    return views;
+  }
+
+ private:
+  StreamDataView materializeChunk(
+      const ChunkSize& chunkSize,
+      bool resetOutput) {
+    // Content
+    auto& output = streamData_->mutableStringViews();
+    if (resetOutput) {
+      output.resize(0);
+      output.reserve(chunkSize.dataElementCount);
+    }
+    const size_t outputStart = output.size();
     auto mutableData = streamData_->mutableData();
     auto& mutableLengths = mutableData.lengths;
     auto& mutableBuffer = mutableData.buffer;
@@ -627,7 +675,7 @@ class NullableContentStringStreamChunker final : public StreamChunker {
       currentBufferOffset += currentLength;
     }
     std::string_view dataChunk = {
-        reinterpret_cast<const char*>(output.data()),
+        reinterpret_cast<const char*>(output.data() + outputStart),
         chunkSize.dataElementCount * sizeof(std::string_view)};
 
     // Nulls
@@ -655,7 +703,6 @@ class NullableContentStringStreamChunker final : public StreamChunker {
         static_cast<uint32_t>(chunkSize.dataElementCount)};
   }
 
- private:
   ChunkSize nextChunkSize() {
     const auto& stringLengths = streamData_->mutableData().lengths;
     const auto& nonNulls = streamData_->mutableNonNulls();

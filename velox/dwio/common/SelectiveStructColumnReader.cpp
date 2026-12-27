@@ -418,7 +418,7 @@ void SelectiveStructColumnReaderBase::next(
           BaseVector::wrapInConstant(numValues, 0, childSpec->constantValue());
       if (childSpec->deltaUpdate()) {
         VELOX_CHECK(!childSpec->hasFilter());
-        childSpec->deltaUpdate()->update(rows, childField);
+        childSpec->deltaUpdate()->update(outputRows(), childField);
       }
     } else if (
         childSpec->columnType() ==
@@ -507,6 +507,7 @@ void SelectiveStructColumnReaderBase::read(
         rows.back(), rows.size() - 1, "Top level should have a dense row set");
     fillOutputRowsFromMutation(rows.size());
     if (outputRows_.empty()) {
+      recordParentNullsInChildren(offset, rows);
       readOffset_ = offset + rows.back() + 1;
       return;
     }
@@ -638,16 +639,12 @@ bool SelectiveStructColumnReaderBase::isChildMissing(
            TypeKind::MAP // If this is the case it means this is a flat map,
                          // so it can't have "missing" fields.
        ) &&
-      // Name-based missing-field check applies to row types when the mapping
-      // mode resolves columns by name or by Parquet field ID.  In field-ID
-      // mode getParquetColumnInfo() renames each file column to match the
-      // requested name, so containsChild() correctly identifies missing ones.
-      // Channel-based detection is only reliable for kPosition mode, where
-      // channel i maps directly to file column i.
-      ((fileType_->type()->isRow() &&
-        (columnReaderOptions_.columnMappingMode_ == ColumnMappingMode::kName ||
-         columnReaderOptions_.columnMappingMode_ ==
-             ColumnMappingMode::kParquetFieldId))
+      // The struct readers bind the children of a row by name in every mapping
+      // mode, so a child is missing when the file row has no child of its
+      // name. The file children are renamed before binding: by position to a
+      // given file schema in kPosition mode, and to the requested names with
+      // the same field IDs in the field-ID modes.
+      (fileType_->type()->isRow()
            ? !asRowType(fileType_->type())->containsChild(childSpec.fieldName())
            : childSpec.channel() >= fileType_->size());
 }

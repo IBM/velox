@@ -255,10 +255,10 @@ void appendProjectionStreams(
           stringStreams);
       return;
     }
-    case Kind::SlidingWindowMap: {
+    case Kind::MapWithOffsets: {
       // The offsets index the distinct maps of their own stripe, so a batch
       // holding them is decoded on its own.
-      const auto& map = type.asSlidingWindowMap();
+      const auto& map = type.asMapWithOffsets();
       append(map.offsetsDescriptor(), /*isBarrierStream=*/true);
       append(map.lengthsDescriptor(), /*isBarrierStream=*/true);
       appendProjectionStreams(
@@ -372,8 +372,8 @@ const TypeBuilder& allSubscriptValueType(
       return type.asSlidingWindowArray().elements();
     case Kind::Map:
       return type.asMap().values();
-    case Kind::SlidingWindowMap:
-      return type.asSlidingWindowMap().values();
+    case Kind::MapWithOffsets:
+      return type.asMapWithOffsets().values();
     case Kind::Scalar:
     case Kind::TimestampMicroNano:
     case Kind::Row:
@@ -480,8 +480,8 @@ velox::TypePtr convertToVeloxType(const Type& type) {
           convertToVeloxType(*mapType.keys()),
           convertToVeloxType(*mapType.values()));
     }
-    case Kind::SlidingWindowMap: {
-      const auto& mapType = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& mapType = type.asMapWithOffsets();
       return std::make_shared<const velox::MapType>(
           convertToVeloxType(*mapType.keys()),
           convertToVeloxType(*mapType.values()));
@@ -600,8 +600,53 @@ ScalarKind toScalarKind(velox::TypeKind kind) {
 // For MAP types, children are keyed by name (stored as strings in a separate
 // map) — since Map children don't have positional indices, we use a name-based
 // map and convert to FlatMap during nimble type construction.
+//
+// Collects the selected names of a node as the subfields resolve, and sorts
+// them and drops duplicates once all are added (finish()), instead of keeping a
+// sorted set: a projection can select thousands of keys of a FlatMap, and a set
+// allocates a node per key.
+class SelectedNames {
+ public:
+  void add(std::string name) {
+    names_.push_back(std::move(name));
+  }
+
+  // Sorts the names alphabetically and drops duplicates. Call once every name
+  // is added, before reading the names. Names that arrive sorted, such as the
+  // keys of a FlatMap that the writer stored in key order, skip the sort.
+  void finish() {
+    if (!std::is_sorted(names_.begin(), names_.end())) {
+      std::sort(names_.begin(), names_.end());
+    }
+    names_.erase(std::unique(names_.begin(), names_.end()), names_.end());
+  }
+
+  bool contains(std::string_view name) const {
+    return std::binary_search(names_.begin(), names_.end(), name);
+  }
+
+  bool empty() const {
+    return names_.empty();
+  }
+
+  size_t size() const {
+    return names_.size();
+  }
+
+  std::vector<std::string>::const_iterator begin() const {
+    return names_.begin();
+  }
+
+  std::vector<std::string>::const_iterator end() const {
+    return names_.end();
+  }
+
+ private:
+  std::vector<std::string> names_;
+};
+
 using VeloxSelectedChildrenMap =
-    folly::F14FastMap<const velox::Type*, std::set<std::string>>;
+    folly::F14FastMap<const velox::Type*, SelectedNames>;
 
 // Resolves a single subfield path against a velox type tree, populating
 // selectedChildren with which children to include at each Row/Map node.
@@ -639,12 +684,12 @@ void resolveVeloxSubfield(
           name,
           row.toString());
 
-      selectedChildren[current].insert(name);
+      selectedChildren[current].add(name);
       current = row.childAt(*childIdx).get();
     } else if (
         kind == SubfieldKind::kStringSubscript ||
         kind == SubfieldKind::kLongSubscript) {
-      const auto keyName = (kind == SubfieldKind::kStringSubscript)
+      auto keyName = (kind == SubfieldKind::kStringSubscript)
           ? element->asChecked<Subfield::StringSubscript>()->index()
           : std::to_string(
                 element->asChecked<Subfield::LongSubscript>()->index());
@@ -656,7 +701,7 @@ void resolveVeloxSubfield(
           keyName,
           subfield.toString());
 
-      selectedChildren[current].insert(keyName);
+      selectedChildren[current].add(std::move(keyName));
       // All map keys share the same value type, so descend into it.
       current = current->asMap().valueType().get();
       throughSubscript = true;
@@ -686,9 +731,9 @@ void selectWhole(
   }
 }
 
-// Resolves 'projectedSubfields' against 'type' into 'selectedChildren'. A
-// struct that some subfield selects whole keeps every field, whatever other
-// subfields select inside it.
+// Resolves 'projectedSubfields' against 'type' into 'selectedChildren', with
+// the names of each node sorted. A struct that some subfield selects whole
+// keeps every field, whatever other subfields select inside it.
 void resolveVeloxSubfields(
     const velox::RowType& type,
     const std::vector<velox::common::Subfield>& projectedSubfields,
@@ -699,6 +744,9 @@ void resolveVeloxSubfields(
   }
   for (const auto* wholeStruct : wholeStructs) {
     selectWhole(*wholeStruct, selectedChildren);
+  }
+  for (auto& [_, names] : selectedChildren) {
+    names.finish();
   }
 }
 
@@ -712,7 +760,7 @@ void resolveVeloxSubfields(
 // - If the node is NOT in selectedChildren: converts the full subtree.
 //   Encoding hints (useDictionaryArray, useSlidingWindowArray,
 //   useDeduplicatedMap, useFlatMap) create ArrayWithOffsets,
-//   SlidingWindowArray, SlidingWindowMap, or FlatMap respectively. These flags
+//   SlidingWindowArray, MapWithOffsets, or FlatMap respectively. These flags
 //   are only set for top-level children by the caller. A FlatMap passes
 //   useDictionaryArray, useSlidingWindowArray and useDeduplicatedMap on to the
 //   value of every key, because the writer applies dictionaryArrayColumns,
@@ -722,9 +770,18 @@ void resolveVeloxSubfields(
 // When useFlatMap is true and the MAP column is projected without key
 // subscripts, fails because key names/order cannot be recovered from the
 // velox type alone.
+//
+// 'source' is the node of the source nimble schema that 'type' was converted
+// from, or null when the caller has only a velox type. With a source node,
+// every array and map takes the kind of its source node at any depth, in place
+// of useDictionaryArray, useSlidingWindowArray and useDeduplicatedMap. The
+// writer makes only top-level columns FlatMaps, so the caller still passes
+// useFlatMap. A FlatMap below the top level builds a plain Map, which the
+// stream walk rejects.
 std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
     SchemaBuilder& builder,
     const velox::Type& type,
+    const Type* source,
     const VeloxSelectedChildrenMap& selectedChildren,
     bool useDictionaryArray = false,
     bool useSlidingWindowArray = false,
@@ -757,6 +814,10 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
 
     case velox::TypeKind::ARRAY: {
       const auto& arrayType = type.asArray();
+      if (source != nullptr) {
+        useDictionaryArray = source->isArrayWithOffsets();
+        useSlidingWindowArray = source->isSlidingWindowArray();
+      }
 
       // TODO: Support complex elements once the ArrayWithOffsets and
       // SlidingWindowArray writers do. Both take only scalar elements.
@@ -770,19 +831,28 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
       if (useDictionaryArray) {
         auto nimbleType = builder.createArrayWithOffsetsTypeBuilder();
         nimbleType->setChildren(buildProjectedNimbleType(
-            builder, *arrayType.elementType(), selectedChildren));
+            builder,
+            *arrayType.elementType(),
+            source == nullptr ? nullptr
+                              : source->asArrayWithOffsets().elements().get(),
+            selectedChildren));
         return nimbleType;
       }
       if (useSlidingWindowArray) {
         auto nimbleType = builder.createSlidingWindowArrayTypeBuilder();
         nimbleType->setChildren(buildProjectedNimbleType(
-            builder, *arrayType.elementType(), selectedChildren));
+            builder,
+            *arrayType.elementType(),
+            source == nullptr ? nullptr
+                              : source->asSlidingWindowArray().elements().get(),
+            selectedChildren));
         return nimbleType;
       }
       auto nimbleType = builder.createArrayTypeBuilder();
       nimbleType->setChildren(buildProjectedNimbleType(
           builder,
           *arrayType.elementType(),
+          source == nullptr ? nullptr : source->asArray().elements().get(),
           selectedChildren,
           /*useDictionaryArray=*/false,
           /*useSlidingWindowArray=*/false,
@@ -793,6 +863,9 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
 
     case velox::TypeKind::MAP: {
       const auto& mapType = type.asMap();
+      if (source != nullptr) {
+        useDeduplicatedMap = source->isMapWithOffsets();
+      }
       if (hasSelectedChildren) {
         NIMBLE_CHECK(
             useFlatMap,
@@ -801,13 +874,22 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
             type.toString());
         auto keyScalarKind = toScalarKind(mapType.keyType()->kind());
         auto flatMap = builder.createFlatMapTypeBuilder(keyScalarKind);
-        // std::set is already sorted alphabetically.
+
+        // The writer gives every FlatMap at least one key, a dummy one when all
+        // maps are empty, and the values of all keys the same kinds. So every
+        // key, a missing one included, takes its kinds from the first key,
+        // which the velox value type comes from as well.
+        const auto* sourceValue =
+            source == nullptr ? nullptr : source->asFlatMap().childAt(0).get();
+
+        // The names are sorted alphabetically.
         for (const auto& key : it->second) {
           flatMap->addChild(
               key,
               buildProjectedNimbleType(
                   builder,
                   *mapType.valueType(),
+                  sourceValue,
                   selectedChildren,
                   useDictionaryArray,
                   useSlidingWindowArray,
@@ -825,10 +907,13 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
           "nimble-schema-based buildProjectedNimbleType overload instead.");
 
       if (useDeduplicatedMap) {
-        auto nimbleType = builder.createSlidingWindowMapTypeBuilder();
+        const auto* sourceMap =
+            source == nullptr ? nullptr : &source->asMapWithOffsets();
+        auto nimbleType = builder.createMapWithOffsetsTypeBuilder();
         auto key = buildProjectedNimbleType(
             builder,
             *mapType.keyType(),
+            sourceMap == nullptr ? nullptr : sourceMap->keys().get(),
             selectedChildren,
             /*useDictionaryArray=*/false,
             /*useSlidingWindowArray=*/false,
@@ -837,6 +922,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
         auto value = buildProjectedNimbleType(
             builder,
             *mapType.valueType(),
+            sourceMap == nullptr ? nullptr : sourceMap->values().get(),
             selectedChildren,
             /*useDictionaryArray=*/false,
             /*useSlidingWindowArray=*/false,
@@ -846,10 +932,15 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
         return nimbleType;
       }
 
+      // A FlatMap or Hybrid FlatMap below the top level builds from the velox
+      // type alone, and the stream walk rejects it.
+      const auto* sourceMap =
+          source != nullptr && source->isMap() ? &source->asMap() : nullptr;
       auto nimbleType = builder.createMapTypeBuilder();
       auto key = buildProjectedNimbleType(
           builder,
           *mapType.keyType(),
+          sourceMap == nullptr ? nullptr : sourceMap->keys().get(),
           selectedChildren,
           /*useDictionaryArray=*/false,
           /*useSlidingWindowArray=*/false,
@@ -858,6 +949,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
       auto value = buildProjectedNimbleType(
           builder,
           *mapType.valueType(),
+          sourceMap == nullptr ? nullptr : sourceMap->values().get(),
           selectedChildren,
           /*useDictionaryArray=*/false,
           /*useSlidingWindowArray=*/false,
@@ -884,6 +976,8 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
               buildProjectedNimbleType(
                   builder,
                   *rowType.childAt(i),
+                  source == nullptr ? nullptr
+                                    : source->asRow().childAt(i).get(),
                   selectedChildren,
                   /*useDictionaryArray=*/false,
                   /*useSlidingWindowArray=*/false,
@@ -900,6 +994,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
             buildProjectedNimbleType(
                 builder,
                 *rowType.childAt(i),
+                source == nullptr ? nullptr : source->asRow().childAt(i).get(),
                 selectedChildren,
                 /*useDictionaryArray=*/false,
                 /*useSlidingWindowArray=*/false,
@@ -967,9 +1062,9 @@ std::shared_ptr<TypeBuilder> buildHybridFlatMapValueType(
       result->setChildren(std::move(keys), std::move(values));
       return withAttributes(std::move(result));
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = source.asSlidingWindowMap();
-      auto result = builder.createSlidingWindowMapTypeBuilder();
+    case Kind::MapWithOffsets: {
+      const auto& map = source.asMapWithOffsets();
+      auto result = builder.createMapWithOffsetsTypeBuilder();
       auto keys = buildHybridFlatMapValueType(builder, *map.keys());
       auto values = buildHybridFlatMapValueType(builder, *map.values());
       result->setChildren(std::move(keys), std::move(values));
@@ -1028,10 +1123,13 @@ std::shared_ptr<HybridFlatMapTypeBuilder> buildProjectedHybridFlatMapType(
   return result;
 }
 
-} // namespace
-
-std::shared_ptr<const Type> buildProjectedNimbleType(
+// Builds the projected nimble schema of 'type'. 'sourceRow' is the source
+// nimble schema that 'type' was converted from, whose nodes give every array
+// and map its kind. It is null when the caller has only 'type', and then
+// 'columnEncodings' gives the kinds of the top-level columns.
+std::shared_ptr<const Type> buildProjectedRoot(
     const velox::RowType& type,
+    const RowType* sourceRow,
     const std::vector<velox::common::Subfield>& projectedSubfields,
     const ColumnEncodings& columnEncodings,
     const ProjectedHybridFlatMaps& projectedHybridFlatMaps,
@@ -1075,13 +1173,18 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
         name);
     const bool useDeduplicatedMap =
         columnEncodings.deduplicatedMapColumns.contains(name);
-    const bool useFlatMap = columnEncodings.flatMapColumns.contains(name);
+    const auto* source =
+        sourceRow == nullptr ? nullptr : sourceRow->childAt(i).get();
+    const bool useFlatMap = source == nullptr
+        ? columnEncodings.flatMapColumns.contains(name)
+        : source->isFlatMap();
 
     root->addChild(
         name,
         buildProjectedNimbleType(
             builder,
             *type.childAt(i),
+            source,
             selectedChildren,
             useDictionaryArray,
             useSlidingWindowArray,
@@ -1090,6 +1193,23 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
   }
 
   return SchemaReader::getSchema(builder.schemaNodes(), pool);
+}
+
+} // namespace
+
+std::shared_ptr<const Type> buildProjectedNimbleType(
+    const velox::RowType& type,
+    const std::vector<velox::common::Subfield>& projectedSubfields,
+    const ColumnEncodings& columnEncodings,
+    const ProjectedHybridFlatMaps& projectedHybridFlatMaps,
+    velox::memory::MemoryPool* pool) {
+  return buildProjectedRoot(
+      type,
+      /*sourceRow=*/nullptr,
+      projectedSubfields,
+      columnEncodings,
+      projectedHybridFlatMaps,
+      pool);
 }
 
 //
@@ -1112,6 +1232,36 @@ using SelectedChildrenMap = folly::F14FastMap<const Type*, std::set<size_t>>;
 // `buildProjectedNimbleType`).
 using MissingChildrenMap =
     folly::F14FastMap<const Type*, std::set<std::string>>;
+
+// Maps the name of each key of a FlatMap that a subfield subscripts to the
+// key's position, built on the first subscript of the FlatMap.
+// FlatMapType::findChild() scans the keys, and a projection can select
+// thousands of keys of a FlatMap of thousands, such as every key of a FlatMap
+// read as a map.
+using FlatMapKeyIndices = folly::
+    F14FastMap<const FlatMapType*, folly::F14FastMap<std::string_view, size_t>>;
+
+// Returns the position of the key 'name' of 'flatMap', or nullopt when the
+// FlatMap has no such key. Indexes the keys of 'flatMap' in 'keyIndices' on
+// the first call for it.
+std::optional<size_t> findFlatMapKey(
+    const FlatMapType& flatMap,
+    std::string_view name,
+    FlatMapKeyIndices& keyIndices) {
+  auto [it, inserted] = keyIndices.try_emplace(&flatMap);
+  auto& indices = it->second;
+  if (inserted) {
+    indices.reserve(flatMap.childrenCount());
+    for (size_t i = 0; i < flatMap.childrenCount(); ++i) {
+      indices.emplace(flatMap.nameAt(i), i);
+    }
+  }
+  const auto key = indices.find(name);
+  if (key == indices.end()) {
+    return std::nullopt;
+  }
+  return key->second;
+}
 
 inline void appendProjectedStream(
     std::vector<uint32_t>& projectedStreamOffsets,
@@ -1148,13 +1298,15 @@ void validateProjectedHybridFlatMapSchema(const Type& schema) {
 // (by name). A Hybrid FlatMap key selects the index of the group containing
 // it; a key in no group leaves the column's group set unchanged, possibly
 // empty. Appends to 'wholeStructs' the struct the path selects whole, under
-// the same rule as resolveVeloxSubfield().
+// the same rule as resolveVeloxSubfield(). Finds FlatMap keys through
+// 'flatMapKeyIndices'.
 void resolveSubfield(
     const Type* type,
     const velox::common::Subfield& subfield,
     SelectedChildrenMap& selectedChildren,
     MissingChildrenMap& missingChildren,
-    std::vector<const RowType*>& wholeStructs) {
+    std::vector<const RowType*>& wholeStructs,
+    FlatMapKeyIndices& flatMapKeyIndices) {
   const auto& path = subfield.path();
   NIMBLE_CHECK(!path.empty(), "Empty subfield path");
 
@@ -1219,7 +1371,7 @@ void resolveSubfield(
           keyName,
           subfield.toString());
       const auto& flatMap = current->asFlatMap();
-      const auto childIdx = flatMap.findChild(keyName);
+      const auto childIdx = findFlatMapKey(flatMap, keyName, flatMapKeyIndices);
       if (!childIdx.has_value()) {
         // Key not in source — recorded by name for placeholder emission. Any
         // remaining subfield path elements are discarded; the whole synthetic
@@ -1276,9 +1428,15 @@ void resolveSubfields(
     SelectedChildrenMap& selectedChildren,
     MissingChildrenMap& missingChildren) {
   std::vector<const RowType*> wholeStructs;
+  FlatMapKeyIndices flatMapKeyIndices;
   for (const auto& subfield : projectedSubfields) {
     resolveSubfield(
-        type, subfield, selectedChildren, missingChildren, wholeStructs);
+        type,
+        subfield,
+        selectedChildren,
+        missingChildren,
+        wholeStructs,
+        flatMapKeyIndices);
   }
   for (const auto* wholeStruct : wholeStructs) {
     selectWhole(*wholeStruct, selectedChildren);
@@ -1372,8 +1530,8 @@ void emitPlaceholderStreamOffsets(
           map.values().get(), projectedStreamOffsets, barrierStreams);
       return;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = valueType->asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = valueType->asMapWithOffsets();
       appendProjectedStream(
           projectedStreamOffsets,
           barrierStreams,
@@ -1406,19 +1564,26 @@ void projectStreamOffsets(
     std::vector<uint32_t>& projectedStreamOffsets,
     std::vector<bool>& barrierStreams);
 
-// Emits the FlatMap branch of `projectStreamOffsets`. Merges present keys
+// A key that a projection selects in a FlatMap.
+struct ProjectedFlatMapKey {
+  // Views the name of the key in the source FlatMap or in the missing
+  // children, which outlive the key.
+  std::string_view name;
+
+  // Index of the key in the source FlatMap, or nullopt for a key that the
+  // source lacks, whose streams map to no source stream.
+  std::optional<size_t> index;
+};
+
+// Returns the keys of 'flatMap' that the projection selects: present keys
 // (from `selectedChildren[flatMap]`, by source index) and missing keys (from
-// `missingChildren[flatMap]`, by name) into a single alphabetically-sorted
-// list — matching the velox-source builder's iteration over its
-// `std::set<std::string>` of requested keys — and emits per-key stream
-// offsets: the source's value-subtree offsets + inMap offset for present
-// keys, or UINT32_MAX placeholders for missing keys.
-void projectFlatmapStreamOffsets(
+// `missingChildren[flatMap]`, by name), in one alphabetically sorted list —
+// the order of the velox-source builder, which iterates the requested keys
+// sorted.
+std::vector<ProjectedFlatMapKey> projectedFlatMapKeys(
     const FlatMapType& flatMap,
     const SelectedChildrenMap& selectedChildren,
-    const MissingChildrenMap& missingChildren,
-    std::vector<uint32_t>& projectedStreamOffsets,
-    std::vector<bool>& barrierStreams) {
+    const MissingChildrenMap& missingChildren) {
   const auto* flatMapPtr = static_cast<const Type*>(&flatMap);
   const auto selectedIt = selectedChildren.find(flatMapPtr);
   const auto missingIt = missingChildren.find(flatMapPtr);
@@ -1432,47 +1597,61 @@ void projectFlatmapStreamOffsets(
       "Cannot project entire FlatMap column without key subscripts. "
       "Use key-level projection (e.g., map[\"key\"]).");
 
-  struct Entry {
-    std::string keyName;
-    // Missing keys use nullopt and emit UINT32_MAX placeholders for
-    // the value subtree and inMap stream.
-    std::optional<size_t> valueIndex;
-  };
-  std::vector<Entry> entries;
+  std::vector<ProjectedFlatMapKey> keys;
   if (selectedIt != selectedChildren.end()) {
-    entries.reserve(selectedIt->second.size());
+    keys.reserve(selectedIt->second.size());
     for (size_t idx : selectedIt->second) {
-      entries.push_back({std::string(flatMap.nameAt(idx)), idx});
+      keys.push_back({flatMap.nameAt(idx), idx});
     }
   }
   if (missingIt != missingChildren.end()) {
-    entries.reserve(entries.size() + missingIt->second.size());
+    keys.reserve(keys.size() + missingIt->second.size());
     for (const auto& keyName : missingIt->second) {
-      entries.push_back({keyName, std::nullopt});
+      keys.push_back({keyName, std::nullopt});
     }
   }
-  std::sort(
-      entries.begin(), entries.end(), [](const Entry& lhs, const Entry& rhs) {
-        return lhs.keyName < rhs.keyName;
-      });
 
+  // The selected keys come in source order, which needs no sort when the
+  // writer stored the keys in name order.
+  const auto byName = [](const ProjectedFlatMapKey& lhs,
+                         const ProjectedFlatMapKey& rhs) {
+    return lhs.name < rhs.name;
+  };
+  if (!std::is_sorted(keys.begin(), keys.end(), byName)) {
+    std::sort(keys.begin(), keys.end(), byName);
+  }
+  return keys;
+}
+
+// Emits the FlatMap branch of `projectStreamOffsets`: the stream offsets of
+// each key that projectedFlatMapKeys() returns, the source's value-subtree
+// offsets + inMap offset for present keys, or UINT32_MAX placeholders for
+// missing keys.
+void projectFlatmapStreamOffsets(
+    const FlatMapType& flatMap,
+    const SelectedChildrenMap& selectedChildren,
+    const MissingChildrenMap& missingChildren,
+    std::vector<uint32_t>& projectedStreamOffsets,
+    std::vector<bool>& barrierStreams) {
+  const auto keys =
+      projectedFlatMapKeys(flatMap, selectedChildren, missingChildren);
   appendProjectedStream(
       projectedStreamOffsets,
       barrierStreams,
       flatMap.nullsDescriptor().offset(),
       /*isBarrierStream=*/true);
   const auto* valueType = flatMap.childAt(0).get();
-  for (const auto& entry : entries) {
-    if (entry.valueIndex.has_value()) {
+  for (const auto& key : keys) {
+    if (key.index.has_value()) {
       projectStreamOffsets(
-          flatMap.childAt(*entry.valueIndex).get(),
+          flatMap.childAt(*key.index).get(),
           selectedChildren,
           projectedStreamOffsets,
           barrierStreams);
       appendProjectedStream(
           projectedStreamOffsets,
           barrierStreams,
-          flatMap.inMapDescriptorAt(*entry.valueIndex).offset(),
+          flatMap.inMapDescriptorAt(*key.index).offset(),
           /*isBarrierStream=*/false);
     } else {
       emitPlaceholderStreamOffsets(
@@ -1578,90 +1757,6 @@ void projectHybridFlatMapStreamOffsets(
   }
 }
 
-// Returns true if 'column' holds an ArrayWithOffsets, SlidingWindowArray or
-// SlidingWindowMap below the column itself or, in a FlatMap column, below its
-// values. The writer encodes every array or map of a listed column, but the
-// velox-source builder encodes only the column itself or a FlatMap value, so
-// it would rebuild the others as a plain Array or Map.
-bool holdsNestedEncodedType(const std::shared_ptr<const Type>& column) {
-  // Every FlatMap key has the value kinds of the first key.
-  const auto& root =
-      column->isFlatMap() ? column->asFlatMap().childAt(0) : column;
-  bool found{false};
-  SchemaReader::traverseSchema(
-      root,
-      [&](uint32_t level,
-          const Type& node,
-          const SchemaReader::NodeInfo& /*info*/) {
-        found |= level > 0 &&
-            (node.isArrayWithOffsets() || node.isSlidingWindowArray() ||
-             node.isSlidingWindowMap());
-      });
-  return found;
-}
-
-// Classifies each projected top-level column of the source nimble Row by
-// `Kind` to build the encoding hints the velox-source
-// `buildProjectedNimbleType` overload requires: FlatMap → flatMapColumns,
-// ArrayWithOffsets → dictionaryArrayColumns, SlidingWindowArray →
-// slidingWindowArrayColumns, SlidingWindowMap → deduplicatedMapColumns. Other
-// kinds produce no entry (plain encoding). A FlatMap whose values are
-// ArrayWithOffsets, SlidingWindowArray or SlidingWindowMap also lands in
-// dictionaryArrayColumns, slidingWindowArrayColumns or deduplicatedMapColumns,
-// so that its projected keys keep the value kind of the source streams.
-// Columns outside the projection need no entry, since the velox-source builder
-// skips them. A projected column that holds any of these kinds anywhere else
-// fails, even when its projected subfields leave it out.
-// Internal helper of `buildProjectedNimbleType` (nimble-source overload).
-ColumnEncodings getColumnEncodings(
-    const RowType& nimbleType,
-    const std::set<size_t>& columnIndices) {
-  ColumnEncodings encodings;
-  for (const auto columnIndex : columnIndices) {
-    const auto& name = nimbleType.nameAt(columnIndex);
-    const auto& column = nimbleType.childAt(columnIndex);
-
-    // A Hybrid FlatMap copies its value types from the file, so it keeps every
-    // encoding.
-    if (!column->isHybridFlatMap() && holdsNestedEncodedType(column)) {
-      NIMBLE_NOT_IMPLEMENTED(
-          "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
-          "SlidingWindowMap is not supported: {}",
-          name);
-    }
-    switch (column->kind()) {
-      case Kind::FlatMap: {
-        encodings.flatMapColumns.insert(std::string(name));
-        // The writer gives every FlatMap at least one key, a dummy one when all
-        // maps are empty, and the values of all keys the same kind, which the
-        // projections of missing keys follow as well.
-        const auto valueKind = column->asFlatMap().childAt(0)->kind();
-        if (valueKind == Kind::ArrayWithOffsets) {
-          encodings.dictionaryArrayColumns.insert(std::string(name));
-        } else if (valueKind == Kind::SlidingWindowArray) {
-          encodings.slidingWindowArrayColumns.insert(std::string(name));
-        } else if (valueKind == Kind::SlidingWindowMap) {
-          encodings.deduplicatedMapColumns.insert(std::string(name));
-        }
-        break;
-      }
-      case Kind::ArrayWithOffsets:
-        encodings.dictionaryArrayColumns.insert(std::string(name));
-        break;
-      case Kind::SlidingWindowArray:
-        encodings.slidingWindowArrayColumns.insert(std::string(name));
-        break;
-      case Kind::SlidingWindowMap:
-        encodings.deduplicatedMapColumns.insert(std::string(name));
-        break;
-      default:
-        // Plain encoding; no entry needed.
-        break;
-    }
-  }
-  return encodings;
-}
-
 } // namespace
 
 NimbleTypeProjection buildProjectedNimbleType(
@@ -1721,11 +1816,11 @@ NimbleTypeProjection buildProjectedNimbleType(
   // view cannot represent and reserve the exact descriptor count for later
   // siblings.
   auto veloxSource = convertToVeloxType(*type);
-  const auto encodings = getColumnEncodings(rootRow, selectedColumnIndices);
-  projection.nimbleType = buildProjectedNimbleType(
+  projection.nimbleType = buildProjectedRoot(
       veloxSource->asRow(),
+      &rootRow,
       projectedSubfields,
-      encodings,
+      /*columnEncodings=*/{},
       projectedHybridFlatMaps,
       pool);
 

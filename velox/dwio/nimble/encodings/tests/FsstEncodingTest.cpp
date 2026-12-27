@@ -117,6 +117,27 @@ class FsstEncodingTest : public ::testing::Test {
         {.fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
   }
 
+  // Encodes 'values' with FSST and 'symbolTableCache', checks that they read
+  // back, and returns the symbol table that the encoding stores.
+  std::string encodeWithSymbolTableCache(
+      const std::vector<std::string_view>& values,
+      FsstSymbolTableCache* symbolTableCache) {
+    Buffer buffer{*pool_};
+    const auto encoded = EncodingFactory::encode<std::string_view>(
+        createSelectionPolicy(),
+        values,
+        buffer,
+        {.fsstSymbolTableCache = symbolTableCache,
+         .fsstCompressionTargetRatio = std::numeric_limits<double>::max()});
+    auto encoding =
+        EncodingFactory().create(*pool_, encoded, createStringBufferFactory());
+    EXPECT_EQ(encoding->encodingType(), EncodingType::Fsst);
+    std::vector<std::string_view> decoded(values.size());
+    encoding->materialize(static_cast<uint32_t>(values.size()), decoded.data());
+    EXPECT_EQ(decoded, values);
+    return std::string{splitFsst(encoded).symbolTable};
+  }
+
   // The compression type of a serialized byte, without the decoded lengths
   // flag.
   static CompressionType compressionTypeOf(char serialized) {
@@ -2249,6 +2270,172 @@ TEST_F(FsstEncodingTest, estimateAndEncodeHandleNullEmptyStringViews) {
   std::vector<std::string_view> decoded(values.size());
   encoding.materialize(encoding.rowCount(), decoded.data());
   EXPECT_EQ(decoded, values);
+}
+
+// Returns 'numPaths' paths with four-digit numbers drawn from a generator
+// seeded with 'seed'. Paths from different seeds differ but compress alike.
+std::vector<std::string> makeSeededPaths(uint32_t numPaths, uint32_t seed) {
+  std::mt19937 random{seed};
+  std::vector<std::string> paths;
+  paths.reserve(numPaths);
+  for (uint32_t i = 0; i < numPaths; ++i) {
+    const auto id = 1'000 + random() % 9'000;
+    paths.push_back(
+        fmt::format(
+            "fbcode/velox/dwio/nimble/encodings/dir{}/Module{}Test.cpp",
+            id % 17,
+            id));
+  }
+  return paths;
+}
+
+// Returns 'numQueries' SQL queries, which share no long substrings with the
+// paths above, with account numbers drawn like the paths' numbers.
+std::vector<std::string> makeSeededQueries(uint32_t numQueries, uint32_t seed) {
+  std::mt19937 random{seed};
+  std::vector<std::string> queries;
+  queries.reserve(numQueries);
+  for (uint32_t i = 0; i < numQueries; ++i) {
+    queries.push_back(
+        fmt::format(
+            "SELECT amount, currency FROM payments WHERE account = {}",
+            1'000 + random() % 9'000));
+  }
+  return queries;
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheReusesTableAcrossChunks) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto secondPaths = makeSeededPaths(1'000, /*seed=*/2);
+  const auto firstChunk = toViews(firstPaths);
+  const auto secondChunk = toViews(secondPaths);
+
+  // Without the cache, each chunk trains its own table. Were the two tables
+  // equal, the checks below would pass without any reuse.
+  const auto firstTable =
+      encodeWithSymbolTableCache(firstChunk, /*symbolTableCache=*/nullptr);
+  ASSERT_NE(
+      encodeWithSymbolTableCache(secondChunk, /*symbolTableCache=*/nullptr),
+      firstTable);
+
+  FsstSymbolTableCache cache;
+  EXPECT_EQ(encodeWithSymbolTableCache(firstChunk, &cache), firstTable);
+  EXPECT_EQ(encodeWithSymbolTableCache(secondChunk, &cache), firstTable);
+  EXPECT_EQ(cache.numReuses(), 1);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheRetrainsWhenTableFitsWorse) {
+  const auto paths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto firstQueryStrings = makeSeededQueries(1'000, /*seed=*/1);
+  const auto secondQueryStrings = makeSeededQueries(1'000, /*seed=*/2);
+  const auto firstQueries = toViews(firstQueryStrings);
+  const auto secondQueries = toViews(secondQueryStrings);
+  const auto queryTable =
+      encodeWithSymbolTableCache(firstQueries, /*symbolTableCache=*/nullptr);
+
+  FsstSymbolTableCache cache;
+  ASSERT_NE(encodeWithSymbolTableCache(toViews(paths), &cache), queryTable);
+
+  // The path table compresses queries far worse than paths, so the queries
+  // train their own table.
+  EXPECT_EQ(encodeWithSymbolTableCache(firstQueries, &cache), queryTable);
+  EXPECT_EQ(cache.numReuses(), 0);
+
+  // The query table fits the next queries.
+  EXPECT_EQ(encodeWithSymbolTableCache(secondQueries, &cache), queryTable);
+  EXPECT_EQ(cache.numReuses(), 1);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheRetrainsAfterMaxReuses) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto laterPaths = makeSeededPaths(1'000, /*seed=*/2);
+  const auto laterChunk = toViews(laterPaths);
+  const auto laterTable =
+      encodeWithSymbolTableCache(laterChunk, /*symbolTableCache=*/nullptr);
+
+  FsstSymbolTableCache cache;
+  const auto firstTable =
+      encodeWithSymbolTableCache(toViews(firstPaths), &cache);
+  ASSERT_NE(firstTable, laterTable);
+  for (uint32_t i = 0; i < FsstSymbolTableCache::kMaxReuses; ++i) {
+    ASSERT_EQ(encodeWithSymbolTableCache(laterChunk, &cache), firstTable);
+  }
+  EXPECT_EQ(cache.numReuses(), FsstSymbolTableCache::kMaxReuses);
+
+  // The first table has served its last reuse, though it still fits.
+  EXPECT_EQ(encodeWithSymbolTableCache(laterChunk, &cache), laterTable);
+  EXPECT_EQ(cache.numReuses(), 0);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheKeepsTableForInputsWithoutBytes) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto laterPaths = makeSeededPaths(1'000, /*seed=*/2);
+  FsstSymbolTableCache cache;
+  const auto firstTable =
+      encodeWithSymbolTableCache(toViews(firstPaths), &cache);
+
+  // Empty strings give no bytes to measure the cached table on, nor to train a
+  // table that fits other inputs.
+  const std::vector<std::string_view> emptyStrings(16, "");
+  const Encoding::Options options{
+      .fsstSymbolTableCache = &cache,
+      .fsstCompressionTargetRatio = std::numeric_limits<double>::max()};
+  EXPECT_GT(
+      FsstEncoding::estimateSize(
+          emptyStrings,
+          Statistics<std::string_view>::create(emptyStrings),
+          options),
+      0);
+  Buffer buffer{*pool_};
+  EXPECT_FALSE(
+      EncodingFactory::encode<std::string_view>(
+          createSelectionPolicy(), emptyStrings, buffer, options)
+          .empty());
+  EXPECT_EQ(cache.numReuses(), 0);
+
+  EXPECT_EQ(
+      encodeWithSymbolTableCache(toViews(laterPaths), &cache), firstTable);
+  EXPECT_EQ(cache.numReuses(), 1);
+}
+
+TEST_F(FsstEncodingTest, symbolTableCacheRejectsInputsWithoutBytes) {
+  FsstSymbolTableCache cache;
+  NIMBLE_ASSERT_THROW(
+      cache.compress(
+          /*inputBytes=*/0,
+          [] { return FsstSymbolTableCache::EncoderPtr{}; },
+          [](fsst_encoder_t* /*encoder*/) { return uint64_t{0}; }),
+      "FSST symbol table cache needs an input with bytes.");
+  EXPECT_FALSE(cache.hasTable());
+}
+
+TEST_F(FsstEncodingTest, estimateSizeUsesSymbolTableCache) {
+  const auto firstPaths = makeSeededPaths(1'000, /*seed=*/1);
+  const auto laterPaths = makeSeededPaths(1'000, /*seed=*/2);
+  const auto queries = makeSeededQueries(1'000, /*seed=*/1);
+  const auto laterChunk = toViews(laterPaths);
+  FsstSymbolTableCache cache;
+  const Encoding::Options options{.fsstSymbolTableCache = &cache};
+  const auto estimateSize = [&](const std::vector<std::string_view>& values) {
+    return FsstEncoding::estimateSize(
+        values, Statistics<std::string_view>::create(values), options);
+  };
+
+  // An empty cache keeps the table trained on the sample.
+  EXPECT_GT(estimateSize(toViews(firstPaths)), 0);
+  ASSERT_TRUE(cache.hasTable());
+  EXPECT_EQ(cache.numReuses(), 0);
+
+  // The table fits a chunk like the first, for both its estimate and its
+  // encoding.
+  EXPECT_GT(estimateSize(laterChunk), 0);
+  EXPECT_EQ(cache.numReuses(), 1);
+  encodeWithSymbolTableCache(laterChunk, &cache);
+  EXPECT_EQ(cache.numReuses(), 2);
+
+  // The path table fits no queries, so their sample trains a new table.
+  EXPECT_GT(estimateSize(toViews(queries)), 0);
+  EXPECT_EQ(cache.numReuses(), 0);
 }
 
 TEST_F(FsstEncodingTest, fsstCompressionTargetRatioFallsBackToTrivial) {

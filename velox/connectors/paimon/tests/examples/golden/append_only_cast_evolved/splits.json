@@ -1,0 +1,35 @@
+[ {
+  "name" : "PaimonConnectorSplit",
+  "connectorId" : "paimon",
+  "snapshotId" : 2,
+  "tableType" : "APPEND_ONLY",
+  "rawConvertible" : true,
+  "dataFiles" : [ {
+    "filePath" : "data/data-85e7a50d-04ce-4171-83f7-0e76cfafe43c-0.orc",
+    "fileFormat" : "orc",
+    "fileSize" : 2379,
+    "rowCount" : 3,
+    "level" : 0,
+    "minSequenceNumber" : 0,
+    "maxSequenceNumber" : 2,
+    "schemaId" : 0,
+    "deleteRowCount" : 0,
+    "creationTimeMs" : 1795841980210,
+    "fileType" : "DATA",
+    "sourceType" : "APPEND"
+  }, {
+    "filePath" : "data/data-e98fb7d6-c40e-45d4-8655-41ec6cd87221-0.orc",
+    "fileFormat" : "orc",
+    "fileSize" : 1731,
+    "rowCount" : 1,
+    "level" : 0,
+    "minSequenceNumber" : 0,
+    "maxSequenceNumber" : 0,
+    "deleteRowCount" : 0,
+    "creationTimeMs" : 1795841980239,
+    "fileType" : "DATA",
+    "sourceType" : "APPEND"
+  } ],
+  "partitionKeys" : { },
+  "tableBucketNumber" : 0
+} ]

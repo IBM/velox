@@ -63,6 +63,8 @@ class CudfDistinct : public CudfOperatorBase {
 
   std::shared_ptr<const core::AggregationNode> aggregationNode_;
 
+  // Whether rows with a null in any grouping key are dropped.
+  const bool ignoreNullKeys_;
   const bool isPartialOutput_;
   const int64_t maxPartialAggregationMemoryUsage_;
   int64_t numInputRows_ = 0;

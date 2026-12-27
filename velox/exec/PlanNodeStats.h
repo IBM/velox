@@ -80,30 +80,26 @@ struct PlanNodeStats {
   /// Sum of output bytes for all corresponding operators.
   uint64_t outputBytes{0};
 
-  // Sum of CPU, scheduled and wall times for isBLocked call for all
-  // corresponding operators.
+  /// Sum of CPU, scheduled and wall times for isBlocked calls for all
+  /// corresponding operators.
   CpuWallTiming isBlockedTiming;
 
-  // Sum of CPU, scheduled and wall times for addInput call for all
-  // corresponding operators.
+  /// Sum of CPU, scheduled and wall times for addInput calls for all
+  /// corresponding operators.
   CpuWallTiming addInputTiming;
 
-  // Sum of CPU, scheduled and wall times for noMoreInput call for all
-  // corresponding operators.
+  /// Sum of CPU, scheduled and wall times for noMoreInput and isFinished calls
+  /// for all corresponding operators.
   CpuWallTiming finishTiming;
 
-  // Sum of CPU, scheduled and wall times for getOutput call for all
-  // corresponding operators.
+  /// Sum of CPU, scheduled and wall times for getOutput calls for all
+  /// corresponding operators.
   CpuWallTiming getOutputTiming;
 
-  /// Sum of CPU, scheduled and wall times for all corresponding operators. For
-  /// each operator, timing of addInput, getOutput and finish calls are added
-  /// up.
+  /// Sum of OperatorStats::driverTiming() for all corresponding operators.
   CpuWallTiming cpuWallTiming;
 
-  /// Sum of CPU, scheduled and wall times spent on background activities
-  /// (activities that are not running on driver threads) for all corresponding
-  /// operators.
+  /// Sum of OperatorStats::backgroundTiming for all corresponding operators.
   CpuWallTiming backgroundTiming;
 
   /// Sum of blocked wall time for all corresponding operators.

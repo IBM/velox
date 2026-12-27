@@ -1,0 +1,167 @@
+/*
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "velox/exec/sort/Sorter.h"
+
+#include "velox/exec/sort/RowSorter.h"
+#include "velox/vector/DecodedVector.h"
+
+namespace facebook::velox::exec {
+
+Sorter::Sorter(
+    const RowTypePtr& inputType,
+    const std::vector<column_index_t>& sortColumnIndices,
+    const std::vector<CompareFlags>& sortCompareFlags,
+    common::PrefixSortConfig prefixSortConfig,
+    memory::MemoryPool* pool)
+    : sortCompareFlags_(sortCompareFlags),
+      pool_(pool),
+      sortedRows_(0, memory::StlAllocator<char*>(*pool)) {
+  VELOX_CHECK_GE(inputType->size(), sortCompareFlags_.size());
+  VELOX_CHECK_GT(sortCompareFlags_.size(), 0);
+  VELOX_CHECK_EQ(sortColumnIndices.size(), sortCompareFlags_.size());
+
+  std::vector<TypePtr> sortedColumnTypes;
+  std::vector<TypePtr> nonSortedColumnTypes;
+  std::vector<std::string> rowContainerNames;
+  std::vector<TypePtr> rowContainerTypes;
+  sortedColumnTypes.reserve(sortColumnIndices.size());
+  nonSortedColumnTypes.reserve(inputType->size() - sortColumnIndices.size());
+  rowContainerNames.reserve(inputType->size());
+  rowContainerTypes.reserve(inputType->size());
+  columnMap_.reserve(inputType->size());
+  std::unordered_set<column_index_t> sortedChannelSet;
+
+  // Sort columns first.
+  for (column_index_t i = 0; i < sortColumnIndices.size(); ++i) {
+    const auto channel = sortColumnIndices.at(i);
+    columnMap_.emplace_back(i, channel);
+    sortedColumnTypes.emplace_back(inputType->childAt(channel));
+    rowContainerTypes.emplace_back(inputType->childAt(channel));
+    rowContainerNames.emplace_back(inputType->nameOf(channel));
+    sortedChannelSet.emplace(channel);
+  }
+
+  // Then the other columns, in input order.
+  auto nonSortedIndex = static_cast<column_index_t>(sortCompareFlags_.size());
+  for (column_index_t i = 0; i < inputType->size(); ++i) {
+    if (sortedChannelSet.count(i) != 0) {
+      continue;
+    }
+    columnMap_.emplace_back(nonSortedIndex++, i);
+    nonSortedColumnTypes.emplace_back(inputType->childAt(i));
+    rowContainerTypes.emplace_back(inputType->childAt(i));
+    rowContainerNames.emplace_back(inputType->nameOf(i));
+  }
+
+  // NOTE: do not enable 'useListRowIndex' here. It makes RowContainer::newRow()
+  // eagerly push each row pointer into a pool-backed 'rowPointers_' vector,
+  // which grows by doubling reallocation during input accumulation. Under
+  // memory pressure (e.g. a large/skewed OrderBy), that reallocation goes
+  // through memory arbitration (growCapacity) and can OOM in addInput -- the
+  // sort cannot spill its way out because the index is not spillable. The
+  // listRowsFast speedup is not worth this failure mode; listRows() falls back
+  // to scanning when the index is absent.
+  data_ = std::make_unique<RowContainer>(
+      sortedColumnTypes, nonSortedColumnTypes, pool_);
+  rowContainerType_ =
+      ROW(std::move(rowContainerNames), std::move(rowContainerTypes));
+
+  // Sorts the rows of 'data_' with prefix sort, keeping presorted input as is.
+  rowSorter_.emplace(
+      data_.get(),
+      RowSorter::Options{
+          .compareFlags = sortCompareFlags_,
+          .prefixSortConfig = prefixSortConfig,
+          .checkPresorted = true,
+      },
+      pool_);
+}
+
+void Sorter::addInput(const RowVector& input) {
+  VELOX_CHECK(!sorted_, "addInput() after sort() is not allowed");
+
+  // Allocate a row for each input row.
+  const SelectivityVector allRows(input.size());
+  std::vector<char*> rows(input.size());
+  for (int row = 0; row < input.size(); ++row) {
+    rows[row] = data_->newRow();
+  }
+
+  // Copy the input into the rows, column by column.
+  for (const auto& columnProjection : columnMap_) {
+    DecodedVector decoded(
+        *input.childAt(columnProjection.outputChannel), allRows);
+    data_->store(
+        decoded,
+        folly::Range(rows.data(), input.size()),
+        columnProjection.inputChannel);
+  }
+}
+
+int64_t Sorter::estimateInputGrowthBytes(const RowVector& input) const {
+  // Count variable-width bytes only once the rows hold some, using the flat
+  // size of the input as their bound.
+  const int64_t variableWidthBytes = data_->usedVariableWidthBytes() > 0
+      ? static_cast<int64_t>(input.estimateFlatSize())
+      : 0;
+  return data_->maxGrowthBytes(input.size(), variableWidthBytes);
+}
+
+void Sorter::sort(const folly::CancellationToken& cancellationToken) {
+  VELOX_CHECK(!sorted_, "sort() must not be called twice before clear()");
+  sorted_ = true;
+  const auto numRows = data_->numRows();
+  if (numRows == 0) {
+    return;
+  }
+
+  // List the rows. They come in input order, since none were erased.
+  // TODO: Reuse 'RowContainer::rowPointers_'.
+  sortedRows_.resize(numRows);
+  RowContainerIterator iter;
+  data_->listRows(&iter, std::span(sortedRows_.data(), numRows));
+
+  // Sort them, unless they are in order already.
+  rowSorter_->sort(sortedRows_, cancellationToken);
+}
+
+void Sorter::copyNextRows(RowVector& output) {
+  VELOX_CHECK(sorted_, "copyNextRows() before sort() is not allowed");
+  VELOX_CHECK_LE(output.size(), remainingSortedRows().size());
+  for (const auto& columnProjection : columnMap_) {
+    data_->extractColumn(
+        sortedRows_.data() + numOutputRows_,
+        output.size(),
+        columnProjection.inputChannel,
+        output.childAt(columnProjection.outputChannel));
+  }
+  numOutputRows_ += output.size();
+}
+
+void Sorter::clear() {
+  data_->clear();
+  sortedRows_.clear();
+  sortedRows_.shrink_to_fit();
+  numOutputRows_ = 0;
+  sorted_ = false;
+}
+
+uint64_t Sorter::sortRequiredBytes() const {
+  return data_->numRows() * sizeof(char*) + rowSorter_->maxRequiredBytes();
+}
+
+} // namespace facebook::velox::exec

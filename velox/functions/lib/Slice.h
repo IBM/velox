@@ -16,9 +16,22 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace facebook::velox::functions {
+
+/// Optional callbacks with which a dialect raises its own errors for invalid
+/// arguments of slice, e.g. errors with an error code. A callback is expected
+/// to throw. If a callback is not set or returns, slice raises its default
+/// error.
+struct SliceErrorHandlers {
+  /// Called when 'start' is 0.
+  void (*zeroStart)() = nullptr;
+  /// Called with 'length' when 'length' is negative.
+  void (*negativeLength)(int64_t length) = nullptr;
+};
 
 // BIGINT type for start and length (Presto's behavior).
 void registerBigintSliceFunction(
@@ -28,5 +41,6 @@ void registerBigintSliceFunction(
 // INTEGER type for start and length (Spark's behavior).
 void registerIntegerSliceFunction(
     const std::string& prefix,
-    std::string_view defaultOwner = {});
+    std::string_view defaultOwner,
+    SliceErrorHandlers errorHandlers);
 } // namespace facebook::velox::functions

@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/prestosql/DateTimeFunctions.h"
 #include "velox/functions/sparksql/ConvertTimezone.h"
@@ -66,35 +67,38 @@ void registerDatetimeFunctions(const std::string& prefix) {
   registerFunction<UnixSecondsFunction, int64_t, Timestamp>(
       {prefix + "unix_seconds"});
   registerFunction<UnixTimestampFunction, int64_t>({prefix + "unix_timestamp"});
+  const auto unixTimestampNames =
+      prefixedNames(prefix, {"unix_timestamp", "to_unix_timestamp"});
   registerFunction<UnixTimestampParseFunction, int64_t, Varchar>(
-      {prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
+      unixTimestampNames);
   registerFunction<
       UnixTimestampParseWithFormatFunction,
       int64_t,
       Varchar,
-      Varchar>({prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
+      Varchar>(unixTimestampNames);
   registerFunction<
       ParameterBinder<UnixTimestampFromTimestampFunction, Timestamp>,
       int64_t,
-      Timestamp>({prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
+      Timestamp>(unixTimestampNames);
   registerFunction<
       ParameterBinder<UnixTimestampFromTimestampFunction, TimestampUtc>,
       int64_t,
-      TimestampUtc>({prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
+      TimestampUtc>(unixTimestampNames);
   registerFunction<UnixTimestampParseWithFormatFunction, int64_t, Date>(
-      {prefix + "unix_timestamp", prefix + "to_unix_timestamp"});
+      unixTimestampNames);
   registerFunction<FromUnixtimeFunction, Varchar, int64_t, Varchar>(
       {prefix + "from_unixtime"});
   registerFunction<MakeDateFunction, Date, int32_t, int32_t, int32_t>(
       {prefix + "make_date"});
   registerFunction<DateDiffFunction, int32_t, Date, Date>(
-      {prefix + "datediff"});
+      prefixedNames(prefix, {"datediff", "date_diff"}));
   registerFunction<LastDayFunction, Date, Date>({prefix + "last_day"});
   registerFunction<AddMonthsFunction, Date, Date, int32_t>(
       {prefix + "add_months"});
-  registerFunction<DateAddFunction, Date, Date, int8_t>({prefix + "date_add"});
-  registerFunction<DateAddFunction, Date, Date, int16_t>({prefix + "date_add"});
-  registerFunction<DateAddFunction, Date, Date, int32_t>({prefix + "date_add"});
+  const auto dateAddNames = prefixedNames(prefix, {"date_add", "dateadd"});
+  registerFunction<DateAddFunction, Date, Date, int8_t>(dateAddNames);
+  registerFunction<DateAddFunction, Date, Date, int16_t>(dateAddNames);
+  registerFunction<DateAddFunction, Date, Date, int32_t>(dateAddNames);
   registerFunction<DateFormatFunction, Varchar, Timestamp, Varchar>(
       {prefix + "date_format"});
   registerFunction<DateFromUnixDateFunction, Date, int32_t>(
@@ -103,7 +107,7 @@ void registerDatetimeFunctions(const std::string& prefix) {
   registerFunction<DateSubFunction, Date, Date, int16_t>({prefix + "date_sub"});
   registerFunction<DateSubFunction, Date, Date, int32_t>({prefix + "date_sub"});
   registerFunction<DayFunction, int32_t, Date>(
-      {prefix + "day", prefix + "dayofmonth"});
+      prefixedNames(prefix, {"day", "dayofmonth"}));
   registerFunction<DayNameFunction, Varchar, Date>({prefix + "dayname"});
   registerFunction<DayOfYearFunction, int32_t, Date>({prefix + "dayofyear"});
   registerFunction<DayOfWeekFunction, int32_t, Date>({prefix + "dayofweek"});

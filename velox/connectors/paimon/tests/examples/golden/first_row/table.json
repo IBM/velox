@@ -3,15 +3,24 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
-    "id" : 0
+    "paimonType" : "BIGINT NOT NULL",
+    "fieldId" : {
+      "id" : 0
+    }
   }, {
     "name" : "name",
     "type" : "string",
-    "id" : 1
+    "paimonType" : "STRING",
+    "fieldId" : {
+      "id" : 1
+    }
   }, {
     "name" : "score",
     "type" : "double",
-    "id" : 2
+    "paimonType" : "DOUBLE",
+    "fieldId" : {
+      "id" : 2
+    }
   } ],
   "primaryKeys" : [ "id" ],
   "partitionKeys" : [ ],

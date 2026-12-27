@@ -154,12 +154,14 @@ inline void skipSpaces(const char* buf, size_t len, size_t& pos) {
   }
 }
 
+// If 'maxYearDigits' is set, a year with more digits is invalid.
 bool tryParseDateString(
     const char* buf,
     size_t len,
     size_t& pos,
     int64_t& daysSinceEpoch,
-    ParseMode mode) {
+    ParseMode mode,
+    std::optional<size_t> maxYearDigits) {
   pos = 0;
   if (len == 0) {
     return false;
@@ -197,8 +199,13 @@ bool tryParseDateString(
   if (!characterIsDigit(buf[pos])) {
     return false;
   }
+  const size_t yearStart{pos};
   // First parse the year.
   for (; pos < len && characterIsDigit(buf[pos]); pos++) {
+    // Reject an extra digit before adding it, so a long year cannot overflow.
+    if (maxYearDigits.has_value() && pos - yearStart == *maxYearDigits) {
+      return false;
+    }
     year = checkedPlus((buf[pos] - '0'), checkedMultiply(year, 10));
     if (year > kMaxYear) {
       break;
@@ -624,7 +631,12 @@ bool tryParseTimestampString(
                  parseMode == TimestampParseMode::kIso8601 ||
                          parseMode == TimestampParseMode::kSparkCast
                      ? ParseMode::kSparkCast
-                     : ParseMode::kNonStrict)) {
+                     : ParseMode::kNonStrict,
+                 // A year of at most 6 digits, leading zeros included, covers
+                 // the range of 64-bit microseconds since the epoch.
+                 parseMode == TimestampParseMode::kSparkCast
+                     ? std::optional<size_t>(6)
+                     : std::nullopt)) {
     return false;
   }
 
@@ -817,7 +829,16 @@ Expected<int32_t> fromDateString(const char* str, size_t len, ParseMode mode) {
   int64_t daysSinceEpoch;
   size_t pos = 0;
 
-  if (!tryParseDateString(str, len, pos, daysSinceEpoch, mode)) {
+  if (!tryParseDateString(
+          str,
+          len,
+          pos,
+          daysSinceEpoch,
+          mode,
+          // A year of at most 7 digits, leading zeros included, covers the
+          // range of 32-bit days since the epoch.
+          mode == ParseMode::kSparkCast ? std::optional<size_t>(7)
+                                        : std::nullopt)) {
     if (threadSkipErrorDetails()) {
       return folly::makeUnexpected(Status::UserError());
     }

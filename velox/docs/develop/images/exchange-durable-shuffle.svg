@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="578" height="522" viewBox="0 0 680 614" font-family="Arial, Helvetica, sans-serif">
+<rect width="680" height="614" fill="white"/>
+<defs>
+<marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#6d8b2e"/></marker>
+<marker id="navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#142655"/></marker>
+</defs>
+<rect x="17" y="16" width="646" height="224" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2"/>
+<text x="340.0" y="43" text-anchor="middle" font-size="17" fill="#202a13" font-weight="bold">Consumer task (partition 0)</text>
+<rect x="93" y="55" width="156" height="54" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="77.0" text-anchor="middle" font-size="17" fill="#202a13">Exchange</text>
+<text x="171.0" y="99.0" text-anchor="middle" font-size="17" fill="#202a13">Driver 0</text>
+<polyline points="171,144 171,110" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="431" y="55" width="156" height="54" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="77.0" text-anchor="middle" font-size="17" fill="#202a13">Exchange</text>
+<text x="509.0" y="99.0" text-anchor="middle" font-size="17" fill="#202a13">Driver 1</text>
+<polyline points="509,144 509,110" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="50" y="144" width="580" height="41" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
+<text x="340.0" y="170.5" text-anchor="middle" font-size="17" fill="#202a13">InMemoryExchangeClient</text>
+<rect x="220" y="195" width="240" height="35" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="340.0" y="218.5" text-anchor="middle" font-size="17" fill="#202a13">ExchangeSource</text>
+<polyline points="340,195 340,186" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="50" y="267" width="580" height="44" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="340.0" y="295.0" text-anchor="middle" font-size="17" fill="#202a13">Cosco</text>
+<polyline points="340,267 340,231" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="20" y="375" width="302" height="221" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="402" text-anchor="middle" font-size="17" fill="#202a13" font-weight="bold">Producer A</text>
+<rect x="33" y="415" width="276" height="38" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="171.0" y="440.0" text-anchor="middle" font-size="17" fill="#202a13">ExchangeSink</text>
+<polyline points="89,415 89,312" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="33" y="474" width="276" height="51" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="494.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">Materialized</text>
+<text x="171.0" y="515.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">OutputBufferManager</text>
+<polyline points="171,474 171,454" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="33" y="542" width="276" height="43" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="569.1666666666666" text-anchor="middle" font-size="16" fill="#202a13">MaterializedPartitionedOutput</text>
+<polyline points="171,542 171,526" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="358" y="375" width="302" height="221" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="402" text-anchor="middle" font-size="17" fill="#202a13" font-weight="bold">Producer B</text>
+<rect x="371" y="415" width="276" height="38" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="509.0" y="440.0" text-anchor="middle" font-size="17" fill="#202a13">ExchangeSink</text>
+<polyline points="591,415 591,312" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="371" y="474" width="276" height="51" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="494.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">Materialized</text>
+<text x="509.0" y="515.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">OutputBufferManager</text>
+<polyline points="509,474 509,454" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="371" y="542" width="276" height="43" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="569.1666666666666" text-anchor="middle" font-size="16" fill="#202a13">MaterializedPartitionedOutput</text>
+<polyline points="509,542 509,526" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+</svg>

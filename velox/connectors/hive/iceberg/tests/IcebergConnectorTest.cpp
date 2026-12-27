@@ -125,7 +125,7 @@ TEST_F(IcebergConnectorTest, columnHandleForwardsPostProcessor) {
       "c0",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      parquet::ParquetFieldId{1, {}},
+      dwio::common::FieldId{1, {}},
       /*requiredSubfields=*/{},
       /*initialDefaultValue=*/std::nullopt,
       /*icebergMetadata=*/{},
@@ -142,7 +142,7 @@ TEST_F(IcebergConnectorTest, columnHandleDefaultsToNoPostProcessor) {
       "c0",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      parquet::ParquetFieldId{1, {}});
+      dwio::common::FieldId{1, {}});
 
   EXPECT_FALSE(handle.postProcessor());
 }
@@ -154,7 +154,7 @@ TEST_F(IcebergConnectorTest, columnHandlePartitionMetadata) {
       "day",
       connector::FileColumnHandle::ColumnType::kPartitionKey,
       DATE(),
-      parquet::ParquetFieldId{7, {}});
+      dwio::common::FieldId{7, {}});
   const connector::FileColumnHandle& fileColumn = column;
   EXPECT_EQ(fileColumn.name(), "day");
   EXPECT_EQ(fileColumn.schemaType(), DATE());

@@ -28,11 +28,22 @@ std::atomic<uint64_t> TableScan::ioWaitNanos_;
 using exec::BlockingReason;
 
 BlockingReason TableScan::isBlocked(
-    WaveStream& /*stream*/,
+    WaveStream& stream,
     ContinueFuture* future) {
-  if (!dataSource_ || needNewSplit_) {
+  while (!dataSource_ || needNewSplit_) {
     nextSplit(future);
     isNewSplit_ = true;
+    if (blockingFuture_.valid() || noMoreSplits_ || needNewSplit_) {
+      break;
+    }
+    // A split without rows, e.g. with all row groups pruned by statistics,
+    // is skipped. Scheduling it would read past its end.
+    nextAvailableRows_ = waveDataSource_->canAdvance(stream);
+    if (nextAvailableRows_ > 0) {
+      isNewSplit_ = false;
+      break;
+    }
+    needNewSplit_ = true;
   }
   if (blockingFuture_.valid()) {
     *future = std::move(blockingFuture_);

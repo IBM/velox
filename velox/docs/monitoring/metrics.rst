@@ -477,6 +477,14 @@ Storage
    * - storage_network_throttled_count
      - Count
      - The number of times that storage IOs get throttled in a storage cluster because of network.
+   * - zero_copy_segment_bytes
+     - Sum
+     - The number of bytes that zero-copy reads kept in the IOBufs a file
+       returned instead of copying them into pool memory.
+   * - nimble_input_copy_bytes
+     - Sum
+     - The number of bytes the Nimble reader copied to make a chunk contiguous
+       because it spanned more than one input buffer.
 
 Spilling
 --------

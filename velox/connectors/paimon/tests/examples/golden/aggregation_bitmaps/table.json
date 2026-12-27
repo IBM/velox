@@ -3,15 +3,24 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
-    "id" : 0
+    "paimonType" : "BIGINT NOT NULL",
+    "fieldId" : {
+      "id" : 0
+    }
   }, {
     "name" : "small",
     "type" : "binary",
-    "id" : 1
+    "paimonType" : "BYTES",
+    "fieldId" : {
+      "id" : 1
+    }
   }, {
     "name" : "large",
     "type" : "binary",
-    "id" : 2
+    "paimonType" : "BYTES",
+    "fieldId" : {
+      "id" : 2
+    }
   } ],
   "primaryKeys" : [ "id" ],
   "partitionKeys" : [ ],

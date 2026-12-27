@@ -92,7 +92,8 @@ class ChunkedDecoder {
   /// Drops the stream this decoder reads and all its state, and keeps the
   /// buffers it allocated, so that a decoder kept for a later rebindStream()
   /// keeps none of the stream's data alive. The decoder cannot decode until
-  /// rebindStream() gives it another stream.
+  /// rebindStream() gives it another stream. Does nothing on a decoder that is
+  /// already unbound.
   void unbindStream();
 
   /// Skips non-null values. The optional onChunkBoundary callback is invoked
@@ -919,6 +920,9 @@ class ChunkedDecoder {
 
   void prepareInputBuffer(int32_t size);
 
+  // Counts 'bytes' copied to join input split across runs of 'input_'.
+  void countInputCopy(int64_t bytes);
+
   // Returns true if inputData_ points into inputBuffer_.
   bool fromInputBuffer() const {
     if (!inputBuffer_) {
@@ -995,9 +999,14 @@ class ChunkedDecoder {
   const char* inputData_{nullptr};
   // Number of bytes remaining in the input buffer starting from inputData_.
   int64_t inputSize_{0};
+  // Bytes copied by the current ensureInput() call, exported as one metric
+  // value when it returns, since each export allocates and looks up the key.
+  int64_t unreportedInputCopyBytes_{0};
   velox::BufferPtr inputBuffer_;
   velox::BufferPtr decompressed_;
   velox::BufferPtr nullableValues_;
+  // Nulls that nextIndices() decodes and drops, kept to reuse the buffer.
+  velox::BufferPtr indicesNulls_;
   std::vector<velox::BufferPtr> currentStringBuffers_;
 
   std::unique_ptr<Encoding> encoding_;

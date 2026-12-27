@@ -125,7 +125,7 @@ TEST(TableHandleTest, hiveTableHandleDbName) {
       common::SubfieldFilters{},
       /*remainingFilter=*/nullptr);
   ASSERT_TRUE(handleNoDb->dbName().empty());
-  ASSERT_EQ(handleNoDb->tableName(), "test_table");
+  ASSERT_EQ(handleNoDb->name(), "test_table");
 
   // Explicit dbName is preserved.
   auto handleWithDb = std::make_shared<connector::hive::HiveTableHandle>(
@@ -141,14 +141,14 @@ TEST(TableHandleTest, hiveTableHandleDbName) {
       /*sampleRate=*/1.0,
       /*dbName=*/"test_db");
   ASSERT_EQ(handleWithDb->dbName(), "test_db");
-  ASSERT_EQ(handleWithDb->tableName(), "test_table");
+  ASSERT_EQ(handleWithDb->name(), "test_table");
 
   // Serialization round-trip preserves dbName.
   auto obj = handleWithDb->serialize();
   auto clone = ISerializable::deserialize<connector::hive::HiveTableHandle>(
       obj, /*context=*/nullptr);
   ASSERT_EQ(clone->dbName(), "test_db");
-  ASSERT_EQ(clone->tableName(), "test_table");
+  ASSERT_EQ(clone->name(), "test_table");
 
   // Round-trip with empty dbName omits the field.
   auto objNoDb = handleNoDb->serialize();
@@ -193,7 +193,6 @@ TEST(FileHandleTest, hiveTableMetadata) {
   const connector::FileTableHandle& fileHandle = *handle;
   EXPECT_EQ(fileHandle.connectorId(), "test-connector");
   EXPECT_EQ(fileHandle.name(), "orders");
-  EXPECT_EQ(fileHandle.tableName(), "orders");
   EXPECT_EQ(fileHandle.dbName(), "analytics");
   EXPECT_EQ(fileHandle.sampleRate(), 0.5);
   EXPECT_EQ(fileHandle.dataColumns(), rowType);

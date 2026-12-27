@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "folly/Benchmark.h"
+#include "folly/CppAttributes.h"
 #include "folly/init/Init.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
 
@@ -44,7 +45,7 @@ std::vector<uint64_t> makeValues(int bitWidth) {
   return values;
 }
 
-void clearBuffer(char* _Nonnull buffer, uint64_t bufferBytes) {
+void clearBuffer(char* FOLLY_NONNULL buffer, uint64_t bufferBytes) {
   std::memset(buffer, 0, bufferBytes);
 }
 

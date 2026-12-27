@@ -510,6 +510,28 @@ bool ColumnChunkMetaDataPtr::hasOffsetIndex() const {
   return thriftColumnChunkPtr(ptr_)->offset_index_offset().has_value();
 }
 
+std::optional<std::pair<int64_t, int32_t>>
+ColumnChunkMetaDataPtr::columnIndexRange() const {
+  const auto* chunk = thriftColumnChunkPtr(ptr_);
+  if (!chunk->column_index_offset().has_value() ||
+      !chunk->column_index_length().has_value()) {
+    return std::nullopt;
+  }
+  return std::make_pair(
+      *chunk->column_index_offset(), *chunk->column_index_length());
+}
+
+std::optional<std::pair<int64_t, int32_t>>
+ColumnChunkMetaDataPtr::offsetIndexRange() const {
+  const auto* chunk = thriftColumnChunkPtr(ptr_);
+  if (!chunk->offset_index_offset().has_value() ||
+      !chunk->offset_index_length().has_value()) {
+    return std::nullopt;
+  }
+  return std::make_pair(
+      *chunk->offset_index_offset(), *chunk->offset_index_length());
+}
+
 common::CompressionKind ColumnChunkMetaDataPtr::compression() const {
   return thriftCodecToCompressionKind(
       apache::thrift::can_throw(

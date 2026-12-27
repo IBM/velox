@@ -15,57 +15,48 @@
  */
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include "velox/common/base/Macros.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/lib/TimeUtils.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox {
 
 /// Selects the zone used to render a packed TIMESTAMP WITH TIME ZONE.
 class TimestampWithTimeZoneRenderZone {
  public:
-  /// Controls when the configured session zone is validated and resolved.
-  enum class SessionZoneResolution { kEager, kOnDemand };
-
-  /// Captures the query's render-zone policy.
+  /// Renders every value in the session zone under ignore_time_zone_label, and
+  /// each value in its stored zone otherwise.
   explicit TimestampWithTimeZoneRenderZone(const core::QueryConfig& config)
-      : TimestampWithTimeZoneRenderZone(config, SessionZoneResolution::kEager) {
-  }
+      : zoneName_(
+            config.ignoreTimeZoneLabel()
+                ? std::optional<std::string>(
+                      functions::getSessionTimeZoneName(config))
+                : std::nullopt) {}
 
-  /// Captures the policy with configurable session-zone resolution.
-  TimestampWithTimeZoneRenderZone(
-      const core::QueryConfig& config,
-      SessionZoneResolution resolution)
-      : ignoreTimeZoneLabel_(config.ignoreTimeZoneLabel()),
-        sessionTimeZoneName_(config.sessionTimezone()),
-        sessionRenderZone_(
-            ignoreTimeZoneLabel_ && resolution == SessionZoneResolution::kEager
-                ? functions::getSessionTimeZone(sessionTimeZoneName_)
-                : nullptr) {}
-
-  /// Returns the session zone when the stored label is ignored and the value's
-  /// stored zone otherwise.
+  /// Returns the zone to render 'timestampWithTimeZone' in.
   VELOX_GPU_COMPATIBLE const tz::TimeZone* get(
       int64_t timestampWithTimeZone) const {
-    if (!ignoreTimeZoneLabel_) {
+    if (!zoneName_.has_value()) {
       return tz::locateZone(unpackZoneKeyId(timestampWithTimeZone));
     }
-    if (sessionRenderZone_ == nullptr) {
-      sessionRenderZone_ = functions::getSessionTimeZone(sessionTimeZoneName_);
+    if (zone_ == nullptr) {
+      zone_ = tz::locateZone(*zoneName_);
     }
-    return sessionRenderZone_;
+    return zone_;
   }
 
  private:
-  // Captures the render-zone policy at construction.
-  const bool ignoreTimeZoneLabel_;
-  // Retains the configured name for on-demand resolution.
-  const std::string sessionTimeZoneName_;
-  // Caches the first successful eager or on-demand session-zone resolution.
-  mutable const tz::TimeZone* sessionRenderZone_;
+  // Zone that renders every value; absent when each value renders in its
+  // stored zone. Looked up on the first get(), so a function that renders no
+  // value never fails on an unknown zone.
+  const std::optional<std::string> zoneName_;
+  // Caches the lookup of 'zoneName_'.
+  mutable const tz::TimeZone* zone_{nullptr};
 };
 
 } // namespace facebook::velox

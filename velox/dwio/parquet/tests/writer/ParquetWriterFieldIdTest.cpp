@@ -58,10 +58,10 @@ TEST_P(ParquetWriterFieldIdTest, fieldIds) {
     // a -> 30, list element -> 31.
     // m -> 40, children: key -> 41, value -> 42.
     writerOptions.parquetFieldIds = {
-        ParquetFieldId{10, {}},
-        ParquetFieldId{20, {ParquetFieldId{21, {}}, ParquetFieldId{22, {}}}},
-        ParquetFieldId{30, {ParquetFieldId{31, {}}}},
-        ParquetFieldId{40, {ParquetFieldId{41, {}}, ParquetFieldId{42, {}}}},
+        FieldId{10, {}},
+        FieldId{20, {FieldId{21, {}}, FieldId{22, {}}}},
+        FieldId{30, {FieldId{31, {}}}},
+        FieldId{40, {FieldId{41, {}}, FieldId{42, {}}}},
     };
   }
 

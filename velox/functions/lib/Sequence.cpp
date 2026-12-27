@@ -156,7 +156,8 @@ void SequenceFunction<T, K>::apply(
         context.execCtx()
             ->queryCtx()
             ->queryConfig()
-            .maxElementsSizeInRepeatAndSequence());
+            .maxElementsSizeInRepeatAndSequence(),
+        errorHandlers_);
     numElements += rawSizes[row];
   });
 
@@ -206,14 +207,25 @@ vector_size_t SequenceFunction<T, K>::checkArguments(
     vector_size_t row,
     bool isDate,
     bool isYearMonth,
-    int32_t maxElementsSize) {
+    int32_t maxElementsSize,
+    const SequenceErrorHandlers& errorHandlers) {
   T start = startVector->valueAt<T>(row);
   T stop = stopVector->valueAt<T>(row);
   auto step = getStep(
       toInt64(start), toInt64(stop), stepVector, row, isDate, isYearMonth);
+  // Spark returns [start] for a step of 0 with start == stop, but this case
+  // keeps the error below without a dialect error code.
+  if (step == 0 && errorHandlers.invalidBoundaries != nullptr &&
+      start != stop) {
+    errorHandlers.invalidBoundaries(toInt64(start), toInt64(stop), step);
+  }
   VELOX_USER_CHECK_NE(step, 0, "step must not be zero");
+  const bool validDirection = step > 0 ? stop >= start : stop <= start;
+  if (!validDirection && errorHandlers.invalidBoundaries != nullptr) {
+    errorHandlers.invalidBoundaries(toInt64(start), toInt64(stop), step);
+  }
   VELOX_USER_CHECK(
-      step > 0 ? stop >= start : stop <= start,
+      validDirection,
       "sequence stop value should be greater than or equal to start value if "
       "step is greater than zero otherwise stop should be less than or equal to start");
   int128_t sequenceCount;
@@ -226,6 +238,9 @@ vector_size_t SequenceFunction<T, K>::checkArguments(
         1; // prevent overflow
   }
 
+  if (errorHandlers.checkElementCount != nullptr) {
+    errorHandlers.checkElementCount(sequenceCount, maxElementsSize);
+  }
   VELOX_USER_CHECK_LE(
       sequenceCount,
       maxElementsSize,

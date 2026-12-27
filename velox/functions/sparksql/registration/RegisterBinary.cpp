@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/prestosql/BinaryFunctions.h"
 #include "velox/functions/sparksql/Hash.h"
@@ -41,7 +42,7 @@ void registerBinaryFunctions(const std::string& prefix) {
   registerFunction<BloomFilterMightContainFunction, bool, Varbinary, int64_t>(
       {prefix + "might_contain"});
   registerFunction<Sha1HexStringFunction, Varchar, Varbinary>(
-      {prefix + "sha1"});
+      prefixedNames(prefix, {"sha1", "sha"}));
   registerFunction<Sha2HexStringFunction, Varchar, Varbinary, int32_t>(
       {prefix + "sha2"});
 }

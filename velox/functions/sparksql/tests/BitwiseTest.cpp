@@ -17,6 +17,7 @@
 #include <optional>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -243,50 +244,82 @@ TEST_F(BitwiseTest, bitCount) {
 }
 
 TEST_F(BitwiseTest, bitGet) {
+  constexpr auto kErrorCode =
+      spark_error_code::kInvalidParameterValueBitPositionRange;
   EXPECT_EQ(bitGet<int8_t>(std::nullopt, 1), std::nullopt);
+  EXPECT_EQ(
+      evaluateOnce<int8_t>(
+          "getbit(c0, c1)",
+          std::optional<int64_t>(5),
+          std::optional<int32_t>(0)),
+      1);
   EXPECT_EQ(bitGet<int8_t>(kMin8, 0), 0);
   EXPECT_EQ(bitGet<int8_t>(kMin8, 7), 1);
   EXPECT_EQ(bitGet<int8_t>(kMax8, 0), 1);
   EXPECT_EQ(bitGet<int8_t>(kMax8, 7), 0);
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int8_t>(kMax8, -1),
-      "The value of 'pos' argument must be greater than or equal to zero.");
-  VELOX_ASSERT_THROW(
+      kErrorCode,
+      "(-1 vs. 0) The value of 'pos' argument must be greater than or equal "
+      "to zero.");
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int8_t>(kMax8, 8),
-      "The value of 'pos' argument must not exceed the number of bits in 'x' - 1.");
+      kErrorCode,
+      "(8 vs. 8) The value of 'pos' argument must not exceed the number of "
+      "bits in 'x' - 1.");
 
   EXPECT_EQ(bitGet<int16_t>(kMin16, 0), 0);
   EXPECT_EQ(bitGet<int16_t>(kMin16, 15), 1);
   EXPECT_EQ(bitGet<int16_t>(kMax16, 0), 1);
   EXPECT_EQ(bitGet<int16_t>(kMax16, 15), 0);
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int16_t>(kMax16, -1),
-      "The value of 'pos' argument must be greater than or equal to zero.");
-  VELOX_ASSERT_THROW(
+      kErrorCode,
+      "(-1 vs. 0) The value of 'pos' argument must be greater than or equal "
+      "to zero.");
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int16_t>(kMax16, 16),
-      "The value of 'pos' argument must not exceed the number of bits in 'x' - 1.");
+      kErrorCode,
+      "(16 vs. 16) The value of 'pos' argument must not exceed the number of "
+      "bits in 'x' - 1.");
 
   EXPECT_EQ(bitGet<int32_t>(kMin32, 0), 0);
   EXPECT_EQ(bitGet<int32_t>(kMin32, 31), 1);
   EXPECT_EQ(bitGet<int32_t>(kMax32, 0), 1);
   EXPECT_EQ(bitGet<int32_t>(kMax32, 31), 0);
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int32_t>(kMax32, -1),
-      "The value of 'pos' argument must be greater than or equal to zero.");
-  VELOX_ASSERT_THROW(
+      kErrorCode,
+      "(-1 vs. 0) The value of 'pos' argument must be greater than or equal "
+      "to zero.");
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int32_t>(kMax32, 32),
-      "The value of 'pos' argument must not exceed the number of bits in 'x' - 1.");
+      kErrorCode,
+      "(32 vs. 32) The value of 'pos' argument must not exceed the number of "
+      "bits in 'x' - 1.");
 
   EXPECT_EQ(bitGet<int64_t>(kMin64, 0), 0);
   EXPECT_EQ(bitGet<int64_t>(kMin64, 63), 1);
   EXPECT_EQ(bitGet<int64_t>(kMax64, 0), 1);
   EXPECT_EQ(bitGet<int64_t>(kMax64, 63), 0);
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int64_t>(kMax64, -1),
-      "The value of 'pos' argument must be greater than or equal to zero.");
-  VELOX_ASSERT_THROW(
+      kErrorCode,
+      "(-1 vs. 0) The value of 'pos' argument must be greater than or equal "
+      "to zero.");
+  VELOX_ASSERT_USER_THROW_CODE(
       bitGet<int64_t>(kMax64, 64),
-      "The value of 'pos' argument must not exceed the number of bits in 'x' - 1.");
+      kErrorCode,
+      "(64 vs. 64) The value of 'pos' argument must not exceed the number of "
+      "bits in 'x' - 1.");
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluateOnce<int8_t>(
+          "getbit(c0, c1)",
+          std::optional<int64_t>(5),
+          std::optional<int32_t>(65)),
+      kErrorCode,
+      "(65 vs. 64) The value of 'pos' argument must not exceed the number of "
+      "bits in 'x' - 1.");
 }
 
 TEST_F(BitwiseTest, shiftLeft) {

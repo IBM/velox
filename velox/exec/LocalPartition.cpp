@@ -83,6 +83,14 @@ RowVectorPtr LocalExchangeVectorPool::pop() {
   });
 }
 
+void LocalExchangeVectorPool::reset() {
+  std::queue<std::pair<RowVectorPtr, int64_t>> toRelease;
+  pool_.withWLock([&](auto& pool) {
+    std::swap(pool, toRelease);
+    totalSize_ = 0;
+  });
+}
+
 void LocalExchangeQueue::addProducer() {
   queue_.withWLock([&](auto& /*queue*/) {
     VELOX_CHECK(!noMoreProducers_, "addProducer called after noMoreProducers");
@@ -309,6 +317,9 @@ RowVectorPtr LocalExchange::getOutput() {
     operatorCtx_->driver()->drainOutput();
   } else {
     VELOX_CHECK(queue_->isFinished());
+    // Release recycled vectors promptly at consumer EOF so idle buffers do not
+    // remain pinned in the query memory pool until Task destruction.
+    queue_->resetVectorPool();
   }
   return nullptr;
 }
