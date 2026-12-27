@@ -139,16 +139,18 @@ namespace {
 // Represent the varchar fragment.
 //
 // For example:
-// | value | wholeDigits | fractionalDigits | exponent | sign |
+// | value | wholeDigits | fractionalDigits | scale | sign |
 // | 9999999999.99 | 9999999999 | 99 | nullopt | 1 |
 // | 15 | 15 |  | nullopt | 1 |
 // | 1.5 | 1 | 5 | nullopt | 1 |
 // | -1.5 | 1 | 5 | nullopt | -1 |
-// | 31.523e-2 | 31 | 523 | -2 | 1 |
+// | 31.523e-2 | 31 | 523 | 5 | 1 |
 struct DecimalComponents {
   std::string_view wholeDigits;
   std::string_view fractionalDigits;
-  std::optional<int32_t> exponent = std::nullopt;
+  // The number of fractional digits minus the exponent. Set only if the value
+  // has an exponent.
+  std::optional<int32_t> scale = std::nullopt;
   int8_t sign = 1;
 };
 
@@ -164,7 +166,7 @@ std::string_view extractDigits(const char* s, size_t start, size_t size) {
 }
 
 // Parse decimal components, including whole digits, fractional digits,
-// exponent and sign, from input chars. Returns error status if input chars
+// scale and sign, from input chars. Returns error status if input chars
 // do not represent a valid value.
 Status
 parseDecimalComponents(const char* s, size_t size, DecimalComponents& out) {
@@ -224,7 +226,18 @@ parseDecimalComponents(const char* s, size_t size, DecimalComponents& out) {
             "Non-digit character is not allowed in the exponent part.");
       }
     }
-    out.exponent = folly::to<int32_t>(std::string_view(s + pos, size - pos));
+    // As in java.math.BigDecimal, which Presto and Spark use, the exponent and
+    // the scale must both fit in int32. __builtin_sub_overflow fails if the
+    // exact difference does not fit in its output type.
+    const auto exponent =
+        folly::tryTo<int32_t>(std::string_view(s + pos, size - pos));
+    int32_t scale{0};
+    if (exponent.hasError() ||
+        __builtin_sub_overflow(
+            out.fractionalDigits.size(), exponent.value(), &scale)) {
+      return Status::UserError("The exponent is out of range.");
+    }
+    out.scale = scale;
     return Status::OK();
   }
   return pos == size ? Status::OK() : Status::UserError("Chars are invalid.");
@@ -248,18 +261,21 @@ Status parseHugeInt(const DecimalComponents& decimalComponents, int128_t& out) {
   // Parse the fractional digits.
   if (decimalComponents.fractionalDigits.size() > 0) {
     const auto length = decimalComponents.fractionalDigits.size();
-    bool overflow =
-        __builtin_mul_overflow(out, DecimalUtil::kPowersOfTen[length], &out);
-    if (overflow) {
+    // A positive exponent can keep more than 38 fractional digits, beyond
+    // kPowersOfTen. Zero whole digits need no scaling, and nonzero ones then
+    // overflow int128.
+    if (out != 0 &&
+        (length > LongDecimalType::kMaxPrecision ||
+         __builtin_mul_overflow(
+             out, DecimalUtil::kPowersOfTen[length], &out))) {
       return Status::UserError("Value too large.");
     }
     const auto tryValue = folly::tryTo<int128_t>(
         std::string_view(decimalComponents.fractionalDigits.data(), length));
-    if (tryValue.hasError()) {
+    if (tryValue.hasError() ||
+        __builtin_add_overflow(out, tryValue.value(), &out)) {
       return Status::UserError("Value too large.");
     }
-    overflow = __builtin_add_overflow(out, tryValue.value(), &out);
-    VELOX_DCHECK(!overflow);
   }
   return Status::OK();
 }
@@ -290,7 +306,7 @@ Status DecimalUtil::parseStringToDecimalComponents(
   parsedScale = 0;
   bool roundUp = false;
   const int32_t fractionSize = decimalComponents.fractionalDigits.size();
-  if (!decimalComponents.exponent.has_value()) {
+  if (!decimalComponents.scale.has_value()) {
     if (fractionSize > toScale) {
       if (decimalComponents.fractionalDigits[toScale] >= '5') {
         roundUp = true;
@@ -302,19 +318,23 @@ Status DecimalUtil::parseStringToDecimalComponents(
       parsedScale = fractionSize;
     }
   } else {
-    const auto exponent = decimalComponents.exponent.value();
-    parsedScale = -exponent + fractionSize;
+    parsedScale = decimalComponents.scale.value();
     // Truncate the fractionalDigits.
     if (parsedScale > toScale) {
-      if (-exponent >= toScale) {
-        // The fractional digits could be dropped.
-        if (fractionSize > 0 && decimalComponents.fractionalDigits[0] >= '5') {
+      // The scale of the whole digits alone, i.e. the negated exponent.
+      const int32_t wholeDigitsScale = parsedScale - fractionSize;
+      if (wholeDigitsScale >= toScale) {
+        // The fractional digits could be dropped. Their first digit is the
+        // first dropped digit only if the whole digits end at the target scale.
+        // Otherwise, rescaling rounds on the whole digits.
+        if (wholeDigitsScale == toScale && fractionSize > 0 &&
+            decimalComponents.fractionalDigits[0] >= '5') {
           roundUp = true;
         }
         decimalComponents.fractionalDigits = "";
         parsedScale -= fractionSize;
       } else {
-        const auto reduceDigits = exponent + toScale;
+        const auto reduceDigits = toScale - wholeDigitsScale;
         if (fractionSize > reduceDigits &&
             decimalComponents.fractionalDigits[reduceDigits] >= '5') {
           roundUp = true;
@@ -339,17 +359,21 @@ Status DecimalUtil::parseStringToDecimalComponents(
 
   if (parsedScale < 0) {
     // Force the scale to be zero, to avoid negative scales (due to
-    // compatibility issues with external systems such as databases).
-    if (-parsedScale + toScale > LongDecimalType::kMaxPrecision) {
-      return Status::UserError("Value too large.");
-    }
+    // compatibility issues with external systems such as databases). Zero fits
+    // any decimal type whatever its exponent, e.g. '0e50'.
+    if (out != 0) {
+      // Computed in int64 since toScale minus the scale can overflow int32.
+      const int64_t scaleUp = static_cast<int64_t>(toScale) - parsedScale;
+      if (scaleUp > LongDecimalType::kMaxPrecision) {
+        return Status::UserError("Value too large.");
+      }
 
-    bool overflow =
-        __builtin_mul_overflow(out, kPowersOfTen[-parsedScale + toScale], &out);
-    if (UNLIKELY(overflow)) {
-      return Status::UserError("Value too large.");
+      bool overflow = __builtin_mul_overflow(out, kPowersOfTen[scaleUp], &out);
+      if (UNLIKELY(overflow)) {
+        return Status::UserError("Value too large.");
+      }
+      parsedPrecision += scaleUp;
     }
-    parsedPrecision -= parsedScale;
     parsedScale = toScale;
   }
   return Status::OK();

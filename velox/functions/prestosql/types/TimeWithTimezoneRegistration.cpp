@@ -107,15 +107,11 @@ void castFromString(
 inline int16_t getTimezoneOffsetMinutes(
     const tz::TimeZone* sessionTimeZone,
     int64_t sessionStartTimeMs) {
-  if (auto offset = sessionTimeZone->offset()) {
-    return static_cast<int16_t>(offset->count());
-  }
-  auto sysTime = std::chrono::time_point<std::chrono::system_clock>(
-      std::chrono::milliseconds(sessionStartTimeMs));
-  auto info = sessionTimeZone->tz()->get_info(sysTime);
-  auto offsetMinutes =
-      std::chrono::duration_cast<std::chrono::minutes>(info.offset);
-  return static_cast<int16_t>(offsetMinutes.count());
+  const auto offset = sessionTimeZone->utcOffset(
+      std::chrono::floor<std::chrono::seconds>(
+          std::chrono::milliseconds(sessionStartTimeMs)));
+  return static_cast<int16_t>(
+      std::chrono::duration_cast<std::chrono::minutes>(offset).count());
 }
 
 // Pack time (in milliseconds since midnight) and timezone offset minutes

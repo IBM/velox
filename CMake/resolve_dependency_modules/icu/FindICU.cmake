@@ -13,14 +13,6 @@
 # limitations under the License.
 message("Using ICU - Bundled")
 set(ICU_FOUND TRUE)
-set(
-  icu_components
-  data
-  i18n
-  io
-  uc
-  tu
-)
-foreach(component icu_components)
+foreach(component ${ICU_FIND_COMPONENTS})
   set(ICU_${component}_FOUND TRUE)
 endforeach()

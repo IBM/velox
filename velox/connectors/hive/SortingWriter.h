@@ -18,7 +18,7 @@
 
 #include "velox/dwio/common/Writer.h"
 #include "velox/exec/MemoryReclaimer.h"
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/sort/ExternalSorter.h"
 
 namespace facebook::velox::connector::hive {
 
@@ -34,7 +34,7 @@ class SortingWriter : public dwio::common::Writer {
 
   SortingWriter(
       std::unique_ptr<dwio::common::Writer> writer,
-      std::unique_ptr<exec::SortBuffer> sortBuffer,
+      std::unique_ptr<exec::ExternalSorter> sorter,
       std::vector<column_index_t> dedupeKeyChannels,
       vector_size_t maxOutputRowsConfig,
       uint64_t maxOutputBytesConfig,
@@ -84,7 +84,7 @@ class SortingWriter : public dwio::common::Writer {
     MemoryReclaimer(SortingWriter* writer)
         : exec::MemoryReclaimer(0),
           writer_(writer),
-          canReclaim_(writer_->sortBuffer_->canSpill()) {}
+          canReclaim_(writer_->sorter_->canSpill()) {}
 
     SortingWriter* const writer_;
     const bool canReclaim_;
@@ -109,7 +109,7 @@ class SortingWriter : public dwio::common::Writer {
   // Leading sort columns that form the dedupe key. Empty disables the dedupe.
   const std::vector<column_index_t> dedupeKeyChannels_;
 
-  std::unique_ptr<exec::SortBuffer> sortBuffer_;
+  std::unique_ptr<exec::ExternalSorter> sorter_;
 
   // Dedupe state: last key of the previous output batch and counters.
   std::vector<VectorPtr> lastKeys_;

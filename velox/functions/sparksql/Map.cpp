@@ -102,6 +102,7 @@ vector_size_t buildMapEntriesForConstantKeys(
 
   LastWin<SparkMapKeyEquality> lastWin;
   std::vector<KeptPositions> entries;
+  std::exception_ptr keysError;
   try {
     entries = lastWin.resolve(
         *buffers.decodedKeyElements,
@@ -109,9 +110,7 @@ vector_size_t buildMapEntriesForConstantKeys(
         numKeys,
         buffers.throwExceptionOnDuplicateMapKeys);
   } catch (const VeloxException&) {
-    // A bad key fails every row, since they all share the key array.
-    context.setErrors(rows, std::current_exception());
-    return 0;
+    keysError = std::current_exception();
   }
 
   const auto numDistinctKeys = entries.size();
@@ -122,6 +121,11 @@ vector_size_t buildMapEntriesForConstantKeys(
         numKeys,
         buffers.valuesArray->sizeAt(valuesIndex),
         "The key array and value array of MapData must have the same length.");
+    // Spark checks the array lengths before the keys, so a bad key fails only
+    // the rows whose lengths match.
+    if (keysError) {
+      std::rethrow_exception(keysError);
+    }
 
     const auto valuesOffset = buffers.valuesArray->offsetAt(valuesIndex);
     buffers.rawOffsets[row] = numEntries;

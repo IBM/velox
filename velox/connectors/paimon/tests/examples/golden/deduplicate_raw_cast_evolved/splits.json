@@ -1,0 +1,23 @@
+[ {
+  "name" : "PaimonConnectorSplit",
+  "connectorId" : "paimon",
+  "snapshotId" : 4,
+  "tableType" : "PRIMARY_KEY",
+  "rawConvertible" : true,
+  "dataFiles" : [ {
+    "filePath" : "data/data-26508cde-5ebb-4d57-ad64-b456daf58d35-0.orc",
+    "fileFormat" : "orc",
+    "fileSize" : 762,
+    "rowCount" : 2,
+    "level" : 5,
+    "minSequenceNumber" : 0,
+    "maxSequenceNumber" : 2,
+    "schemaId" : 0,
+    "deleteRowCount" : 0,
+    "creationTimeMs" : 1795841980485,
+    "fileType" : "DATA",
+    "sourceType" : "COMPACT"
+  } ],
+  "partitionKeys" : { },
+  "tableBucketNumber" : 0
+} ]

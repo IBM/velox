@@ -17,10 +17,85 @@
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 
 #include <algorithm>
+#include <array>
+#include <ostream>
+#include <utility>
 
 #include "velox/common/base/Nulls.h"
 
 namespace facebook::nimble {
+namespace {
+
+// Names of the value types in nimble.rle.candidate_types, one per field of
+// RleCandidateTypes.
+constexpr std::array<std::pair<std::string_view, bool RleCandidateTypes::*>, 4>
+    kRleCandidateTypeNames{{
+        {"bool", &RleCandidateTypes::boolValues},
+        {"integer", &RleCandidateTypes::integerValues},
+        {"float", &RleCandidateTypes::floatValues},
+        {"string", &RleCandidateTypes::stringValues},
+    }};
+
+// Returns 'text' without leading and trailing whitespace.
+std::string_view trim(std::string_view text) {
+  constexpr std::string_view kWhitespace{" \t\n\r"};
+  const auto begin = text.find_first_not_of(kWhitespace);
+  if (begin == std::string_view::npos) {
+    return {};
+  }
+  return text.substr(begin, text.find_last_not_of(kWhitespace) - begin + 1);
+}
+
+} // namespace
+
+RleCandidateTypes parseRleCandidateTypes(std::string_view types) {
+  RleCandidateTypes result{
+      .boolValues = false,
+      .integerValues = false,
+      .floatValues = false,
+      .stringValues = false,
+  };
+  bool hasName{false};
+  while (!types.empty()) {
+    const auto comma = types.find(',');
+    const auto name = trim(types.substr(0, comma));
+    types = comma == std::string_view::npos ? std::string_view{}
+                                            : types.substr(comma + 1);
+    if (name.empty()) {
+      continue;
+    }
+    const auto it = std::find_if(
+        kRleCandidateTypeNames.cbegin(),
+        kRleCandidateTypeNames.cend(),
+        [&](const auto& entry) { return entry.first == name; });
+    NIMBLE_USER_CHECK(
+        it != kRleCandidateTypeNames.cend(),
+        "Unsupported value type in nimble.rle.candidate_types, which takes {}: {}",
+        toString(RleCandidateTypes{}),
+        name);
+    result.*(it->second) = true;
+    hasName = true;
+  }
+  return hasName ? result : RleCandidateTypes{};
+}
+
+std::string toString(const RleCandidateTypes& types) {
+  std::string result;
+  for (const auto& [name, field] : kRleCandidateTypeNames) {
+    if (!(types.*field)) {
+      continue;
+    }
+    if (!result.empty()) {
+      result += ',';
+    }
+    result += name;
+  }
+  return result;
+}
+
+std::ostream& operator<<(std::ostream& out, const RleCandidateTypes& types) {
+  return out << toString(types);
+}
 
 Encoding::Encoding(
     velox::memory::MemoryPool& pool,

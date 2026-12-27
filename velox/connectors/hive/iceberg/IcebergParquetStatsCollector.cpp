@@ -34,7 +34,7 @@ namespace facebook::velox::connector::hive::iceberg {
 namespace {
 
 void addAllRecursive(
-    const parquet::ParquetFieldId& field,
+    const dwio::common::FieldId& field,
     const TypePtr& type,
     std::unordered_set<int32_t>& fieldIds) {
   fieldIds.insert(field.fieldId);
@@ -53,7 +53,7 @@ void addAllRecursive(
 // @param type The Velox type corresponding to this field.
 // @param fieldIds Output set to populate with field IDs to skip.
 void collectSkipBoundsFieldIds(
-    const parquet::ParquetFieldId& field,
+    const dwio::common::FieldId& field,
     const TypePtr& type,
     std::unordered_set<int32_t>& fieldIds) {
   VELOX_CHECK_NOT_NULL(type, "Input column type cannot be null.");

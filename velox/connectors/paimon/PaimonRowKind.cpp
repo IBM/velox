@@ -49,6 +49,28 @@ PaimonRowKind paimonRowKindFromValue(int8_t value) {
   }
 }
 
+PaimonRowKind paimonRowKindFromShortString(std::string_view value) {
+  if (value.size() == 2) {
+    const char sign = value[0];
+    const char letter = value[1] >= 'a' && value[1] <= 'z'
+        ? static_cast<char>(value[1] - 'a' + 'A')
+        : value[1];
+    if (sign == '+' && letter == 'I') {
+      return PaimonRowKind::kInsert;
+    }
+    if (sign == '-' && letter == 'U') {
+      return PaimonRowKind::kUpdateBefore;
+    }
+    if (sign == '+' && letter == 'U') {
+      return PaimonRowKind::kUpdateAfter;
+    }
+    if (sign == '-' && letter == 'D') {
+      return PaimonRowKind::kDelete;
+    }
+  }
+  VELOX_USER_FAIL("Paimon row kind must be +I, -U, +U or -D: {}", value);
+}
+
 std::string paimonChangelogModeString(PaimonChangelogMode mode) {
   switch (mode) {
     case PaimonChangelogMode::kNone:

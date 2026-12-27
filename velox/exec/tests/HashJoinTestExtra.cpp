@@ -26,6 +26,7 @@
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/exec/HashProbe.h"
+#include "velox/exec/HashProbeStatNames.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/PlanNodeStats.h"
@@ -57,6 +58,29 @@ class HashJoinTest : public HashJoinTestBase,
 
   static std::vector<TestParam> getTestParams() {
     return std::vector<TestParam>({TestParam{1, false}, TestParam{1, true}});
+  }
+
+ protected:
+  // Returns 4 build rows with keys k0, k1, k2 and k5 and an 8 KB array each.
+  RowVectorPtr makeLargeArrayBuild() {
+    return makeRowVector(
+        {"u_k", "u_v"},
+        {makeFlatVector<std::string>({"k0", "k1", "k2", "k5"}),
+         makeArrayVector<int64_t>(
+             4,
+             [](auto /*row*/) { return 1'000; },
+             [](auto row, auto index) { return row * 10 + index; })});
+  }
+
+  // Returns 2 probe batches of 100 rows with keys k0 to k3.
+  std::vector<RowVectorPtr> makeLargeArrayProbe() {
+    return makeBatches(2, [&](int32_t /*unused*/) {
+      return makeRowVector(
+          {"t_k", "t_v"},
+          {makeFlatVector<std::string>(
+               100, [](auto row) { return fmt::format("k{}", row % 4); }),
+           makeFlatIdentityVector<int64_t>(100)});
+    });
   }
 };
 
@@ -2420,10 +2444,8 @@ DEBUG_ONLY_TEST_P(HashJoinTest, buildReservationReleaseCheck) {
 
 TEST_P(HashJoinTest, dynamicFilterOnPartitionKey) {
   vector_size_t size = 10;
-  auto filePaths = makeFilePaths(1);
   auto rowVector = makeRowVector({makeFlatIdentityVector<int64_t>(size)});
-  createDuckDbTable("u", {rowVector});
-  writeToFile(filePaths[0]->getPath(), rowVector);
+  auto filePath = writeToFileAndDuckDb("u", rowVector);
   std::vector<RowVectorPtr> buildVectors{
       makeNamedRowVector("c0", makeFlatVector<int64_t>({0, 1, 2}))};
   createDuckDbTable("t", buildVectors);
@@ -2450,7 +2472,7 @@ TEST_P(HashJoinTest, dynamicFilterOnPartitionKey) {
   auto makeInputSplits = [&](const core::PlanNodeId& nodeId) {
     return [&] {
       auto split = facebook::velox::exec::test::HiveConnectorSplitBuilder(
-                       filePaths[0]->getPath())
+                       filePath->getPath())
                        .partitionKey("k", "0")
                        .build();
       SplitInput splits = {{nodeId, {exec::Split(split)}}};
@@ -2563,6 +2585,228 @@ TEST_P(HashJoinTest, probeMemoryLimitOnBuildProjection) {
           ASSERT_EQ(outputBatches, testParam.numExpectedBatches);
         })
         .run();
+  }
+}
+
+TEST_P(HashJoinTest, dictionaryBuildSide) {
+  const auto build = makeLargeArrayBuild();
+  const auto probe = makeLargeArrayProbe();
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  // Each of the 2 build drivers adds the build rows to its own row container,
+  // so each probe row matches 2 build rows in different containers.
+  const auto plan = PlanBuilder(planNodeIdGenerator)
+                        .values(probe, /*parallelizable=*/true)
+                        .hashJoin(
+                            {"t_k"},
+                            {"u_k"},
+                            PlanBuilder(planNodeIdGenerator)
+                                .values({build}, /*parallelizable=*/true)
+                                .planNode(),
+                            "",
+                            {"t_k", "t_v", "u_v"})
+                        .planNode();
+  // Copying the 8 KB arrays into the output caps a batch at 4 rows.
+  const auto run = [&](uint32_t maxBuildRows, TaskPtr& task) {
+    return AssertQueryBuilder(plan)
+        .maxDrivers(2)
+        .config(
+            core::QueryConfig::kParallelOutputJoinBuildRowsEnabled,
+            parallelBuildSideRowsEnabled_)
+        .config(core::QueryConfig::kPreferredOutputBatchBytes, 32 << 10)
+        .config(
+            core::QueryConfig::kHashProbeDictionaryBuildMaxRows, maxBuildRows)
+        .results(task);
+  };
+
+  TaskPtr copyTask;
+  const auto expected = run(0, copyTask);
+  TaskPtr task;
+  const auto results = run(2 * build->size(), task);
+
+  // Each probe batch gives one output batch in each of the 2 probe drivers,
+  // and the drivers wrap the same arrays extracted from both containers.
+  ASSERT_EQ(results.size(), 2 * probe.size());
+  for (const auto& batch : results) {
+    const auto& arrays = batch->childAt(2);
+    ASSERT_EQ(arrays->encoding(), VectorEncoding::Simple::DICTIONARY);
+    ASSERT_EQ(arrays->valueVector(), results[0]->childAt(2)->valueVector());
+  }
+  ASSERT_EQ(results[0]->childAt(2)->valueVector()->size(), 2 * build->size());
+  assertEqualResults(expected, results);
+
+  // One of the probe drivers extracts the arrays, and only when enabled.
+  const std::string extractionWallNanos{
+      HashProbeStatNames::kBuildVectorsExtractionWallNanos};
+  ASSERT_EQ(getOperatorRuntimeStats(task, 1, extractionWallNanos).count, 1);
+  ASSERT_EQ(getOperatorRuntimeStats(copyTask, 1, extractionWallNanos).count, 0);
+}
+
+TEST_P(HashJoinTest, dictionaryBuildSideJoinTypes) {
+  const auto build = makeLargeArrayBuild();
+  const auto probe = makeLargeArrayProbe();
+  // Probe key k3 matches no build row and build key k5 matches no probe row.
+  struct {
+    std::string condition;
+    core::JoinType joinType;
+  } testSettings[] = {
+      {"t_k = u_k", core::JoinType::kLeft},
+      {"t_k = u_k", core::JoinType::kFull},
+      {"t_k = u_k AND t_v < element_at(u_v, 1)", core::JoinType::kInner},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(
+        fmt::format(
+            "{} {}",
+            testData.condition,
+            core::JoinTypeName::toName(testData.joinType)));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .values(probe)
+            .hashJoin(
+                testData.condition,
+                PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+                {"t_k", "t_v", "u_k", "u_v"},
+                testData.joinType)
+            .planNode();
+    const auto run = [&](uint32_t maxBuildRows, TaskPtr& task) {
+      return AssertQueryBuilder(plan)
+          .config(
+              core::QueryConfig::kParallelOutputJoinBuildRowsEnabled,
+              parallelBuildSideRowsEnabled_)
+          .config(
+              core::QueryConfig::kHashProbeDictionaryBuildMaxRows, maxBuildRows)
+          .results(task);
+    };
+
+    TaskPtr copyTask;
+    const auto expected = run(0, copyTask);
+    TaskPtr task;
+    const auto results = run(4, task);
+    for (const auto& batch : results) {
+      ASSERT_EQ(
+          batch->childAt(2)->encoding(), VectorEncoding::Simple::DICTIONARY);
+      ASSERT_EQ(
+          batch->childAt(3)->encoding(), VectorEncoding::Simple::DICTIONARY);
+    }
+    assertEqualResults(expected, results);
+  }
+}
+
+TEST_P(HashJoinTest, dictionaryBuildSideOnlyWhenRead) {
+  const auto build = makeLargeArrayBuild();
+  const auto probe = makeLargeArrayProbe();
+  struct {
+    std::string condition;
+    core::JoinType joinType;
+    std::vector<std::string> outputLayout;
+    int64_t numExtractions;
+  } testSettings[] = {
+      {"t_k = u_k", core::JoinType::kAnti, {"t_k", "t_v"}, 0},
+      // These joins output each build row at most once, after the probe input.
+      {"t_k = u_k", core::JoinType::kRightSemiFilter, {"u_k", "u_v"}, 0},
+      {"t_k = u_k", core::JoinType::kRightAnti, {"u_k", "u_v"}, 0},
+      // The filter reads the build row of every match.
+      {"t_k = u_k AND t_v < element_at(u_v, 1)",
+       core::JoinType::kRightSemiFilter,
+       {"u_k", "u_v"},
+       1},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(
+        fmt::format(
+            "{} {}",
+            testData.condition,
+            core::JoinTypeName::toName(testData.joinType)));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .values(probe)
+            .hashJoin(
+                testData.condition,
+                PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+                testData.outputLayout,
+                testData.joinType)
+            .planNode();
+    const auto run = [&](uint32_t maxBuildRows, TaskPtr& task) {
+      return AssertQueryBuilder(plan)
+          .config(
+              core::QueryConfig::kParallelOutputJoinBuildRowsEnabled,
+              parallelBuildSideRowsEnabled_)
+          .config(
+              core::QueryConfig::kHashProbeDictionaryBuildMaxRows, maxBuildRows)
+          .results(task);
+    };
+
+    TaskPtr copyTask;
+    const auto expected = run(0, copyTask);
+    TaskPtr task;
+    const auto results = run(build->size(), task);
+    assertEqualResults(expected, results);
+    ASSERT_EQ(
+        getOperatorRuntimeStats(
+            task,
+            1,
+            std::string(HashProbeStatNames::kBuildVectorsExtractionWallNanos))
+            .count,
+        testData.numExtractions);
+  }
+}
+
+TEST_P(HashJoinTest, dictionaryBuildSideGates) {
+  const auto build = makeLargeArrayBuild();
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .values(makeLargeArrayProbe())
+          .hashJoin(
+              {"t_k"},
+              {"u_k"},
+              PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+              "",
+              {"t_k", "u_v"})
+          .planNode();
+  // Each of the 4 build rows takes more than 4 KB and less than 16 KB.
+  struct {
+    uint32_t maxBuildRows;
+    uint64_t minBuildRowBytes;
+    bool spillEnabled;
+    bool dictionary;
+  } testSettings[] = {
+      {0, 0, false, false},
+      {4, 0, false, true},
+      {3, 0, false, false},
+      {4, 4 << 10, false, true},
+      {4, 16 << 10, false, false},
+      {4, 0, true, false},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(
+        fmt::format(
+            "maxBuildRows {}, minBuildRowBytes {}, spillEnabled {}",
+            testData.maxBuildRows,
+            testData.minBuildRowBytes,
+            testData.spillEnabled));
+    const auto spillDirectory = TempDirectoryPath::create();
+    TaskPtr task;
+    const auto results =
+        AssertQueryBuilder(plan)
+            .config(
+                core::QueryConfig::kHashProbeDictionaryBuildMaxRows,
+                testData.maxBuildRows)
+            .config(
+                core::QueryConfig::kHashProbeDictionaryBuildMinRowBytes,
+                testData.minBuildRowBytes)
+            .config(core::QueryConfig::kSpillEnabled, testData.spillEnabled)
+            .config(core::QueryConfig::kJoinSpillEnabled, testData.spillEnabled)
+            .spillDirectory(spillDirectory->getPath())
+            .results(task);
+    ASSERT_FALSE(results.empty());
+    for (const auto& batch : results) {
+      ASSERT_EQ(
+          batch->childAt(1)->encoding() == VectorEncoding::Simple::DICTIONARY,
+          testData.dictionary);
+    }
   }
 }
 
@@ -4683,7 +4927,15 @@ DEBUG_ONLY_TEST_P(HashJoinTest, probeSpillOnWaitForPeers) {
   folly::EventCount startWait;
   folly::Synchronized<std::string> testerOpName;
   std::atomic_bool injectedSpillOnce{false};
+  const auto isTesterProbe = [&](Operator* op) {
+    return isHashProbeMemoryPool(*op->pool()) &&
+        op->pool()->name() == *testerOpName.rlock();
+  };
 
+  // The probe side spills only if every probe operator has the hash table. The
+  // other probe operator has it once it blocks in the getOutput hook.
+  folly::EventCount otherProbeBlockedWait;
+  std::atomic_bool otherProbeBlocked{false};
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::getOutput",
       std::function<void(Operator*)>([&](Operator* op) {
@@ -4699,6 +4951,8 @@ DEBUG_ONLY_TEST_P(HashJoinTest, probeSpillOnWaitForPeers) {
           // Do not block tester thread.
           return;
         }
+        otherProbeBlocked = true;
+        otherProbeBlockedWait.notifyAll();
         startWait.await([&]() { return injectedSpillOnce.load(); });
       }));
 
@@ -4708,16 +4962,17 @@ DEBUG_ONLY_TEST_P(HashJoinTest, probeSpillOnWaitForPeers) {
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::noMoreInput",
       std::function<void(Operator*)>([&](Operator* op) {
-        if (!isHashProbeMemoryPool(*op->pool())) {
+        if (!isTesterProbe(op)) {
           return;
         }
+        otherProbeBlockedWait.await([&]() { return otherProbeBlocked.load(); });
         noMoreInputCalled = true;
       }));
 
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::isBlocked",
       std::function<void(Operator*)>([&](Operator* op) {
-        if (!isHashProbeMemoryPool(*op->pool())) {
+        if (!isTesterProbe(op)) {
           return;
         }
         if (injectedSpillOnce || !noMoreInputCalled) {

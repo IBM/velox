@@ -53,7 +53,6 @@ const std::vector<config::ConfigProperty>& HiveConfig::registeredProperties() {
     VELOX_FILE_CONFIG_REGISTER(kParquetMaxTargetFileSizeSession);
     VELOX_FILE_CONFIG_REGISTER(kOrcMaxTargetFileSizeSession);
     VELOX_FILE_CONFIG_REGISTER(kNimbleMaxTargetFileSizeSession);
-    VELOX_FILE_CONFIG_REGISTER(kMaxPartitionsPerWritersSession);
     VELOX_FILE_CONFIG_REGISTER(kAllowNullPartitionKeysSession);
     VELOX_FILE_CONFIG_REGISTER(kPartitionPathAsLowerCaseSession);
     VELOX_FILE_CONFIG_REGISTER(kSortWriterMaxOutputRowsSession);
@@ -133,11 +132,18 @@ std::string HiveConfig::writeFileCreateConfig() const {
 
 uint64_t HiveConfig::sortWriterMaxOutputBytes(
     const config::ConfigBase* session) const {
-  return config::toCapacity(
-      session->get<std::string>(
+  static const auto kDefaultOutputBytes =
+      config::tryToCapacity(
+          kSortWriterMaxOutputBytesSessionProperty::defaultValue,
+          config::CapacityUnit::BYTE)
+          .value();
+  return session
+      ->getLegacyWithFallback<uint64_t>(
           kSortWriterMaxOutputBytesSession,
-          config_->get<std::string>(kSortWriterMaxOutputBytes, "10MB")),
-      config::CapacityUnit::BYTE);
+          *config_,
+          kSortWriterMaxOutputBytes,
+          config::toCapacityBytes)
+      .value_or(kDefaultOutputBytes);
 }
 
 uint64_t HiveConfig::maxTargetFileSizeBytes(
@@ -167,12 +173,12 @@ uint64_t HiveConfig::maxTargetFileSizeBytes(
       return 0;
   }
 
-  auto maxTargetFileSize = session->get<std::string>(sessionKey);
-  if (!maxTargetFileSize.has_value()) {
-    maxTargetFileSize = config_->get<std::string>(configKey);
-  }
-  return config::toCapacity(
-      maxTargetFileSize.value_or(defaultValue), config::CapacityUnit::BYTE);
+  return session
+      ->getLegacyWithFallback<uint64_t>(
+          sessionKey, *config_, configKey, config::toCapacityBytes)
+      .value_or(
+          config::tryToCapacity(defaultValue, config::CapacityUnit::BYTE)
+              .value());
 }
 
 } // namespace facebook::velox::connector::hive

@@ -514,7 +514,8 @@ std::reference_wrapper<const cudf::ast::expression> buildIntegerInListExpr(
 }
 
 // MultiRange child null policies are ignored. Flatten nested MultiRanges and
-// omit IsNull leaves before building the non-null value predicate.
+// omit IsNull leaves before building the non-null value predicate. The host
+// row-group test relies on both; see createAstFromSubfieldFilterImpl().
 void collectValueFilters(
     const common::Filter& filter,
     std::vector<const common::Filter*>& filters) {
@@ -727,6 +728,13 @@ cudf::ast::expression const& createAstFromFiltersOr(
   return *result;
 }
 
+// pruneRowGroupsWithStatistics() in connectors/hive/CudfRowGroupPruning.cpp
+// prunes row groups on the host in place of cuDF's statistics pass over this
+// AST, so it repeats what each filter kind passes here: exclusive bounds, each
+// value of an IN list, nulls by the flag of the top-level filter only, and no
+// NaN in a REAL or DOUBLE range. A change here that passes more rows needs the
+// same change there, or a scan drops those rows. CudfRowGroupPruningTest
+// compares the row groups the two keep.
 cudf::ast::expression const& createAstFromSubfieldFilterImpl(
     const common::Subfield& subfield,
     const common::Filter& filter,

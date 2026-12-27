@@ -96,6 +96,11 @@ struct PaimonDataFile {
   /// without a format.
   dwio::common::FileFormat fileFormat{dwio::common::FileFormat::UNKNOWN};
 
+  /// ID of the table schema the file was written with. Schema changes after
+  /// the file was written can change the types of its columns, which readers
+  /// check against that schema. Unset means the schema of the table handle.
+  std::optional<int64_t> schemaId;
+
   /// Size of the file in bytes.
   uint64_t size{0};
 

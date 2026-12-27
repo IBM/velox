@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -77,6 +78,12 @@ class PaimonRoaringBitmap {
 
   /// Returns whether the bitmap holds 'value'.
   virtual bool contains(uint64_t value) const = 0;
+
+  /// Returns the 32-bit bitmap of 'values', which must ascend, in the portable
+  /// Roaring format, as Paimon Java's RoaringBitmap32 serializes a bitmap that
+  /// adds them in order: Java runs runOptimize before it serializes. File
+  /// indexes write their bitmaps this way.
+  static std::string serialize32(std::span<const uint32_t> values);
 };
 
 } // namespace facebook::velox::connector::paimon

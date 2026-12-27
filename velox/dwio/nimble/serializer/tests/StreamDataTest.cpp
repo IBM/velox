@@ -780,6 +780,27 @@ class StreamDataParserHeaderTest : public ::testing::Test {
   std::shared_ptr<memory::MemoryPool> pool_;
 };
 
+TEST_F(StreamDataParserHeaderTest, rejectsTrailerOutsideUncompressedBody) {
+  std::string header;
+  writeSerializationHeader(
+      header, SerializationVersion::kSerialization, /*rowCount=*/1);
+  StreamDataParser parser{pool_.get()};
+  const auto ignore = [](uint32_t, std::string_view) {};
+
+  const auto shortBody = header + std::string(sizeof(uint32_t) - 1, '\0');
+  parser.initialize(shortBody);
+  NIMBLE_ASSERT_FILE_THROW(
+      parser.iterateStreams(ignore), "Body is too small for its trailer size");
+
+  // The trailer fits in the buffer only if it borrows a header byte.
+  auto oversized = header + std::string(sizeof(uint32_t), '\0');
+  char* position = oversized.data() + header.size();
+  encoding::writeUint32(1, position);
+  parser.initialize(oversized);
+  NIMBLE_ASSERT_FILE_THROW(
+      parser.iterateStreams(ignore), "Trailer size sanity cap exceeded");
+}
+
 TEST_F(StreamDataParserHeaderTest, readsStreamRowCountEncodingByVersion) {
   struct TestCase {
     SerializationVersion version;

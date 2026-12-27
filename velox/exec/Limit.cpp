@@ -33,10 +33,7 @@ Limit::Limit(
   isIdentityProjection_ = true;
 
   const auto numColumns = limitNode->outputType()->size();
-  identityProjections_.reserve(numColumns);
-  for (column_index_t i = 0; i < numColumns; ++i) {
-    identityProjections_.emplace_back(i, i);
-  }
+  identityProjections_ = IdentityProjection::passThrough(numColumns);
 }
 
 bool Limit::startDrain() {

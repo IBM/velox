@@ -34,6 +34,7 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
@@ -170,6 +171,20 @@ core::PlanNodeId initialExchangeId(const core::PlanNodePtr& node) {
     }
   }
   VELOX_FAIL("No initial plan of the fixed point reads through an Exchange");
+}
+
+// Polls 'done' until it returns true, and fails with 'timeoutMessage' after 10
+// seconds.
+void waitUntil(
+    const std::function<bool()>& done,
+    std::string_view timeoutMessage) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done()) {
+    VELOX_CHECK(
+        std::chrono::steady_clock::now() < deadline, "{}", timeoutMessage);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
 }
 
 // How a fixed point's shuffles move data.  Every test runs with each, except
@@ -499,11 +514,13 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     HiveConnectorTestBase::TearDown();
   }
 
-  // Number of top-level worker tasks for 'node': the partition count of the
-  // first plan of whichever chain shuffles -- the body, or the convergence
-  // sequence when the body stays local -- or 1 when neither does.
+  // Number of top-level worker tasks for the fixed point in 'node': the
+  // partition count of the first plan of whichever chain shuffles -- the body,
+  // or the convergence sequence when the body stays local -- or 1 when neither
+  // does.
   static int32_t numWorkersOf(const core::PlanNodePtr& node) {
-    return node->as<FixedPointNode>()->numWorkers();
+    return core::PlanNode::findFirstNode<FixedPointNode>(node.get())
+        ->numWorkers();
   }
 
   // FixedPointOptions naming sub-tasks in the in-process "local://" scheme;
@@ -840,7 +857,8 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
   // 'workers' overrides the worker count the plan implies, for a loop that no
   // body shuffle gives a width.  'customize', if set, changes the run's
   // options, which name each worker by its task id, before the run adds
-  // verdict hooks where none are set.
+  // verdict hooks where none are set.  'queryConfig' configures the query the
+  // workers run in.
   std::vector<WorkerRun> runWorkers(
       const core::PlanNodePtr& plan,
       exec::Task::ExecutionMode mode,
@@ -848,13 +866,15 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       const std::function<std::vector<std::pair<core::PlanNodeId, exec::Split>>(
           int32_t)>& initSplitsFor = nullptr,
       std::optional<int32_t> workers = std::nullopt,
-      const std::function<void(FixedPointOptions&)>& customize = nullptr) {
+      const std::function<void(FixedPointOptions&)>& customize = nullptr,
+      std::unordered_map<std::string, std::string> queryConfig = {}) {
     const int32_t numWorkers = workers.value_or(numWorkersOf(plan));
     // A query id of its own keeps each run's task ids, and so its files,
     // apart from an earlier run's in the same test.
     auto queryCtx = core::QueryCtx::Builder()
                         .executor(cpuExecutor_.get())
                         .queryId(fmt::format("run{}", numWorkerRuns_++))
+                        .queryConfig(core::QueryConfig{std::move(queryConfig)})
                         .build();
 
     // Upstream producer task feeding the workers' initial plans.  Its
@@ -1145,15 +1165,17 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       }
       return true;
     };
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!initialized()) {
-      VELOX_CHECK(
-          task.isRunning() && std::chrono::steady_clock::now() < deadline,
-          "Fixed point did not initialize: {}",
-          task.taskId());
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    const auto notInitialized =
+        fmt::format("Fixed point did not initialize: {}", task.taskId());
+    waitUntil(
+        [&] {
+          if (initialized()) {
+            return true;
+          }
+          VELOX_CHECK(task.isRunning(), "{}", notInitialized);
+          return false;
+        },
+        notInitialized);
   }
 
   // Unions every worker's shard rows into (col0, col1) BIGINT pairs.
@@ -3948,6 +3970,101 @@ TEST_P(FixedPointTest, partitionedOutputAboveLoop) {
 
   task->taskCompletionFuture().wait();
   EXPECT_EQ(task->state(), exec::TaskState::kFinished);
+}
+
+// Waits until the task with id 'workerTaskId', if it is worker 0, has finished
+// its probe and build pipelines, on one driver each, or has ended.
+void waitForWorkerZeroProbe(const std::string& workerTaskId) {
+  exec::TaskPtr task;
+  for (auto& running : exec::Task::getRunningTasks()) {
+    if (running->taskId() == workerTaskId) {
+      task = std::move(running);
+      break;
+    }
+  }
+  VELOX_CHECK_NOT_NULL(task, "No such task: {}", workerTaskId);
+  if (task->destination() != 0) {
+    return;
+  }
+  waitUntil(
+      [&] { return !task->isRunning() || task->numFinishedDrivers() >= 2; },
+      fmt::format("The probe of worker 0 did not finish: {}", workerTaskId));
+}
+
+// Peers read a loop until it ends, so the task that runs it outlives it even
+// when the task's pipeline ends first.  Here a right join over the loop's
+// output has no build row on worker 0, whose probe finishes at once, while
+// worker 1 waits for worker 0's verdicts.  The probe reads the loop's output
+// directly, which ends the loop's driver too, or through a local exchange,
+// which leaves that driver outside the task's output pipeline.
+TEST_P(FixedPointTest, taskOutlivesLoopPastEmptyProbe) {
+  auto schema = ROW({"key", "val"}, BIGINT());
+  auto buildType = ROW({"bkey"}, BIGINT());
+  // Worker 0's build row fails the scan's filter, and worker 1's passes it.
+  const auto buildFiles = writeToFiles({
+      makeRowVector({"bkey"}, {makeFlatVector<int64_t>({-1})}),
+      makeRowVector({"bkey"}, {makeFlatVector<int64_t>({0})}),
+  });
+
+  // Worker 0's loop starts its first sub-task only once its probe is done.
+  auto customize = [](FixedPointOptions& run) {
+    run.subTaskId = [subTaskId = run.subTaskId](
+                        const std::string& workerTaskId, int64_t counter) {
+      if (counter == 0) {
+        waitForWorkerZeroProbe(workerTaskId);
+      }
+      return subTaskId(workerTaskId, counter);
+    };
+  };
+
+  for (const bool localExchange : {false, true}) {
+    SCOPED_TRACE(localExchange ? "local exchange" : "direct");
+    auto builder = planBuilder();
+    builder.fixedPoint(
+        std::make_shared<VectorStateDeclaration>(
+            "values",
+            schema,
+            builder.newPlan().values(makeKeyValueRow(0, 0)).planNode()),
+        builder.newPlan()
+            .stateSource("values", schema)
+            .project({"key", "val + 1 AS val"}),
+        // Each worker's val reaches 3 on the third iteration.
+        sumVerdict(builder, schema, "sum(val)", "total >= 6"),
+        /*outputStateEntry=*/"values");
+    if (localExchange) {
+      builder.localPartition({"key"});
+    }
+    core::PlanNodeId scanId;
+    auto plan = builder
+                    .hashJoin(
+                        "key = bkey",
+                        builder.newPlan()
+                            .tableScan(buildType, {"bkey >= 0"})
+                            .capturePlanNodeId(scanId)
+                            .planNode(),
+                        {"key", "val"},
+                        core::JoinType::kRight)
+                    .planNode();
+
+    const auto runs = runWorkers(
+        plan,
+        exec::Task::ExecutionMode::kParallel,
+        /*upstreamPlan=*/nullptr,
+        [&](int32_t worker)
+            -> std::vector<std::pair<core::PlanNodeId, exec::Split>> {
+          return {{scanId, hiveSplit(buildFiles[worker])}};
+        },
+        /*workers=*/2,
+        customize,
+        {{core::QueryConfig::kHashProbeFinishEarlyOnEmptyBuild, "true"}});
+    EXPECT_THAT(
+        runs,
+        testing::ElementsAre(
+            testing::Field(&WorkerRun::iterations, 3),
+            testing::Field(&WorkerRun::iterations, 3)));
+    const std::vector<std::pair<int64_t, int64_t>> expected{{0, 3}};
+    EXPECT_EQ(unionRows(runs), expected);
+  }
 }
 
 // A fixed point that does not shuffle runs as several independent tasks, each

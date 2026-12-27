@@ -67,10 +67,7 @@ RowNumber::RowNumber(
     inputType_ = rowNumberNode->sources()[0]->outputType();
   }
 
-  identityProjections_.reserve(inputType->size());
-  for (auto i = 0; i < inputType->size(); ++i) {
-    identityProjections_.emplace_back(i, i);
-  }
+  identityProjections_ = IdentityProjection::passThrough(inputType->size());
 
   if (generateRowNumber_) {
     resultProjections_.emplace_back(0, inputType->size());

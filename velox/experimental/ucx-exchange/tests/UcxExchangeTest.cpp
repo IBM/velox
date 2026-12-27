@@ -279,14 +279,22 @@ TEST_P(UcxExchangeTest, basicTest) {
     sinkDriver->run();
   }
 
-  for (int i = 0; i < numUpstreamTasks; i++) {
-    sourceMocks[i]->joinThreads();
-  }
-  VLOG(3) << "Source tasks done.";
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  for (auto& sourceMock : sourceMocks) {
+    sourceMock->requestStop();
+    sourceMock->joinThreads();
+  }
+  VLOG(3) << "Source tasks done.";
+
+  // Remove the srcTasks from the queue manager, so queue get freed
+  for (const auto& srcTaskId : srcTaskIds) {
+    queueManager()->removeTask(srcTaskId);
+  }
 
   // Total rows received across all partitions should equal total rows sent.
   // UcxPartitionedOutputMock sends numChunks * numRowsPerChunk to EACH
@@ -300,11 +308,6 @@ TEST_P(UcxExchangeTest, basicTest) {
   }
 
   GTEST_ASSERT_EQ(expectedRows, totalReceivedRows);
-
-  // Remove the srcTasks from the queue manager, so queue get freed
-  for (const auto& srcTaskId : srcTaskIds) {
-    queueManager()->removeTask(srcTaskId);
-  }
 
   VLOG(3) << "- UcxExchangeTest::basicTest";
 }
@@ -394,20 +397,30 @@ TEST_P(UcxExchangeTest, dataIntegrityTest) {
     sinkDriver->run();
   }
 
-  for (int i = 0; i < numUpstreamTasks; i++) {
-    sourceMocks[i]->joinThreads();
-  }
-  VLOG(3) << "Source tasks done.";
-
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  for (auto& sourceMock : sourceMocks) {
+    sourceMock->requestStop();
+    sourceMock->joinThreads();
+  }
+  VLOG(3) << "Source tasks done.";
 
   // Remove the srcTasks from the queue manager, so queue get freed
   for (const auto& srcTaskId : srcTaskIds) {
     queueManager()->removeTask(srcTaskId);
   }
+
+  const size_t expectedRows = static_cast<size_t>(p.numChunks) *
+      p.numRowsPerChunk * p.numPartitions * numUpstreamTasks * p.numSrcDrivers;
+  size_t totalReceivedRows = 0;
+  for (auto& sinkDriver : sinkDrivers) {
+    totalReceivedRows += sinkDriver->numRows();
+  }
+  EXPECT_EQ(expectedRows, totalReceivedRows);
 
   // Check data integrity across all partitions
   bool allDataValid = true;
@@ -624,13 +637,18 @@ TEST_P(UcxExchangeTest, realPartitionedOutputTest) {
     sinkDriver->run();
   }
 
-  sourceDriver->joinThreads();
-  VLOG(3) << "Source task done.";
-
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  sourceDriver->requestStop();
+  sourceDriver->joinThreads();
+  VLOG(3) << "Source task done.";
+
+  // Cleanup
+  queueManager()->removeTask(srcTaskId);
 
   // Total rows received across all partitions should equal total rows sent
   size_t expectedRows = p.numChunks * p.numRowsPerChunk * p.numSrcDrivers;
@@ -642,9 +660,6 @@ TEST_P(UcxExchangeTest, realPartitionedOutputTest) {
   VLOG(3) << "Expected rows: " << expectedRows
           << ", received rows: " << totalReceivedRows;
   GTEST_ASSERT_EQ(expectedRows, totalReceivedRows);
-
-  // Cleanup
-  queueManager()->removeTask(srcTaskId);
 
   VLOG(3) << "- UcxExchangeTest::realPartitionedOutputTest";
 }
@@ -786,13 +801,18 @@ TEST_P(UcxExchangeTest, realPartitionedOutputDataIntegrityTest) {
     sinkDriver->run();
   }
 
-  sourceDriver->joinThreads();
-  VLOG(3) << "Source task done.";
-
+  // A sink may finish early on a regression. Stop the producers after the
+  // sinks return so a full output queue cannot hide a row-count failure.
   for (auto& sinkDriver : sinkDrivers) {
     sinkDriver->joinThreads();
   }
   VLOG(3) << "All sink tasks done.";
+  sourceDriver->requestStop();
+  sourceDriver->joinThreads();
+  VLOG(3) << "Source task done.";
+
+  // Cleanup
+  queueManager()->removeTask(srcTaskId);
 
   // Verify total row count
   size_t expectedTotalRows = p.numChunks * p.numRowsPerChunk * numSrcDrivers;
@@ -821,10 +841,56 @@ TEST_P(UcxExchangeTest, realPartitionedOutputDataIntegrityTest) {
         << "Data integrity verification skipped for wide table with multi-partition";
   }
 
-  // Cleanup
-  queueManager()->removeTask(srcTaskId);
-
   VLOG(3) << "- UcxExchangeTest::realPartitionedOutputDataIntegrityTest";
+}
+
+// A sink that has finished cannot release backpressure. Exercise stopping both
+// the input loop and the final drain of the real partitioned output operator.
+TEST_F(UcxExchangeFocusedTest, sourceDriversStopOverCapacity) {
+  for (const uint32_t numDrivers : {1, 4}) {
+    for (const uint32_t numChunks : {1, 100}) {
+      SCOPED_TRACE(fmt::format("drivers={}, chunks={}", numDrivers, numChunks));
+      const auto taskId = getUniqueTaskPrefix() + "stopOverCapacity";
+      auto task = createPartitionedOutputTask(
+          taskId, pool_, UcxTestData::kTestRowType, 1, {}, 1);
+      queueManager()->initializeTask(
+          task,
+          core::PartitionedOutputNode::Kind::kPartitioned,
+          1,
+          numDrivers,
+          /*transportOptions=*/"");
+      SourceDriverMock source(task, numDrivers, numChunks, 10'000);
+      source.run();
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (queueManager()->stats(taskId)->totalPagesSent < numDrivers) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          ADD_FAILURE() << "The producers did not enqueue their first chunks";
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      auto joined =
+          std::async(std::launch::async, [&]() { source.joinThreads(); });
+      EXPECT_EQ(
+          joined.wait_for(std::chrono::milliseconds(100)),
+          std::future_status::timeout);
+      source.requestStop();
+      if (joined.wait_for(std::chrono::seconds(10)) !=
+          std::future_status::ready) {
+        ADD_FAILURE() << "requestStop() did not end the producers' wait";
+        queueManager()->deleteResults(taskId, 0);
+        joined.get();
+        queueManager()->removeTask(taskId);
+        continue;
+      }
+      joined.get();
+      const auto stats = queueManager()->stats(taskId);
+      EXPECT_EQ(stats->totalPagesSent, numDrivers);
+      EXPECT_FALSE(stats->noMoreData);
+      queueManager()->removeTask(taskId);
+    }
+  }
 }
 
 // Focused regression test for shared UcxExchangeClient ownership. This

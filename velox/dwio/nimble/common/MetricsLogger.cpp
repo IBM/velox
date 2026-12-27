@@ -46,6 +46,18 @@ folly::dynamic FileCloseMetrics::serialize() const {
   return obj;
 }
 
+// Reader identity (build time, package, revision) is platform-specific and
+// populated by callers before invoking logFileOpen(); this file only defines
+// the metric payload serialization.
+folly::dynamic FileOpenMetrics::serialize() const {
+  folly::dynamic obj = folly::dynamic::object;
+  obj["reader_build_time"] = readerBuildTime;
+  obj["reader_package"] = readerPackage;
+  obj["reader_capabilities"] = readerCapabilities;
+  obj["reader_revision"] = readerRevision;
+  return obj;
+}
+
 LoggingScope::Context& LoggingScope::Context::get() {
   thread_local static Context ctx;
   return ctx;

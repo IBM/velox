@@ -21,7 +21,7 @@
 
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergColumnHandle.h"
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/type/Subfield.h"
 #include "velox/type/Type.h"
 
@@ -62,9 +62,9 @@ std::string fieldMetadataToString(const IcebergFieldMetadata& meta) {
   return out.str();
 }
 
-// Produces a compact string representation of a ParquetFieldId tree.
+// Produces a compact string representation of a FieldId tree.
 // Format: <id> for leaf nodes, <id>[<child0>, <child1>, ...] for nested nodes.
-std::string fieldIdToString(const parquet::ParquetFieldId& fieldId) {
+std::string fieldIdToString(const dwio::common::FieldId& fieldId) {
   std::string result = std::to_string(fieldId.fieldId);
   if (!fieldId.children.empty()) {
     result += "[";
@@ -79,8 +79,8 @@ std::string fieldIdToString(const parquet::ParquetFieldId& fieldId) {
   return result;
 }
 
-// Serializes a ParquetFieldId tree to a folly::dynamic object.
-folly::dynamic serializeFieldId(const parquet::ParquetFieldId& fieldId) {
+// Serializes a FieldId tree to a folly::dynamic object.
+folly::dynamic serializeFieldId(const dwio::common::FieldId& fieldId) {
   folly::dynamic obj = folly::dynamic::object;
   obj["fieldId"] = fieldId.fieldId;
   folly::dynamic children = folly::dynamic::array;
@@ -91,9 +91,9 @@ folly::dynamic serializeFieldId(const parquet::ParquetFieldId& fieldId) {
   return obj;
 }
 
-// Deserializes a ParquetFieldId tree from a folly::dynamic object.
-parquet::ParquetFieldId deserializeFieldId(const folly::dynamic& obj) {
-  parquet::ParquetFieldId fieldId;
+// Deserializes a FieldId tree from a folly::dynamic object.
+dwio::common::FieldId deserializeFieldId(const folly::dynamic& obj) {
+  dwio::common::FieldId fieldId;
   fieldId.fieldId = static_cast<int32_t>(obj["fieldId"].asInt());
   for (const auto& child : obj["children"]) {
     fieldId.children.push_back(deserializeFieldId(child));
@@ -104,7 +104,7 @@ parquet::ParquetFieldId deserializeFieldId(const folly::dynamic& obj) {
 // Serializes an IcebergFieldMetadata node (and its children) to a
 // folly::dynamic object. Only set optional fields are emitted; an all-empty
 // node is serialized as an empty object so that the children array remains
-// parallel to ParquetFieldId::children.
+// parallel to FieldId::children.
 folly::dynamic serializeFieldMetadata(const IcebergFieldMetadata& meta) {
   folly::dynamic obj = folly::dynamic::object;
   if (meta.required.has_value()) {
@@ -169,7 +169,7 @@ IcebergColumnHandle::IcebergColumnHandle(
     const std::string& name,
     ColumnType columnType,
     TypePtr dataType,
-    parquet::ParquetFieldId icebergField,
+    dwio::common::FieldId icebergField,
     std::vector<common::Subfield> requiredSubfields,
     std::optional<std::string> initialDefaultValue,
     IcebergFieldMetadata icebergMetadata,
@@ -189,7 +189,7 @@ IcebergColumnHandle::IcebergColumnHandle(
       icebergMetadata_(std::move(icebergMetadata)),
       writeDefaultValue_(std::move(writeDefaultValue)) {}
 
-const parquet::ParquetFieldId& IcebergColumnHandle::field() const {
+const dwio::common::FieldId& IcebergColumnHandle::field() const {
   return field_;
 }
 

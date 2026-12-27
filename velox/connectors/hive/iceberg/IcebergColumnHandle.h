@@ -22,7 +22,7 @@
 
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergFieldMetadata.h"
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/type/Subfield.h"
 #include "velox/type/Type.h"
 
@@ -34,7 +34,7 @@ class IcebergColumnHandle : public HiveColumnHandle {
       const std::string& name,
       ColumnType columnType,
       TypePtr dataType,
-      parquet::ParquetFieldId icebergField,
+      dwio::common::FieldId icebergField,
       std::vector<common::Subfield> requiredSubfields = {},
       std::optional<std::string> initialDefaultValue = std::nullopt,
       IcebergFieldMetadata icebergMetadata = {},
@@ -46,7 +46,7 @@ class IcebergColumnHandle : public HiveColumnHandle {
       /// write-default; nullopt otherwise.
       std::optional<std::string> writeDefaultValue = std::nullopt);
 
-  const parquet::ParquetFieldId& field() const;
+  const dwio::common::FieldId& field() const;
 
   /// Iceberg V3 type-disambiguation attributes for this column, parallel to
   /// field(). Empty for callers that do not supply V3 metadata.
@@ -71,7 +71,7 @@ class IcebergColumnHandle : public HiveColumnHandle {
   }
 
  private:
-  const parquet::ParquetFieldId field_;
+  const dwio::common::FieldId field_;
   const std::optional<std::string> initialDefaultValue_;
   const IcebergFieldMetadata icebergMetadata_;
   const std::optional<std::string> writeDefaultValue_;

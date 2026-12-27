@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <optional>
+
 #include "velox/common/process/TraceContext.h"
 #include "velox/experimental/wave/dwio/ColumnReader.h"
 #include "velox/experimental/wave/dwio/StructColumnReader.h"
@@ -58,37 +60,106 @@ void allOperands(const ColumnReader* reader, OperandSet& operands) {
   }
 }
 
+// True if 'reader' reads a whole struct column into a ROW vector of its
+// operand, whose field vectors the readers below it fill.
+bool isWholeStruct(const ColumnReader& reader) {
+  return reader.hasOperand() && !reader.isRepeated() &&
+      !reader.children().empty() && reader.requestedType()->isRow();
+}
+
 // Appends the readers below 'reader' to 'all' and the ones that read top
 // level rows to 'leaves', in depth first order. These are the readers without
-// children and the arrays and maps that are not below an array or map.
+// children and the arrays and maps that are not below an array or map. The
+// leaves that fill a field of a whole struct column are added to
+// 'structFields'. 'field' is the field of a whole struct that 'reader' is in.
 void collectReaders(
     const ColumnReader* reader,
     std::vector<ColumnReader*>& all,
     std::vector<ColumnReader*>& leaves,
-    bool isNested = false) {
+    folly::F14FastMap<const ColumnReader*, StructField>& structFields,
+    bool isNested = false,
+    const StructField* field = nullptr) {
   for (auto* child : reader->children()) {
     all.push_back(child);
-    if (child->isRepeated()) {
-      if (!isNested && child->hasOperand()) {
-        leaves.push_back(child);
+    // The field of a whole struct that 'child' is in. A struct reader that is
+    // not of a ROW type, e.g. a key of a flat map, adds no level of fields.
+    std::optional<StructField> childField;
+    if (!isNested && (field != nullptr || isWholeStruct(*reader))) {
+      if (field != nullptr) {
+        childField = *field;
+      } else {
+        childField = StructField{.structReader = reader};
       }
-      collectReaders(child, all, leaves, true);
+      if (reader->requestedType()->isRow()) {
+        childField->fieldPath.push_back(
+            static_cast<int32_t>(reader->requestedType()->asRow().getChildIdx(
+                child->scanSpec().fieldName())));
+      }
+      if (child->hasOperand()) {
+        VELOX_NYI(
+            "Reading a whole struct column and its fields is not supported in the Wave reader: {}",
+            child->scanSpec().fieldName());
+      }
+    }
+    auto addLeaf = [&]() {
+      leaves.push_back(child);
+      if (childField.has_value()) {
+        structFields[child] = *childField;
+      }
+    };
+    if (child->isRepeated()) {
+      if (child->scanSpec().filter()) {
+        VELOX_NYI(
+            "Filters on arrays and maps are not supported in the Wave reader: {}",
+            child->scanSpec().fieldName());
+      }
+      if (!isNested && (child->hasOperand() || childField.has_value())) {
+        addLeaf();
+      }
+      collectReaders(child, all, leaves, structFields, true);
     } else if (child->children().empty()) {
       // A reader without a result or filter, e.g. a map without requested
       // keys, has nothing to read.
-      if (!isNested && (child->hasOperand() || child->scanSpec().filter())) {
-        leaves.push_back(child);
+      if (!isNested &&
+          (child->hasOperand() || child->scanSpec().filter() ||
+           childField.has_value())) {
+        addLeaf();
       }
     } else {
       // A struct with a filter is a leaf that tests the nulls of the struct.
+      // A whole struct column and the structs in it are leaves that write
+      // their nulls. The struct reader of a flat map key is not: its nulls,
+      // whether the key is in the row, are a level of the value below it.
       if (child->scanSpec().filter()) {
-        VELOX_CHECK(
-            !isNested,
-            "Filters below arrays and maps are not supported: {}",
-            child->scanSpec().fieldName());
+        if (isNested) {
+          VELOX_NYI(
+              "Filters below arrays and maps are not supported in the Wave reader: {}",
+              child->scanSpec().fieldName());
+        }
+        if (isWholeStruct(*child)) {
+          VELOX_NYI(
+              "Filters on whole struct columns are not supported in the Wave reader: {}",
+              child->scanSpec().fieldName());
+        }
+        if (childField.has_value()) {
+          VELOX_NYI(
+              "Filters on fields of whole struct columns are not supported in the Wave reader: {}",
+              child->scanSpec().fieldName());
+        }
         leaves.push_back(child);
+      } else if (
+          !isNested &&
+          (isWholeStruct(*child) ||
+           (childField.has_value() && child->requestedType()->isRow()))) {
+        addLeaf();
       }
-      collectReaders(child, all, leaves, isNested);
+      collectReaders(
+          child,
+          all,
+          leaves,
+          structFields,
+          isNested,
+          childField.has_value() ? &*childField : nullptr);
     }
   }
 }
@@ -112,7 +183,7 @@ ReadStream::ReadStream(
   waveStream = &_waveStream;
   allOperands(reader_, outputOperands);
   output.resize(outputOperands.size());
-  collectReaders(reader_, allReaders_, leaves_);
+  collectReaders(reader_, allReaders_, leaves_, structFields_);
   newStaging();
 }
 
@@ -179,14 +250,17 @@ void ReadStream::newStaging() {
   currentStaging_ = staging.back().get();
 }
 
-void ReadStream::setBlockStatusAndTemp() {
+void ReadStream::setBlockStatusAndTemp(DecodePrograms& programs) {
+  if (programs.programs.empty()) {
+    return;
+  }
   auto* status = control_->deviceData->as<BlockStatus>();
   auto maxRowsPerThread = FLAGS_wave_reader_rows_per_tb / kBlockSize;
-  auto tempSize = programs_.programs[0][0]->tempSize();
-  auto size = programs_.programs.size() * tempSize;
+  auto tempSize = programs.programs[0][0]->tempSize();
+  auto size = programs.programs.size() * tempSize;
   auto id = deviceStaging_.reserve(size);
-  for (auto blockIdx = 0; blockIdx < programs_.programs.size(); ++blockIdx) {
-    auto& program = programs_.programs[blockIdx];
+  for (auto blockIdx = 0; blockIdx < programs.programs.size(); ++blockIdx) {
+    auto& program = programs.programs[blockIdx];
     for (auto& op : program) {
       op->temp = reinterpret_cast<int32_t*>(blockIdx * tempSize);
       deviceStaging_.registerPointer(id, &op->temp, false);
@@ -195,10 +269,10 @@ void ReadStream::setBlockStatusAndTemp() {
   }
 }
 
-void ReadStream::setGridStatus(Stream& stream) {
+void ReadStream::setGridStatus(DecodePrograms& programs, Stream& stream) {
   const auto maxRowsPerThread = FLAGS_wave_reader_rows_per_tb / kBlockSize;
   int32_t numStatuses = 0;
-  for (auto& program : programs_.programs) {
+  for (auto& program : programs.programs) {
     for (auto& op : program) {
       numStatuses =
           std::max<int32_t>(numStatuses, (op->nthBlock + 1) * maxRowsPerThread);
@@ -207,11 +281,12 @@ void ReadStream::setGridStatus(Stream& stream) {
   gridStatus_ = waveStream->deviceArena().allocate<BlockStatus>(numStatuses);
   stream.memset(gridStatus_->as<char>(), 0, numStatuses * sizeof(BlockStatus));
   auto* status = gridStatus_->as<BlockStatus>();
-  for (auto& program : programs_.programs) {
+  for (auto& program : programs.programs) {
     for (auto& op : program) {
       op->blockStatus = status + maxRowsPerThread * op->nthBlock;
     }
   }
+  binding_->keepGriddizeBuffers({gridStatus_});
 }
 
 namespace {
@@ -225,11 +300,57 @@ void maybeRecordTransferTime(Stream& stream, WaveStream& waveStream) {
 void recordDecodeLaunch(WaveStream& waveStream, const DecodeLaunchInfo& info) {
   WaveStats& stats = waveStream.stats();
   stats.numThreadBlocks += info.numBlocks;
-  ++stats.numReaderKernels;
+  stats.numReaderKernels += info.numBlocks > 0;
   stats.numNewReaderKernels += info.isNewKernel;
   stats.readerLaunchMicros += info.launchMicros;
 }
 } // namespace
+
+DecodePrograms& ReadStream::prepareStage(int32_t stage) {
+  VELOX_CHECK_GE(stage, 1);
+  if (laterStages_.size() < stage) {
+    laterStages_.resize(stage);
+  }
+  return laterStages_[stage - 1];
+}
+
+void ReadStream::launchPrepareStages(Stream& stream) {
+  std::vector<DecodePrograms*> stages;
+  if (!programs_.programs.empty()) {
+    stages.push_back(&programs_);
+  }
+  for (auto& stage : laterStages_) {
+    if (!stage.programs.empty()) {
+      stages.push_back(&stage);
+    }
+  }
+  WaveStats& stats = waveStream->stats();
+  recordBytesToDevice();
+  for (auto* stage : stages) {
+    ++stats.numKernels;
+    const auto numPrograms = static_cast<int64_t>(stage->programs.size());
+    stats.numPrograms += numPrograms;
+    stats.numThreads += numPrograms *
+        std::min<int64_t>(static_cast<int64_t>(rows_.size()), kBlockSize);
+    setBlockStatusAndTemp(*stage);
+    setGridStatus(*stage, stream);
+  }
+  deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
+  binding_->keepGriddizeBuffers(deviceStaging_.releaseBuffers());
+  currentStaging_->transfer(*waveStream, stream, true);
+  maybeRecordTransferTime(stream, *waveStream);
+  for (auto* stage : stages) {
+    LaunchParams params(waveStream->deviceArena());
+    {
+      PrintTime l("grid");
+      recordDecodeLaunch(*waveStream, launchDecode(*stage, params, &stream));
+    }
+    if (params.device) {
+      commands_.push_back(std::move(params));
+    }
+  }
+  binding_->recordGriddize(stream);
+}
 
 void ReadStream::recordBytesToDevice() {
   const auto bytes = currentStaging_->bytesToDevice();
@@ -241,6 +362,7 @@ void ReadStream::recordBytesToDevice() {
 
 bool ReadStream::makeGrid(Stream* stream) {
   programs_.clear();
+  laterStages_.clear();
   auto total = formatData(*reader_)->totalRows();
   auto blockSize = FLAGS_wave_reader_rows_per_tb;
   auto numBlocks = bits::roundUp(total, blockSize) / blockSize;
@@ -280,30 +402,13 @@ bool ReadStream::makeGrid(Stream* stream) {
         programs_,
         *this);
   }
-  if (!programs_.programs.empty()) {
-    WaveStats& stats = waveStream->stats();
-    recordBytesToDevice();
-    ++stats.numKernels;
-    stats.numPrograms += programs_.programs.size();
-    stats.numThreads +=
-        programs_.programs.size() * std::min<int32_t>(rows_.size(), kBlockSize);
-    setBlockStatusAndTemp();
-    setGridStatus(*stream);
-    deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
-    binding_->keepGriddizeBuffers(deviceStaging_.releaseBuffers());
-    binding_->keepGriddizeBuffers({gridStatus_});
-    currentStaging_->transfer(*waveStream, *stream, true);
-    LaunchParams params(waveStream->deviceArena());
-    WaveBufferPtr extra;
-    {
-      maybeRecordTransferTime(*stream, *waveStream);
-      PrintTime l("grid");
-      recordDecodeLaunch(*waveStream, launchDecode(programs_, params, stream));
-    }
-    binding_->recordGriddize(*stream);
-    if (params.device) {
-      commands_.push_back(std::move(params));
-    }
+  const bool anyStage = !programs_.programs.empty() ||
+      std::any_of(
+          laterStages_.begin(), laterStages_.end(), [](const auto& stage) {
+            return !stage.programs.empty();
+          });
+  if (anyStage) {
+    launchPrepareStages(*stream);
     newStaging();
     return true;
   }
@@ -386,6 +491,7 @@ void ReadStream::makeOps() {
           this,
           filterOnly ? ColumnAction::kFilter : ColumnAction::kValues,
           filters_.back());
+      setStructField(*child, filters_.back());
     }
   }
   for (auto* child : leaves_) {
@@ -395,7 +501,26 @@ void ReadStream::makeOps() {
     ops_.emplace_back();
     auto& op = ops_.back();
     child->makeOp(this, ColumnAction::kValues, op);
+    setStructField(*child, op);
   }
+}
+
+void ReadStream::setStructField(const ColumnReader& reader, ColumnOp& op) {
+  auto it = structFields_.find(&reader);
+  if (it == structFields_.end()) {
+    return;
+  }
+  const auto& field = it->second;
+  auto* vector = operandVector(
+      field.structReader->operandId(), field.structReader->requestedType());
+  for (const auto index : field.fieldPath) {
+    vector = &vector->childAt(index);
+  }
+  // The field has nulls if its reader has, like the vector of an operand.
+  vector->resize(
+      vector->size(),
+      formatData(reader)->hasNulls() && !reader.hasNonNullFilter());
+  op.waveVector = vector;
 }
 
 bool ReadStream::decodenonFiltersInFiltersKernel() {
@@ -597,7 +722,7 @@ void ReadStream::launch(
           if (done) {
             break;
           }
-          readStream->setBlockStatusAndTemp();
+          readStream->setBlockStatusAndTemp(readStream->programs_);
           readStream->deviceStaging_.makeDeviceBuffer(
               waveStream->deviceArena());
           WaveBufferPtr extra;
@@ -624,7 +749,7 @@ void ReadStream::launch(
           }
         }
 
-        readStream->setBlockStatusAndTemp();
+        readStream->setBlockStatusAndTemp(readStream->programs_);
         readStream->deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
         LaunchParams params(readStream->waveStream->deviceArena());
         waitGriddize();
@@ -688,7 +813,7 @@ void ReadStream::launchNested(Stream* stream) {
   ++stats.numKernels;
   stats.numPrograms += static_cast<int64_t>(programs_.programs.size());
   currentStaging_->transfer(*waveStream, *stream, true);
-  setBlockStatusAndTemp();
+  setBlockStatusAndTemp(programs_);
   deviceStaging_.makeDeviceBuffer(waveStream->deviceArena());
   syncStaging(*stream);
   LaunchParams params(waveStream->deviceArena());
@@ -812,11 +937,15 @@ void ReadStream::refreshNestedOperands(Stream& stream) {
     auto* vector = output[i].get();
     if (vector == nullptr ||
         (vector->type()->kind() != TypeKind::ARRAY &&
-         vector->type()->kind() != TypeKind::MAP)) {
+         vector->type()->kind() != TypeKind::MAP &&
+         vector->type()->kind() != TypeKind::ROW)) {
       continue;
     }
     auto& host = operands[firstOutputOperandIdx + i];
+    // The wrap of a later filter is the executable's, not the vector's.
+    auto* indices = host.indices;
     vector->toOperand(&host);
+    host.indices = indices;
     if (deviceOperands != operands) {
       stream.hostToDeviceAsync(
           &deviceOperands[firstOutputOperandIdx + i], &host, sizeof(Operand));
@@ -843,6 +972,12 @@ void ReadStream::makeControl() {
     if (reader->hasOperand()) {
       waveStream->operandNullable()[reader->operandId()] =
           formatData(*reader)->hasNulls() && !reader->hasNonNullFilter();
+    }
+  }
+  for (auto* reader : allReaders_) {
+    if (isWholeStruct(*reader)) {
+      waveStream->operandNullable()[reader->operandId()] =
+          formatData(*reader)->hasNulls();
     }
   }
   waveStream->fillOperands(

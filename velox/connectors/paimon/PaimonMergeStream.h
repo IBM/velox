@@ -35,12 +35,9 @@ namespace facebook::velox::connector::paimon {
 struct PaimonMergeLayout {
   /// Builds the layout of the merge columns of 'tableHandle' followed by
   /// 'valueColumns', which must not repeat a merge column.
-  /// 'lowerCaseSystemColumns' requests _SEQUENCE_NUMBER and _VALUE_KIND in
-  /// lowercase, for file readers that read file column names as lowercase.
   static PaimonMergeLayout create(
       const PaimonTableHandle& tableHandle,
-      const RowTypePtr& valueColumns,
-      bool lowerCaseSystemColumns);
+      const RowTypePtr& valueColumns);
 
   /// Index of the _SEQUENCE_NUMBER column, the last column that orders rows.
   column_index_t sequenceNumberChannel() const {
@@ -129,13 +126,34 @@ class PaimonMergeStream final : public MergeStream {
 
   /// Kind of the current row.
   PaimonRowKind rowKind() const {
-    return paimonRowKindFromValue(rowKinds_->valueAt(row_));
+    return paimonRowKindFromValue(
+        rawRowKinds_ != nullptr ? rawRowKinds_[row_]
+                                : rowKinds_->valueAt(row_));
   }
 
   /// Returns true if the current row is a DELETE or UPDATE_BEFORE.
   bool isRetract() const;
 
  private:
+  // Compares the values at rows 'leftRow' of 'left' and 'rightRow' of
+  // 'right', the values of flat vectors of one type, in ascending order.
+  using CompareValues = int32_t (*)(
+      const void* left,
+      vector_size_t leftRow,
+      const void* right,
+      vector_size_t rightRow);
+
+  // A column of batch_ that orders rows. 'values' holds the values of a flat
+  // column without nulls whose type has a CompareValues, which compare()
+  // reads without the virtual calls of BaseVector::compare(), and is null
+  // otherwise. 'bigints' holds them too if they are BIGINT values, which
+  // compare() compares inline, as keys and sequence numbers mostly are.
+  struct OrderColumn {
+    const BaseVector* vector{nullptr};
+    const void* values{nullptr};
+    const int64_t* bigints{nullptr};
+  };
+
   // Moves from row_ past deleted rows, reading batches as needed. Sets atEnd_
   // past the last row.
   void skipDeletedRows();
@@ -155,6 +173,9 @@ class PaimonMergeStream final : public MergeStream {
   const uint64_t batchSize_;
   // Pool of the batches the reads return.
   memory::MemoryPool* const pool_;
+  // CompareValues of each column that orders rows, or null for a type that
+  // compares otherwise, such as with a custom comparison.
+  const std::vector<CompareValues> compareValues_;
   // Reads the deletion vector of the file, or null if the file has none.
   const std::unique_ptr<PaimonDeletionVectorReader> deletionVectorReader_;
   // Bitmap of the rows of batch_ the deletion vector deletes, valid if
@@ -172,9 +193,11 @@ class PaimonMergeStream final : public MergeStream {
   vector_size_t numBatchRows_{0};
   // Index of the current row in batch_.
   vector_size_t row_{0};
-  // Columns of batch_ that order rows, and its row kinds.
-  std::vector<const BaseVector*> orderColumns_;
+  // Columns of batch_ that order rows, and its row kinds, also as an array if
+  // the column of row kinds is flat.
+  std::vector<OrderColumn> orderColumns_;
   const SimpleVector<int8_t>* rowKinds_{nullptr};
+  const int8_t* rawRowKinds_{nullptr};
   // True once the file has no row left that is not deleted.
   bool atEnd_{false};
 };

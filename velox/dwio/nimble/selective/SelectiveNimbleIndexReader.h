@@ -34,6 +34,12 @@
 
 namespace facebook::nimble {
 
+class NimbleIndexProjector;
+
+namespace detail {
+struct ProjectedColumn;
+} // namespace detail
+
 /// SelectiveNimbleIndexReader implements the IndexReader interface for
 /// Nimble files with cluster indexes. It handles:
 /// - Encoding index bounds into Nimble-specific encoded keys
@@ -52,6 +58,19 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   /// an earlier stripe instead of building.
   static constexpr std::string_view kNumReusedFlatMapKeyNodes{
       "numReusedFlatMapKeyNodes"};
+
+  /// Runtime stat counting the stripes that lookups read rows from through
+  /// encoding views (RowReaderOptions::nimbleIndexLookupEncodingView()).
+  static constexpr std::string_view kNumEncodingViewStripes{
+      "numEncodingViewStripes"};
+
+  /// Runtime stat counting the readers whose options enable encoding views but
+  /// whose lookups read through column readers, because the lookup has
+  /// filters, prunes values nested in a column other than the keys of a
+  /// FlatMap, reads a type other than that of the file, or reads a file that
+  /// NimbleIndexProjector does not read.
+  static constexpr std::string_view kNumEncodingViewIneligibleReaders{
+      "numEncodingViewIneligibleReaders"};
 
   SelectiveNimbleIndexReader(
       std::shared_ptr<ReaderBase> readerBase,
@@ -141,6 +160,28 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
       ++refCount;
     }
     void dropRef();
+  };
+
+  // State of the current lookup that reads through 'projector_'.
+  struct ProjectionContext {
+    // Clears the state of the last lookup. Keeps the capacity of 'requestRows'
+    // for the next lookup.
+    void clear();
+
+    // Rows that 'projector_' read, grouped in request order.
+    velox::RowVectorPtr rows;
+
+    // Number of rows of each request in 'rows'.
+    std::vector<velox::vector_size_t> requestRows;
+
+    // First request that nextWithProjector() has not returned.
+    velox::vector_size_t nextRequest{0};
+
+    // First row of 'nextRequest' in 'rows'.
+    velox::vector_size_t nextRow{0};
+
+    // Last request with rows, or -1.
+    velox::vector_size_t lastRequest{-1};
   };
 
   uint32_t stripeRowOffset(uint32_t stripe) const {
@@ -275,6 +316,22 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
       const velox::RowTypePtr& fileType,
       const velox::common::ScanSpec& scanSpec);
 
+  // Builds 'projector_' with the options of the file reader when the options
+  // enable encoding views and the lookups can read every column through it.
+  // Leaves it null otherwise.
+  void initIndexProjector();
+
+  // Reads every row of the current lookup through 'projector_'. Throws when a
+  // stripe holds an encoding without a view.
+  void projectLookup();
+
+  // Returns the next batch of the rows that projectLookup() read.
+  std::unique_ptr<Result> nextWithProjector(velox::vector_size_t maxOutputRows);
+
+  // Builds the output vector of 'outputType_' from 'rows', rows that
+  // 'projector_' returned, sharing their vectors rather than copying them.
+  velox::RowVectorPtr buildOutput(const velox::RowVectorPtr& rows) const;
+
   const std::shared_ptr<ReaderBase> readerBase_;
   const velox::dwio::common::RowReaderOptions options_;
   const std::unique_ptr<const EncodingFactory> encodingFactory_;
@@ -295,7 +352,7 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   const ClusterIndexBase* const clusterIndex_;
   const int32_t numStripes_;
 
-  StripeStreams streams_;
+  FileStripeStreams streams_;
 
   std::unique_ptr<velox::serializer::KeyEncoder> keyEncoder_;
 
@@ -326,6 +383,16 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   velox::vector_size_t nextOutputRequest_{0};
   velox::vector_size_t lastReadyOutputRequest_{-1};
   velox::vector_size_t readyOutputRows_{0};
+
+  // Reads lookups through encoding views. Null when the options do not enable
+  // them, or when the lookups cannot read every column through it.
+  std::unique_ptr<NimbleIndexProjector> projector_;
+
+  // How the rows of 'projector_' produce each column of 'outputType_'.
+  std::vector<detail::ProjectedColumn> projectedColumns_;
+
+  // State of the current lookup that reads through 'projector_'.
+  ProjectionContext projectionContext_;
 
   void addStat(std::string_view name, int64_t value) {
     stats_[std::string(name)].addValue(value);

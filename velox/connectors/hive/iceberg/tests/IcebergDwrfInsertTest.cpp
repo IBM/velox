@@ -390,7 +390,7 @@ TEST_F(IcebergDwrfInsertTest, ensureWriterNonPartitioned) {
 std::shared_ptr<const connector::ColumnHandle> makeIcebergColumnHandle(
     const std::string& name,
     const TypePtr& type,
-    const parquet::ParquetFieldId& field) {
+    const dwio::common::FieldId& field) {
   return std::make_shared<const IcebergColumnHandle>(
       name, connector::FileColumnHandle::ColumnType::kRegular, type, field);
 }

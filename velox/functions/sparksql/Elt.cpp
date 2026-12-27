@@ -16,6 +16,7 @@
 #include "velox/functions/sparksql/Elt.h"
 
 #include "velox/expression/DecodedArgs.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/vector/FlatVector.h"
 
@@ -51,7 +52,8 @@ class EltFunction : public exec::VectorFunction {
       const auto index = indices->valueAt<int32_t>(row);
       if (index < 1 || index > numInputs) {
         if (ansiEnabled_) {
-          VELOX_USER_FAIL(
+          SPARK_USER_FAIL(
+              kInvalidArrayIndex,
               "Index is out of bounds: {}. Number of inputs: {}",
               index,
               numInputs);

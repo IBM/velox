@@ -93,7 +93,7 @@ Output columns:
 | `encoding_comparison` | All encodings | uint32, uint64 |
 | `trivial_benchmark` | Trivial | All |
 | `fixed_bit_width_benchmark` | FixedBitWidth | Numeric |
-| `rle_benchmark` | RLE | All |
+| `rle_benchmark` | RLE, and its view: create, reads and `lowerBound` | All |
 | `dictionary_benchmark` | Dictionary | All except bool |
 | `delta_benchmark` | Delta | Integer |
 | `constant_benchmark` | Constant | All |

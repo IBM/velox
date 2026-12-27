@@ -55,6 +55,10 @@ class ChunkStatsWriter {
 
     /// Limits the string or binary value length retained in chunk bounds.
     uint32_t maxStringStatSize{kDefaultMaxChunkStringStatSize};
+
+    /// Records the order of each stream's chunk bounds in each stripe. Only V2
+    /// chunk stats record it.
+    bool recordChunkBoundaryOrder{false};
   };
 
   /// Creates a writer with the specified options.

@@ -367,6 +367,7 @@ void TableWriter::updateStats(const connector::DataSink::Stats& stats) {
     const auto backgroundTimingStat =
         stats.writerRuntimeStats.find(std::string{kBackgroundCpuTimeNanos});
     if (backgroundTimingStat != stats.writerRuntimeStats.end()) {
+      // TODO: Report the wall time of the writer's background work.
       lockedStats->backgroundTiming.clear();
       lockedStats->backgroundTiming.add(
           CpuWallTiming{

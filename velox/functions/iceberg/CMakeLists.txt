@@ -14,7 +14,7 @@
 
 velox_add_library(velox_functions_iceberg_hash Murmur3Hash32.cpp HEADERS Murmur3Hash32.h)
 
-velox_link_libraries(velox_functions_iceberg_hash velox_common_base velox_functions_util)
+velox_link_libraries(velox_functions_iceberg_hash velox_common_base velox_murmur3_hash32_base)
 
 velox_add_library(
   velox_functions_iceberg

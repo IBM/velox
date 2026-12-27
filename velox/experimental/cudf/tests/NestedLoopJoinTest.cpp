@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/tests/utils/ThrowingFinishTraceCtx.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -261,6 +262,58 @@ TEST_F(CudfNestedLoopJoinTest, innerJoinWithFilter) {
                   .planNode();
 
   assertQuery(plan, "SELECT t.c0, u.c0 FROM t INNER JOIN u ON t.c0 < u.c0");
+}
+
+// A conjunct whose later operand can fail on a row's value, `t_arr[2]`, keeps
+// the AND as the AST root with `t_arr[2]` precomputed on the probe side, so the
+// condition stays on the AST path instead of the P×B cross join fallback.
+TEST_F(CudfNestedLoopJoinTest, innerJoinWithSubscriptInConjunctFilter) {
+  cudf_velox::registerPrestoFunctions(
+      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+
+  const auto baseDate = DATE()->toDays("2025-01-01");
+  auto probeVectors = {makeRowVector(
+      {"t_k", "t_date", "t_arr"},
+      {sequence<int32_t>(30),
+       makeFlatVector<int32_t>(
+           30,
+           [&](auto row) { return baseDate + static_cast<int32_t>(row); },
+           nullptr,
+           DATE()),
+       makeArrayVector<int64_t>(
+           30,
+           [](auto row) { return 2 + row % 2; },
+           [](auto row, auto index) {
+             return index == 1 ? row % 3 - 1 : row;
+           })})};
+  auto buildVectors = {makeRowVector(
+      {"u_k", "u_date"},
+      {sequence<int32_t>(20),
+       makeFlatVector<int32_t>(
+           20,
+           [&](auto row) { return baseDate + static_cast<int32_t>(row * 2); },
+           nullptr,
+           DATE())})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .planNode(),
+                      "u_date >= t_date AND t_arr[2] > 0",
+                      {"t_k", "u_k"},
+                      core::JoinType::kInner)
+                  .planNode();
+
+  assertQuery(
+      plan,
+      "SELECT t.t_k, u.u_k FROM t INNER JOIN u "
+      "ON u.u_date >= t.t_date AND t.t_arr[2] > 0");
 }
 
 // A null IN-list join filter must materialize its all-null result column on the

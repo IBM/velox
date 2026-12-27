@@ -491,4 +491,73 @@ std::optional<FilterToIndexBoundsResult> convertFilterToIndexBounds(
       std::move(bounds), std::move(removedFilters)};
 }
 
+bool isSingleRangeFilter(const Filter& filter) {
+  switch (filter.kind()) {
+    case FilterKind::kAlwaysFalse:
+    case FilterKind::kIsNotNull:
+    case FilterKind::kBigintRange:
+    case FilterKind::kDoubleRange:
+    case FilterKind::kFloatRange:
+    case FilterKind::kBytesRange:
+      return true;
+    case FilterKind::kBytesValues:
+      return filter.as<BytesValues>()->values().size() == 1;
+    default:
+      return false;
+  }
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> findPassingChunkRun(
+    uint32_t numChunks,
+    const std::function<bool(uint32_t first, uint32_t last)>& couldPass) {
+  NIMBLE_CHECK_GT(numChunks, 0, "Searching needs at least one chunk.");
+  const uint32_t lastChunk = numChunks - 1;
+  if (!couldPass(0, lastChunk)) {
+    return std::nullopt;
+  }
+  if (lastChunk == 0) {
+    return std::make_pair(0U, 0U);
+  }
+
+  // Finds the first chunk that could pass, in [low, high].
+  uint32_t low{0};
+  uint32_t high{lastChunk};
+  if (couldPass(0, 0)) {
+    high = 0;
+  } else {
+    low = 1;
+  }
+  while (low < high) {
+    const uint32_t middle = low + (high - low) / 2;
+    if (couldPass(0, middle)) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+  const uint32_t first{low};
+
+  if (couldPass(lastChunk, lastChunk)) {
+    return std::make_pair(first, lastChunk);
+  }
+
+  // Finds the last chunk before 'lastChunk' that could pass, in
+  // [first, lastChunk - 1]. When first > 0, 'first - 1' stands for none, for
+  // when the filter's range falls between the bounds of two chunks.
+  uint32_t lastLow{first == 0 ? 0 : first - 1};
+  uint32_t lastHigh{lastChunk - 1};
+  while (lastLow < lastHigh) {
+    const uint32_t middle = lastLow + (lastHigh - lastLow + 1) / 2;
+    if (couldPass(middle, lastChunk)) {
+      lastLow = middle;
+    } else {
+      lastHigh = middle - 1;
+    }
+  }
+  if (lastLow < first) {
+    return std::nullopt;
+  }
+  return std::make_pair(first, lastLow);
+}
+
 } // namespace facebook::nimble

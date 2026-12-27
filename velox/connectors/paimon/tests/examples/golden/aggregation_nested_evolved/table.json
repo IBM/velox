@@ -1,0 +1,148 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "s",
+    "type" : "struct<x:int,y:int,z:string>",
+    "paimonType" : "ROW<`x` INT, `y` INT, `z` STRING>",
+    "fieldId" : {
+      "id" : 1,
+      "children" : [ {
+        "id" : 2
+      }, {
+        "id" : 8
+      }, {
+        "id" : 3
+      } ]
+    }
+  }, {
+    "name" : "a",
+    "type" : "array<struct<p:int,q2:int>>",
+    "paimonType" : "ARRAY<ROW<`p` INT, `q2` INT>>",
+    "fieldId" : {
+      "id" : 4,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 5
+        }, {
+          "id" : 6
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "total",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 7
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "fields.total.aggregate-function" : "sum",
+    "merge-engine" : "aggregation",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:int,z:string>",
+      "paimonType" : "ROW<`x` INT, `z` STRING>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<struct<p:int,q:int>>",
+      "paimonType" : "ARRAY<ROW<`p` INT, `q` INT>>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : -1,
+          "children" : [ {
+            "id" : 5
+          }, {
+            "id" : 6
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "total",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 7
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:int,y:int,z:string>",
+      "paimonType" : "ROW<`x` INT, `y` INT, `z` STRING>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 8
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<struct<p:int,q2:int>>",
+      "paimonType" : "ARRAY<ROW<`p` INT, `q2` INT>>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : -1,
+          "children" : [ {
+            "id" : 5
+          }, {
+            "id" : 6
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "total",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 7
+      }
+    } ]
+  } ]
+}

@@ -17,13 +17,14 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "velox/exec/AggregateUtil.h"
 
 namespace facebook::velox::functions::aggregate::sparksql {
 
-exec::AggregateRegistrationResult registerAverage(
-    const std::string& name,
+std::vector<exec::AggregateRegistrationResult> registerAverage(
+    const std::vector<std::string>& names,
     bool withCompanionFunctions,
     bool overwrite);
 

@@ -372,6 +372,12 @@ class FileDataSink : public DataSink {
   // Invoked to write 'input' to the specified file writer.
   void write(size_t index, RowVectorPtr input);
 
+  // Returns whether a writer rolls over to a new file when its file reaches
+  // the target size. By default, files of bucketed tables do not, because each
+  // bucket has one file with a predictable name, and sorted writes do not,
+  // because the SortingWriter is not recreated.
+  virtual bool canRotate() const;
+
   // Rotates the writer at the given index to a new file.
   virtual void rotateWriter(size_t index);
 

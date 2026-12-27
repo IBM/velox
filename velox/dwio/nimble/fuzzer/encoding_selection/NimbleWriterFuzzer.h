@@ -28,6 +28,7 @@
 
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
 #include "velox/type/Type.h"
@@ -239,6 +240,39 @@ inline constexpr std::array<ReaderPath, 2> kAllReaderPaths = {
     ReaderPath::kSelectiveReader,
 };
 
+/// Counts the Hybrid FlatMap columns written. As in RexDB, each holds only the
+/// Default group, which records the keys of each stripe as a bitmap over the
+/// schema's keys or as a key list.
+struct HybridFlatMapCoverage {
+  /// Counts iterations whose schema offered a Hybrid FlatMap candidate, per
+  /// reader path.
+  std::map<ReaderPath, uint64_t> numCandidateIterations;
+  /// Counts files holding at least one Hybrid FlatMap column.
+  uint64_t numFiles{0};
+  /// Counts the columns written as Hybrid FlatMap, those keyed by VARCHAR, and
+  /// those whose Default group lists its keys per stripe.
+  uint64_t numColumns{0};
+  uint64_t numVarcharKeyColumns{0};
+  uint64_t numKeyListColumns{0};
+  /// Counts the columns where a batch after the first adds keys to Default.
+  uint64_t numDefaultGrowth{0};
+  /// Counts the columns holding a null map, a non-null map with no entries,
+  /// and a null map value.
+  uint64_t numNullMaps{0};
+  uint64_t numEmptyMaps{0};
+  uint64_t numNullValues{0};
+};
+
+/// A column written as a Hybrid FlatMap and the Default keys its schema must
+/// record.
+struct ExpectedHybridFlatMap {
+  /// The grouping passed to the writer: only the Default group.
+  HybridFlatMap grouping;
+  /// Keys the schema's Default group lists, in the order the writer first sees
+  /// them. Empty when the Default group lists its keys per stripe.
+  std::vector<std::string> defaultKeys;
+};
+
 std::string_view toString(ReaderPath readerPath);
 
 /// Result of one runFixed round.
@@ -398,6 +432,11 @@ class NimbleWriterFuzzer {
     return chunkStatsCoverage_;
   }
 
+  /// Hybrid FlatMap columns written, accumulated across every run().
+  const HybridFlatMapCoverage& hybridFlatMapCoverage() const {
+    return hybridFlatMapCoverage_;
+  }
+
   /// Point lookups run, accumulated across every run().
   const PointLookupCoverage& pointLookupCoverage() const {
     return pointLookupCoverage_;
@@ -420,6 +459,9 @@ class NimbleWriterFuzzer {
   /// Logs the point lookups run, by filtered columns, file statistics mode,
   /// rows returned, and column type and filter kind.
   void logPointLookupCoverage() const;
+
+  /// Logs the Hybrid FlatMap columns written, by reader path and shape.
+  void logHybridFlatMapCoverage() const;
 
   /// Candidate encodings that were never applied to a single chunk, either
   /// because no iteration drew a schema they accept or because every stream
@@ -451,11 +493,14 @@ class NimbleWriterFuzzer {
   // Writes 'batches', returning the file bytes. When 'encodingType' is set,
   // that is the only value candidate. Reversed additionally offers ordered
   // encodings for its nested values. Otherwise the policy chooses from its
-  // full default set. The write type is taken from batches[0].
+  // full default set. With a randomized writer config, each top-level MAP
+  // column named in 'hybridFlatMapCandidates' is written as a Hybrid FlatMap
+  // on a per-file coin. The write type is taken from batches[0].
   std::string writeFile(
       const std::vector<velox::VectorPtr>& batches,
       std::optional<EncodingType> encodingType,
-      uint64_t iterationSeed);
+      uint64_t iterationSeed,
+      const std::vector<std::string>& hybridFlatMapCandidates);
 
   // Validates the chunk-stats section against independently parsed and decoded
   // physical chunks, and records which metadata shapes were exercised. Checks
@@ -480,18 +525,24 @@ class NimbleWriterFuzzer {
   //   every other value, whatever those rules are.
   // - A lazy read of the statistics returns what the eager read returned, for
   //   every node. It visits the nodes in an order drawn from 'lazyReadSeed'.
+  // The keys of the columns in 'hybridFlatMapColumns' are checked for counts
+  // only, since they carry no bounds.
   void verifyColumnStatistics(
       const std::string& file,
       const velox::RowTypePtr& schema,
       const std::vector<velox::VectorPtr>& batches,
       const VectorizedFileStats::Options& statsOptions,
-      uint64_t lazyReadSeed);
+      uint64_t lazyReadSeed,
+      const std::map<std::string, ExpectedHybridFlatMap>& hybridFlatMapColumns);
 
   // Verifies the serialized schema round-trips back to the written Velox type,
-  // and that per-stream byte ranges within each stripe are non-overlapping.
+  // that each column in 'hybridFlatMapColumns' is a Hybrid FlatMap whose only
+  // group, Default, records the expected keys and key presence mode, and that
+  // per-stream byte ranges within each stripe are non-overlapping.
   void verifySchemaAndStripeGroupConsistency(
       const std::string& file,
-      const velox::RowTypePtr& schema);
+      const velox::RowTypePtr& schema,
+      const std::map<std::string, ExpectedHybridFlatMap>& hybridFlatMapColumns);
 
   // Reads 'file' through 'readerPath' and compares every row against
   // 'batches'. Throws on the first difference. Selective reads run with the
@@ -547,6 +598,7 @@ class NimbleWriterFuzzer {
   uint64_t numUnfilteredFilesWritten_{0};
   ChunkStatsVerificationCoverage chunkStatsCoverage_;
   PointLookupCoverage pointLookupCoverage_;
+  HybridFlatMapCoverage hybridFlatMapCoverage_;
   // DataTypes some stream actually carried. Bounds what unappliedPairs() may
   // demand, and is deliberately observed rather than derived from the schema:
   // the writer emits Uint32 length streams, Bool null streams and the Uint16

@@ -86,6 +86,12 @@ DecodeLaunchInfo launchDecode(
     LaunchParams& launchParams,
     Stream* stream) {
   int32_t numBlocks = programs.programs.size();
+  DecodeLaunchInfo info;
+  // E.g. the fields of a struct of which no row passed a filter. CUDA rejects
+  // a launch without blocks.
+  if (numBlocks == 0) {
+    return info;
+  }
   int32_t numOps = 0;
   bool allSingle = true;
   for (auto& program : programs.programs) {
@@ -97,7 +103,6 @@ DecodeLaunchInfo launchDecode(
   int32_t shared = 0;
   auto readerKernel = compiledKernel(programs, shared);
   auto& kernel = readerKernel.kernel;
-  DecodeLaunchInfo info;
   info.numBlocks = numBlocks;
   info.isNewKernel = readerKernel.isNew;
   GpuDecodeParams localParams;

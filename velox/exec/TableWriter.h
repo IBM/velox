@@ -67,7 +67,7 @@ class TableWriter : public Operator {
     // NOTE: file writers allocates memory through 'connectorPool_', not from
     // the table writer operator pool. So we report the memory usage from
     // 'connectorPool_'.
-    stats.memoryStats = MemoryStats::memStatsFromPool(connectorPool_);
+    stats.memoryStats = MemoryStats::fromPool(connectorPool_);
 
     if (dataSink_ != nullptr) [[likely]] {
       const auto connectorStats = dataSink_->runtimeStats();

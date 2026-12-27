@@ -28,12 +28,26 @@ using namespace facebook::velox::exec;
 using namespace facebook::velox::core;
 
 namespace facebook::velox::ucx_exchange {
+namespace {
+
+std::unordered_map<std::string, std::string> outputBufferConfig(
+    std::optional<uint64_t> maxOutputBufferBytes) {
+  std::unordered_map<std::string, std::string> configSettings;
+  if (maxOutputBufferBytes.has_value()) {
+    configSettings.emplace(
+        velox::core::QueryConfig::kMaxOutputBufferSize,
+        std::to_string(*maxOutputBufferBytes));
+  }
+  return configSettings;
+}
+
+} // namespace
 
 std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
     std::shared_ptr<memory::MemoryPool> pool,
     RowTypePtr rowType,
-    uint64_t kMaxOutputBufferSize) {
+    std::optional<uint64_t> maxOutputBufferBytes) {
   VLOG(3) << "Testing SourceTask";
   const size_t vectorSize = 10;
 
@@ -59,9 +73,7 @@ std::shared_ptr<Task> createSourceTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings{
-      {velox::core::QueryConfig::kMaxOutputBufferSize,
-       std::to_string(kMaxOutputBufferSize)}};
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
 
   auto queryCtx = core::QueryCtx::create(
       executor.get(), core::QueryConfig(std::move(configSettings)));
@@ -108,7 +120,7 @@ std::shared_ptr<Task> createPartitionedOutputTask(
     RowTypePtr rowType,
     int numPartitions,
     const std::vector<std::string>& partitionKeys,
-    uint64_t kMaxOutputBufferSize,
+    std::optional<uint64_t> maxOutputBufferBytes,
     const std::unordered_map<std::string, std::string>& extraConfig,
     bool replicateNullsAndAny) {
   VLOG(3) << "Creating PartitionedOutput task with " << numPartitions
@@ -138,9 +150,7 @@ std::shared_ptr<Task> createPartitionedOutputTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings{
-      {velox::core::QueryConfig::kMaxOutputBufferSize,
-       std::to_string(kMaxOutputBufferSize)}};
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
   configSettings.insert(extraConfig.begin(), extraConfig.end());
 
   auto queryCtx = core::QueryCtx::create(

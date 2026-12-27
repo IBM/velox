@@ -38,8 +38,6 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/exec/tests/utils/VectorTestUtil.h"
-#include "velox/type/tests/utils/CustomTypesForTesting.h"
-#include "velox/vector/VectorPrinter.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 #include <fmt/format.h>
@@ -4992,6 +4990,88 @@ TEST_F(HashJoinTest, semiAntiAndFullJoinWithDatePlusConstantIntervalFilter) {
         .joinFilter(filter)
         .joinOutputLayout(std::vector<std::string>(testCase.outputLayout))
         .referenceQuery(testCase.reference)
+        .run();
+  }
+}
+
+// `t_arr[2]` can fail on a row's value, so a single-table AND evaluates it only
+// on the rows `u_date >= t_date` keeps. A join filter's rows are probe and
+// build pairs, so the AND stays the AST root with `t_arr[2]` precomputed on the
+// probe side, and inner, semi and anti joins keep their AST path.
+TEST_F(HashJoinTest, joinWithSubscriptInConjunctFilter) {
+  cudf_velox::registerPrestoFunctions(
+      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+
+  const auto baseDate = DATE()->toDays("2025-01-01");
+
+  std::vector<RowVectorPtr> probeVectors = makeBatches(2, [&](int32_t batch) {
+    return makeRowVector(
+        {"t_k", "t_date", "t_arr"},
+        {
+            makeFlatVector<int64_t>(
+                60, [batch](auto row) { return (row + batch) % 20; }),
+            makeFlatVector<int32_t>(
+                60,
+                [&](auto row) { return baseDate + static_cast<int32_t>(row); },
+                nullptr,
+                DATE()),
+            makeArrayVector<int64_t>(
+                60,
+                [](auto row) { return 2 + row % 2; },
+                [](auto row, auto index) {
+                  return index == 1 ? row % 3 - 1 : row;
+                }),
+        });
+  });
+
+  std::vector<RowVectorPtr> buildVectors = makeBatches(2, [&](int32_t batch) {
+    return makeRowVector(
+        {"u_k", "u_date"},
+        {
+            makeFlatVector<int64_t>(
+                40, [batch](auto row) { return (row + batch) % 20; }),
+            makeFlatVector<int32_t>(
+                40,
+                [&](auto row) {
+                  return baseDate + static_cast<int32_t>(row * 2);
+                },
+                nullptr,
+                DATE()),
+        });
+  });
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  const std::string filter = "u_date >= t_date AND t_arr[2] > 0";
+  const std::string subquery =
+      "SELECT 1 FROM u WHERE t.t_k = u.u_k AND u.u_date >= t.t_date "
+      "AND t.t_arr[2] > 0";
+  for (const auto& [joinType, referenceQuery] :
+       std::vector<std::pair<core::JoinType, std::string>>{
+           {core::JoinType::kInner,
+            "SELECT t.t_k, t.t_date FROM t, u WHERE t.t_k = u.u_k "
+            "AND u.u_date >= t.t_date AND t.t_arr[2] > 0"},
+           {core::JoinType::kLeftSemiFilter,
+            fmt::format(
+                "SELECT t.t_k, t.t_date FROM t WHERE EXISTS ({})", subquery)},
+           {core::JoinType::kAnti,
+            fmt::format(
+                "SELECT t.t_k, t.t_date FROM t WHERE NOT EXISTS ({})",
+                subquery)}}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    auto testProbeVectors = probeVectors;
+    auto testBuildVectors = buildVectors;
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .injectSpill(false)
+        .probeKeys({"t_k"})
+        .probeVectors(std::move(testProbeVectors))
+        .buildKeys({"u_k"})
+        .buildVectors(std::move(testBuildVectors))
+        .joinType(joinType)
+        .joinFilter(filter)
+        .joinOutputLayout({"t_k", "t_date"})
+        .referenceQuery(referenceQuery)
         .run();
   }
 }

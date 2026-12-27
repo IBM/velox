@@ -261,6 +261,17 @@ bool registerVectorFunction(
     bool overwrite = true,
     std::string_view defaultOwner = {});
 
+/// Registers one stateless VectorFunction under several names, such as a
+/// function and its aliases. All names share the same instance.
+/// Returns, for each name, true iff a new function is inserted.
+std::vector<bool> registerVectorFunction(
+    const std::vector<std::string>& names,
+    std::vector<FunctionSignaturePtr> signatures,
+    std::unique_ptr<VectorFunction> func,
+    VectorFunctionMetadata metadata = {},
+    bool overwrite = true,
+    std::string_view defaultOwner = {});
+
 // Represents arguments for stateful vector functions. Stores element type, and
 // the constant value (if supplied).
 struct VectorFunctionArg {
@@ -308,6 +319,17 @@ VectorFunctionFactory makeVectorFunctionFactory() {
 // Returns true iff the function was inserted
 bool registerStatefulVectorFunction(
     std::string_view name,
+    std::vector<FunctionSignaturePtr> signatures,
+    VectorFunctionFactory factory,
+    VectorFunctionMetadata metadata = {},
+    bool overwrite = true,
+    std::string_view defaultOwner = {});
+
+// Registers one stateful VectorFunction under several names, such as a
+// function and its aliases.
+// Returns, for each name, true iff the function was inserted.
+std::vector<bool> registerStatefulVectorFunction(
+    const std::vector<std::string>& names,
     std::vector<FunctionSignaturePtr> signatures,
     VectorFunctionFactory factory,
     VectorFunctionMetadata metadata = {},

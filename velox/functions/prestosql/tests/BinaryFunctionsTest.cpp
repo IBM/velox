@@ -994,6 +994,31 @@ TEST_F(BinaryFunctionsTest, murmur3X64128) {
   EXPECT_EQ(murmur3_x64_128(std::nullopt), std::nullopt);
 }
 
+TEST_F(BinaryFunctionsTest, toBase32) {
+  const auto toBase32 = [&](std::optional<std::string> value) {
+    return evaluateOnce<std::string>(
+        "to_base32(cast(c0 as varbinary))", std::move(value));
+  };
+  const auto fromHex = [&](std::optional<std::string> value) {
+    return evaluateOnce<std::string>("from_hex(c0)", std::move(value));
+  };
+
+  EXPECT_EQ(std::nullopt, toBase32(std::nullopt));
+  EXPECT_EQ("", toBase32(""));
+  // RFC 4648 test vectors.
+  EXPECT_EQ("MY======", toBase32("f"));
+  EXPECT_EQ("MZXQ====", toBase32("fo"));
+  EXPECT_EQ("MZXW6===", toBase32("foo"));
+  EXPECT_EQ("MZXW6YQ=", toBase32("foob"));
+  EXPECT_EQ("MZXW6YTB", toBase32("fooba"));
+  EXPECT_EQ("MZXW6YTBOI======", toBase32("foobar"));
+  EXPECT_EQ("NBSWY3DPEB3W64TMMQ======", toBase32("hello world"));
+  EXPECT_EQ(
+      "JBSWY3DPEBLW64TMMQQGM4TPNUQFMZLMN54CC===",
+      toBase32("Hello World from Velox!"));
+  EXPECT_EQ("75H36UA=", toBase32(fromHex("FF4FBF50")));
+}
+
 TEST_F(BinaryFunctionsTest, fromBase32) {
   const auto fromBase32 = [&](const std::optional<std::string>& value) {
     // from_base32 allows VARCHAR and VARBINARY inputs.

@@ -428,6 +428,12 @@ down.
 * maxSpillLevel - the max spill level that has been triggered with zero for the
   initial spill.
 
+HashProbe reports the time to extract the build-side columns it outputs as
+dictionaries (see ``hash_probe_dictionary_build_max_rows``).
+
+* buildVectorsExtractionWallNanos - wall time of extracting the build-side
+  columns, reported once per hash table by the HashProbe that extracts them
+
 TableScan operator reports the number of dynamic filters it received and passed
 to HiveConnector.
 

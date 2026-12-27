@@ -169,6 +169,10 @@ class RemainderTest : public SparkFunctionBaseTest {
 
 TEST_F(RemainderTest, int8) {
   EXPECT_EQ(1, remainder<int8_t>(1, 3));
+  EXPECT_EQ(
+      evaluateOnce<int8_t>(
+          "mod(c0, c1)", std::optional<int8_t>(1), std::optional<int8_t>(3)),
+      1);
   EXPECT_EQ(-1, remainder<int8_t>(-1, 3));
   EXPECT_EQ(1, remainder<int8_t>(3, -2));
   EXPECT_EQ(-1, remainder<int8_t>(-1, -3));
@@ -421,6 +425,7 @@ class ArithmeticTest : public SparkFunctionBaseTest {
 
 TEST_F(ArithmeticTest, unaryMinus) {
   EXPECT_EQ(unaryminus<int8_t>(1), -1);
+  EXPECT_EQ(evaluateOnce<int8_t>("negative(c0)", std::optional<int8_t>(1)), -1);
   EXPECT_EQ(unaryminus<int16_t>(2), -2);
   EXPECT_EQ(unaryminus<int32_t>(3), -3);
   EXPECT_EQ(unaryminus<int64_t>(4), -4);
@@ -492,6 +497,19 @@ TEST_F(ArithmeticTest, divide) {
   EXPECT_TRUE(std::isnan(divide(kInf, kInf).value_or(0)));
   EXPECT_TRUE(std::isnan(divide(-kInf, kInf).value_or(0)));
   EXPECT_TRUE(std::isnan(divide(kInf, -kInf).value_or(0)));
+
+  // Integers divide as DOUBLE.
+  const auto divideBigint = [&](std::optional<int64_t> numerator,
+                                std::optional<int64_t> denominator) {
+    return evaluateOnce<double>("divide(c0, c1)", numerator, denominator);
+  };
+  EXPECT_EQ(divideBigint(7, 2), 3.5);
+  EXPECT_EQ(divideBigint(-7, 2), -3.5);
+  EXPECT_EQ(
+      divideBigint(std::numeric_limits<int64_t>::max(), 1),
+      static_cast<double>(std::numeric_limits<int64_t>::max()));
+  EXPECT_EQ(divideBigint(1, 0), std::nullopt);
+  EXPECT_EQ(divideBigint(std::nullopt, 2), std::nullopt);
 }
 
 TEST_F(ArithmeticTest, div) {
@@ -639,6 +657,8 @@ TEST_F(CeilFloorTest, limits) {
   EXPECT_EQ(1, ceil<int64_t>(1));
   EXPECT_EQ(-1, ceil<int64_t>(-1));
   EXPECT_EQ(3, ceil<double>(2.878));
+  EXPECT_EQ(
+      evaluateOnce<int64_t>("ceiling(c0)", std::optional<double>(2.878)), 3);
   EXPECT_EQ(2, floor<double>(2.878));
   EXPECT_EQ(1, floor<double>(1.5678));
   EXPECT_EQ(

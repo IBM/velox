@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 #include "velox/common/base/BitUtil.h"
 
@@ -58,6 +59,27 @@ class Murmur3Hash32Base {
     h1 = bits::rotateLeft(h1, 13);
     h1 = h1 * 5 + 0xe6546b64;
     return h1;
+  }
+
+  /// Hashes 'size' bytes at 'data' 4 bytes at a time, then each remaining byte
+  /// on its own as a signed byte, as Spark's hashUnsafeBytes does. Differs
+  /// from the original Murmur3, which combines the remaining bytes into one
+  /// block.
+  static uint32_t hashBytes(const char* data, size_t size, uint32_t seed) {
+    uint32_t h1 = seed;
+    const size_t aligned = size - size % 4;
+    for (size_t i = 0; i < aligned; i += 4) {
+      uint32_t word;
+      std::memcpy(&word, data + i, sizeof(word));
+      h1 = mixH1(h1, mixK1(word));
+    }
+    for (size_t i = aligned; i < size; ++i) {
+      // Sign-extends bytes from 0x80 as Java does, also where char is
+      // unsigned.
+      h1 =
+          mixH1(h1, mixK1(static_cast<uint32_t>(static_cast<int8_t>(data[i]))));
+    }
+    return fmix(h1, static_cast<uint32_t>(size));
   }
 
   // Finalization mix - force all bits of a hash block to avalanche.

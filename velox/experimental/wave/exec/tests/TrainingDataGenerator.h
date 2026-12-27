@@ -21,7 +21,9 @@
 #include <string_view>
 #include <vector>
 
+#include "velox/common/compression/Compression.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/common/Options.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
@@ -168,6 +170,12 @@ struct TrainingDataConfig {
   facebook::nimble::CompressionType compression{
       facebook::nimble::CompressionType::Uncompressed};
 
+  /// NIMBLE or PARQUET. A Parquet file has a row group per stripe. Its leaves
+  /// are PLAIN with kTrivial and dictionary encoded if smaller with kBest,
+  /// and compressed with 'parquetCompression'. Flat maps are maps.
+  dwio::common::FileFormat format{dwio::common::FileFormat::NIMBLE};
+  common::CompressionKind parquetCompression{common::CompressionKind_NONE};
+
   uint64_t seed{1};
 };
 
@@ -204,9 +212,9 @@ RowVectorPtr makeTrainingDataRows(
     uint64_t seed,
     memory::MemoryPool* pool);
 
-/// Writes the files of 'config' to 'directory' as Nimble files named
-/// part-<n>.nimble, using up to 'numThreads' threads. Returns the total
-/// number of bytes written.
+/// Writes the files of 'config' to 'directory' as files of 'config.format'
+/// named part-<n>.nimble or part-<n>.parquet, using up to 'numThreads'
+/// threads. Returns the total number of bytes written.
 int64_t writeTrainingData(
     const TrainingDataConfig& config,
     const std::string& directory,

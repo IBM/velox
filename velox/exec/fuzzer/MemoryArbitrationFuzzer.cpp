@@ -953,7 +953,10 @@ void MemoryArbitrationFuzzer::verify() {
           // Use a long timeout (1 hour) to avoid false failures from CI thread
           // starvation while still catching real deadlocks.
           static constexpr uint64_t kOneHourUs{3'600'000'000ULL};
-          builder.queryCtx(queryCtx).maxWaitMicros(kOneHourUs);
+          builder
+              .configs(test::randomPrefixSortConfigs(rng, /*logConfigs=*/false))
+              .queryCtx(queryCtx)
+              .maxWaitMicros(kOneHourUs);
           for (const auto& [planNodeId, nodeSplits] : plan.splits) {
             builder.splits(planNodeId, nodeSplits);
           }

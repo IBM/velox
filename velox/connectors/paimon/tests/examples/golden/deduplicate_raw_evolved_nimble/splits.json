@@ -1,0 +1,23 @@
+[ {
+  "name" : "PaimonConnectorSplit",
+  "connectorId" : "paimon",
+  "snapshotId" : 4,
+  "tableType" : "PRIMARY_KEY",
+  "rawConvertible" : true,
+  "dataFiles" : [ {
+    "filePath" : "data/data-debebd4a-f26c-42f6-a42b-eb6fef7daa32-0.nimble",
+    "fileFormat" : "nimble",
+    "fileSize" : 2077,
+    "rowCount" : 2,
+    "level" : 5,
+    "minSequenceNumber" : 0,
+    "maxSequenceNumber" : 2,
+    "schemaId" : 0,
+    "deleteRowCount" : 0,
+    "creationTimeMs" : 1797971888787,
+    "fileType" : "DATA",
+    "sourceType" : "COMPACT"
+  } ],
+  "partitionKeys" : { },
+  "tableBucketNumber" : 0
+} ]

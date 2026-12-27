@@ -77,6 +77,46 @@ class SimpleAggregate : public AggregateGenerator {
     return true;
   }
 
+  // The final and intermediate steps take a sum, which has the result type.
+  // REAL and DECIMAL sums have an intermediate type that differs from the
+  // result type, which is not supported.
+  bool supports(
+      core::AggregationNode::Step step,
+      const std::vector<TypePtr>& rawInputTypes,
+      bool /*grouped*/) const override {
+    if (step == core::AggregationNode::Step::kSingle) {
+      return true;
+    }
+    if (rawInputTypes.size() != 1 || rawInputTypes[0]->isDecimal()) {
+      return false;
+    }
+    switch (rawInputTypes[0]->kind()) { // NOLINT(clang-diagnostic-switch-enum)
+      case TypeKind::TINYINT:
+      case TypeKind::SMALLINT:
+      case TypeKind::INTEGER:
+      case TypeKind::BIGINT:
+      case TypeKind::DOUBLE:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // Adding a partial sum is the same as adding a value.
+  void makeDeduppedMerge(
+      CompileState& state,
+      const AggregateProbe& probe,
+      const AggregateUpdate& update) const override {
+    makeDeduppedUpdate(state, probe, update);
+  }
+
+  void makeNonGroupedMerge(
+      CompileState& state,
+      const AggregateProbe& probe,
+      const AggregateUpdate& update) const override {
+    makeNonGroupedUpdate(state, probe, update);
+  }
+
   virtual void makeDeduppedUpdate(
       CompileState& state,
       const AggregateProbe& probe,
@@ -96,7 +136,15 @@ class SimpleAggregate : public AggregateGenerator {
             state.isNull(update.args[0]));
         return;
       }
-      const auto reduceName = reduceFunction();
+      // The reduce function is overloaded for each type in the kernel, so
+      // the overload is named by its type.
+      const auto type = cudaTypeName(*update.result->type);
+      const auto reduceName = fmt::format(
+          "static_cast<{} (*)({}, {})>({})",
+          type,
+          type,
+          type,
+          reduceFunction());
       state.generated() << fmt::format(
           "  simpleAccumulate(peers, leader, laneId, &row->acc{}, keyNulls, &row->nulls{}, {}, {}, {}, {});\n",
           update.accumulatorIdx,
@@ -124,9 +172,11 @@ class SimpleAggregate : public AggregateGenerator {
           1U << (update.accumulatorIdx & 31));
       return;
     }
+    // The reduction is in the accumulator type, which may be wider than the
+    // argument, e.g. a sum of INTEGER.
     out << fmt::format(
         "sumReduce<{}>({}, {}, laneStatus, accNulls, &row->acc{}, &row->nulls{}, {}, &shared->data);\n",
-        cudaTypeName(*update.args[0]->type),
+        cudaTypeName(*update.result->type),
         state.operandValue(update.args[0]),
         state.isNull(update.args[0]),
         update.accumulatorIdx,

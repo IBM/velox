@@ -66,7 +66,9 @@ class TrackedColumnLoader : public velox::dwio::common::ColumnLoader {
       case velox::TypeKind::DOUBLE:
       case velox::TypeKind::VARCHAR:
       case velox::TypeKind::VARBINARY:
-      case velox::TypeKind::TIMESTAMP: {
+      case velox::TypeKind::TIMESTAMP:
+      // Columns read encoded: one OPAQUE cell per row.
+      case velox::TypeKind::OPAQUE: {
         return true;
       }
       case velox::TypeKind::ARRAY: {
@@ -126,7 +128,9 @@ class TrackedColumnLoader : public velox::dwio::common::ColumnLoader {
       case velox::TypeKind::DOUBLE:
       case velox::TypeKind::VARCHAR:
       case velox::TypeKind::VARBINARY:
-      case velox::TypeKind::TIMESTAMP: {
+      case velox::TypeKind::TIMESTAMP:
+      // Columns read encoded: one OPAQUE cell per row.
+      case velox::TypeKind::OPAQUE: {
         VLOG(1) << fmt::format(
             "updating primitive type, node id {}, vector size {}, row count {}",
             localTypeWithId.id(),

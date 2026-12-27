@@ -106,7 +106,6 @@ set(
   HashJoinTest.cpp
   SpillTest.cpp
   WindowTest.cpp
-  PrefixSortTest.cpp
   MergerTest.cpp
   LocalPartitionTest.cpp
   PrintPlanWithStatsTest.cpp
@@ -138,7 +137,7 @@ set(
   UnnestTest.cpp
   PlanNodeSerdeTest.cpp
   HashJoinBridgeTest.cpp
-  SortBufferTest.cpp
+  HashTableSerializationTest.cpp
   VectorHasherTest.cpp
   # group7 (~449s): IndexLookupJoinTestExtra 188
   # + MergeJoin 111 + ScaleWriter 96 + Exchange 54
@@ -243,6 +242,7 @@ add_executable(
   FunctionSignatureBuilderTest.cpp
   GroupedExecutionTest.cpp
   Main.cpp
+  OperatorStatsTest.cpp
   OperatorUtilsTest.cpp
   OutputTransportTest.cpp
   PlanBuilderTest.cpp

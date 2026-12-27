@@ -150,30 +150,30 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
       ElementsAre(
           StartsWith("-- Project"),
           MatchesRegex(
-              "   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+              "   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
           StartsWith("  -- HashJoin"),
           MatchesRegex(
-              "     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+              "     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
           MatchesRegex(
-              "     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+ Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+              "     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+ Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
           MatchesRegex(
-              "     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+              "     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
           StartsWith("    -- TableScan"),
           MatchesRegex(
-              "       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+              "       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
           StartsWith("    -- Project"),
           MatchesRegex(
-              "       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+              "       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
           StartsWith("      -- Values"),
           MatchesRegex(
-              "         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")));
+              "         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")));
 
   // with custom stats
   compareOutputs(
       *task,
       {{StartsWith("-- Project")},
        {MatchesRegex(
-           "   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+           "   Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
        {MatchesRegex(
            "      dataSourceLazyCpuNanos[ ]* sum: .+, count: .+, min: .+, max: .+")},
        {MatchesRegex(
@@ -192,9 +192,9 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
            "      runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
        {StartsWith("  -- HashJoin")},
        {MatchesRegex(
-           "     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+           "     Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
        {MatchesRegex(
-           "     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+           "     HashBuild: Input: 100 rows \\(.+\\), Output: 0 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
        {MatchesRegex(
            "        distinctKey0\\s+sum: 101, count: 1, min: 101, max: 101, avg: 101")},
        {MatchesRegex(
@@ -224,7 +224,7 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
        {MatchesRegex(
            "        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
        {MatchesRegex(
-           "     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+           "     HashProbe: Input: 2000 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
        // These lines may or may not appear depending on whether the operator
        // gets blocked during a run.
        {MatchesRegex(
@@ -255,7 +255,7 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
            "        runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
        {StartsWith("    -- TableScan")},
        {MatchesRegex(
-           "       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+           "       Input: 2000 rows \\(.+\\), Raw Input: 20480 rows \\(.+\\), Output: 2000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 20, DynamicFilter producer plan nodes: 3, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
        // These lines may or may not appear depending on whether the operator
        // gets blocked waiting for a split during a run.
        {MatchesRegex(
@@ -336,19 +336,19 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
        {MatchesRegex(
             "          storageReadWallNanos[ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {MatchesRegex(
-           "          totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
+       {MatchesRegex("          totalRemainingFilterCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
        {MatchesRegex(
            "          totalRemainingFilterWallNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
        {MatchesRegex(
             "          totalScanTime       [ ]* sum: .+, count: .+, min: .+, max: .+"),
         true},
-       {MatchesRegex("          unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
+       {MatchesRegex(
+           "          unitLoadNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
        {MatchesRegex(
            "          waitForPreloadSplitNanos[ ]* sum: .+, count: .+, min: .+, max: .+, avg: .+")},
        {StartsWith("    -- Project")},
        {MatchesRegex(
-           "       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+           "       Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
        {MatchesRegex(
            "          driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
        {MatchesRegex(
@@ -361,7 +361,7 @@ TEST_F(PrintPlanWithStatsTest, innerJoinWithTableScan) {
            "          runningIsBlockedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
        {StartsWith("      -- Values")},
        {MatchesRegex(
-           "         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+           "         Input: 0 rows \\(.+\\), Output: 100 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: 0B, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
        {MatchesRegex(
            "            driverCpuTimeNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
        {MatchesRegex(
@@ -407,15 +407,15 @@ TEST_F(PrintPlanWithStatsTest, partialAggregateWithTableScan) {
         ElementsAre(
             StartsWith("-- Aggregation"),
             MatchesRegex(
-                "   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+                "   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
             StartsWith("  -- TableScan"),
             MatchesRegex(
-                "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")));
+                "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")));
 
     std::vector<ExpectedLine> metrics = {
         {StartsWith("-- Aggregation")},
         {MatchesRegex(
-            "   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+            "   Output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
         {MatchesRegex(
             "      dataSourceLazyCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
         {MatchesRegex(
@@ -448,7 +448,7 @@ TEST_F(PrintPlanWithStatsTest, partialAggregateWithTableScan) {
     std::vector<ExpectedLine> scanDisablePrefetchMetrics = {
         {StartsWith("  -- TableScan")},
         {MatchesRegex(
-            "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+            "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
         {MatchesRegex(
              "        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"),
          true},
@@ -542,7 +542,7 @@ TEST_F(PrintPlanWithStatsTest, partialAggregateWithTableScan) {
     std::vector<ExpectedLine> scanPrefetchMetrics = {
         {StartsWith("  -- TableScan")},
         {MatchesRegex(
-            "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+            "     Input: 10000 rows \\(.+\\), Output: 10000 rows \\(.+\\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
         {MatchesRegex(
              "        blockedWaitForSplitTimes\\s+sum: 1, count: 1, min: 1, max: 1, avg: 1"),
          true},
@@ -666,17 +666,17 @@ TEST_F(PrintPlanWithStatsTest, tableWriterWithTableScan) {
       ElementsAre(
           StartsWith("-- TableWrite"),
           MatchesRegex(
-              "   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+              "   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
           StartsWith("  -- TableScan"),
           MatchesRegex(
-              R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+))")));
+              R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+))")));
 
   compareOutputs(
       *task,
       {
           {StartsWith("-- TableWrite")},
           {MatchesRegex(
-              "   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")},
+              "   Output: .+, Physical written output: .+, Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")},
           {MatchesRegex(
               "      dataSourceLazyCpuNanos\\s+sum: .+, count: .+, min: .+, max: .+")},
           {MatchesRegex(
@@ -689,6 +689,9 @@ TEST_F(PrintPlanWithStatsTest, tableWriterWithTableScan) {
               "      dwrfWriterCount\\s+sum: .+, count: 1, min: .+, max: .+")},
           {MatchesRegex(
               "      numWrittenFiles\\s+sum: .+, count: 1, min: .+, max: .+")},
+          {MatchesRegex(
+               "      queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
+           true},
           {MatchesRegex(
               "      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
           {MatchesRegex(
@@ -705,7 +708,7 @@ TEST_F(PrintPlanWithStatsTest, tableWriterWithTableScan) {
               "      writeIOWallNanos\\s+sum: .+, count: 1, min: .+, max: .+, avg: .+")},
           {StartsWith("  -- TableScan")},
           {MatchesRegex(
-              R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F (.+/.+/.+/.+))")},
+              R"(     Input: 100 rows \(.+\), Output: 100 rows \(.+\), Cpu time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, Threads: 1, Splits: 1, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+))")},
           // These lines may or may not appear depending on whether the operator
           // gets blocked waiting for a split during a run.
           {MatchesRegex(
@@ -761,6 +764,11 @@ TEST_F(PrintPlanWithStatsTest, tableWriterWithTableScan) {
               "        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
           {MatchesRegex(
               "        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+")},
+          // A driver reports the time it waited in the executor queue on the
+          // operator it resumes at, only if it waited.
+          {MatchesRegex(
+               "        queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
+           true},
           {MatchesRegex(
                "        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
            true},
@@ -877,10 +885,10 @@ TEST_F(PrintPlanWithStatsTest, taskStates) {
         ElementsAre(
             StartsWith("-- Aggregation"),
             MatchesRegex(
-                "   Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)"),
+                "   Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)"),
             StartsWith("  -- TableScan"),
             MatchesRegex(
-                "     Input: .+, Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F (.+/.+/.+/.+)")));
+                "     Input: .+, Output: .+, Cpu time: .+, Wall time: .+, Blocked wall time: .+, Peak memory: .+, Memory allocations: .+, CPU breakdown: B/I/O/F/Bg (.+/.+/.+/.+/.+)")));
   };
   checkStats(task.get());
 

@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 
 #include "velox/connectors/hive/HiveDataSource.h"
 
@@ -29,7 +30,12 @@ CudfHiveConnector::CudfHiveConnector(
     std::shared_ptr<const facebook::velox::config::ConfigBase> config,
     folly::Executor* executor)
     : ::facebook::velox::connector::hive::HiveConnector(id, config, executor),
-      cudfHiveConfig_(std::make_shared<CudfHiveConfig>(config)) {
+      cudfHiveConfig_(std::make_shared<CudfHiveConfig>(config)),
+      footerCache_(
+          cudfHiveConfig_->parsedFooterCacheBytes() == 0
+              ? nullptr
+              : std::make_shared<ParquetFooterCache>(
+                    cudfHiveConfig_->parsedFooterCacheBytes())) {
   VLOG(1) << "cuDF Hive connector created";
 }
 
@@ -63,7 +69,8 @@ std::unique_ptr<DataSource> CudfHiveConnector::createDataSource(
       &fileHandleFactory_,
       ioExecutor_,
       connectorQueryCtx,
-      cudfHiveConfig_);
+      cudfHiveConfig_,
+      footerCache_);
 }
 
 // TODO (dm): Re-add data sink

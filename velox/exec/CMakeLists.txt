@@ -82,6 +82,7 @@ velox_add_library(
   SpatialJoinBuild.cpp
   SpatialJoinProbe.cpp
   Operator.cpp
+  OperatorStats.cpp
   OperatorTraceCtx.cpp
   OperatorTraceReader.cpp
   OperatorTraceScan.cpp
@@ -95,15 +96,12 @@ velox_add_library(
   PartitionFunction.cpp
   PartitionedOutput.cpp
   PlanNodeStats.cpp
-  PrefixSort.cpp
   ProbeOperatorState.cpp
   RowContainer.cpp
   RowNumber.cpp
   ScaleWriterLocalPartition.cpp
   ScaledScanController.cpp
-  SortBuffer.cpp
   SortedAggregations.cpp
-  Sorter.cpp
   SpatialJoinBuild.cpp
   SpatialJoinProbe.cpp
   Spill.cpp
@@ -226,7 +224,6 @@ velox_add_library(
   PartitionedOutput.h
   PartitionedOutputFactory.h
   PlanNodeStats.h
-  PrefixSort.h
   ProbeOperatorState.h
   PythonCall.h
   PythonCallStatNames.h
@@ -238,9 +235,7 @@ velox_add_library(
   SerializedPage.h
   SetAccumulator.h
   SimpleAggregateAdapter.h
-  SortBuffer.h
   SortedAggregations.h
-  Sorter.h
   SpatialIndex.h
   SpatialJoinBuild.h
   SpatialJoinProbe.h
@@ -293,10 +288,13 @@ velox_link_libraries(
   velox_connector
   velox_connector_registry
   velox_custom_memory_resource_registry
+  velox_exec_sort
   velox_exec_spill_stats
   velox_exec_window
   velox_expression
   velox_file
+  velox_key_encoder
+  velox_presto_type_parser
   velox_presto_serializer
   velox_trace
   velox_time
@@ -344,7 +342,7 @@ if(${VELOX_ENABLE_BENCHMARKS})
   add_subdirectory(benchmarks)
 endif()
 
-add_subdirectory(prefixsort)
+add_subdirectory(sort)
 if(VELOX_ENABLE_PYTHON_CALL)
   add_subdirectory(python)
 endif()

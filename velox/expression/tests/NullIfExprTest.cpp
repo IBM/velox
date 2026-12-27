@@ -142,6 +142,23 @@ TEST_F(NullIfExprTest, nullInFirst) {
   assertEqualVectors(expected, result);
 }
 
+// NULLIF(NULL, b) is NULL without evaluating 'b', like COALESCE skips the
+// inputs after the first non-null one.
+TEST_F(NullIfExprTest, nullInFirstSkipsSecond) {
+  auto input = makeRowVector(
+      {"a", "c"},
+      {makeNullableFlatVector<int64_t>({std::nullopt, 2, std::nullopt}),
+       makeFlatVector<int64_t>({0, 1, 0})});
+
+  auto result = evaluateNullIf(
+      parseExpr("a", input->rowType()),
+      parseExpr("1 / c", input->rowType()),
+      input);
+
+  assertEqualVectors(
+      makeNullableFlatVector<int64_t>({std::nullopt, 2, std::nullopt}), result);
+}
+
 // Null in second argument.
 TEST_F(NullIfExprTest, nullInSecond) {
   auto a = makeFlatVector<int32_t>({1, 2, 3});

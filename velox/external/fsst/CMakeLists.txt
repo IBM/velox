@@ -60,3 +60,16 @@ target_include_directories(fsst PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   set_source_files_properties(fsst_avx512.cpp PROPERTIES COMPILE_OPTIONS -O1)
 endif()
+
+# Upstream keeps its AVX-512 compression kernel in fsst_avx512.cpp so that the
+# build can enable AVX-512 for that file alone. Without these flags the kernel
+# compiles to an empty stub, which compression still calls on AVX-512 hosts.
+# fsst_hasAVX512() checks the CPU at run time before compression uses the
+# kernel. The kernel also uses AVX512DQ and POPCNT instructions.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set_property(
+    SOURCE fsst_avx512.cpp
+    APPEND
+    PROPERTY COMPILE_OPTIONS -mavx512f -mavx512dq -mpopcnt
+  )
+endif()

@@ -60,50 +60,6 @@ EncodingReadFactors trivialPreferredValueEncoding() {
   return {{EncodingType::Trivial, 0.01}, {EncodingType::Dictionary, 1000.0}};
 }
 
-class StripeAbandonValueSelectionPolicy final
-    : public EncodingSelectionPolicy<int32_t> {
- public:
-  using physicalType = TypeTraits<int32_t>::physicalType;
-
-  EncodingSelectionResult select(
-      std::span<const physicalType> values,
-      const Statistics<physicalType>& /*statistics*/,
-      const Encoding::Options& /*options*/) final {
-    return {
-        .encodingType = values.size() <= 6 ? EncodingType::Trivial
-                                           : EncodingType::Dictionary};
-  }
-
-  EncodingSelectionResult selectNullable(
-      std::span<const physicalType> /*values*/,
-      std::span<const bool> /*notNulls*/,
-      const Statistics<physicalType>& /*statistics*/,
-      const Encoding::Options& /*options*/) final {
-    return {.encodingType = EncodingType::Nullable};
-  }
-
- private:
-  std::unique_ptr<EncodingSelectionPolicyBase> createImpl(
-      EncodingType /*parentEncodingType*/,
-      NestedEncodingIdentifier /*nestedEncodingIdentifier*/,
-      DataType nestedDataType) final {
-    ManualEncodingSelectionPolicyFactory factory{
-        {{EncodingType::Trivial, 1.0}}, std::nullopt};
-    return factory.createPolicy(nestedDataType);
-  }
-};
-
-EncodingSelectionPolicyCreator stripeAbandonEncodingSelectionPolicyCreator() {
-  return [](DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
-    if (dataType == DataType::Int32) {
-      return std::make_unique<StripeAbandonValueSelectionPolicy>();
-    }
-    ManualEncodingSelectionPolicyFactory factory{
-        {{EncodingType::Trivial, 1.0}}, std::nullopt};
-    return factory.createPolicy(dataType);
-  };
-}
-
 EncodingSelectionPolicyCreator testEncodingSelectionPolicyCreator(
     EncodingReadFactors valueEncodingReadFactors = dictionaryValueEncoding()) {
   return
@@ -157,7 +113,9 @@ TestSharedDictionaryWriter::Options writerOptions(
           std::move(valueEncodingReadFactors)),
       .encodingOptions =
           Encoding::Options{.useVarintRowCount = useVarintRowCount},
-      .resolver = std::move(resolver)};
+      .resolver = std::move(resolver),
+      .alphabetCompressionOptions = std::nullopt,
+  };
 }
 
 TestSharedDictionaryWriter createTestWriter(
@@ -415,6 +373,18 @@ std::unique_ptr<Encoding> createEncoding(
       *pool, encoded, [](uint32_t /*size*/) -> void* { return nullptr; });
 }
 
+// The Nimble writer evaluates a stripe before encoding any of its chunks. Tests
+// that drive the policy directly evaluate the chunk they encode.
+template <typename T>
+void evaluateStripe(
+    TypedSharedDictionaryWriter<T>& writer,
+    std::span<const T> values,
+    size_t stripeIndex) {
+  if (writer.scope() == SharedDictionaryScope::Stripe && !values.empty()) {
+    writer.evaluate(values, stripeIndex);
+  }
+}
+
 std::string_view encodeValues(
     TestSharedDictionaryWriter& writer,
     size_t stripeIndex,
@@ -428,6 +398,7 @@ std::string_view encodeValues(
   const std::span<const int32_t> values{
       reinterpret_cast<const int32_t*>(streamData.data().data()),
       streamData.data().size() / sizeof(int32_t)};
+  evaluateStripe(writer, values, stripeIndex);
   auto policy = writer.createEncodingPolicy(stripeIndex);
   if (streamData.hasNulls()) {
     return EncodingFactory::encodeNullable<int32_t>(
@@ -450,6 +421,7 @@ std::string_view encodeValues(
   const std::span<const std::string_view> values{
       reinterpret_cast<const std::string_view*>(streamData.data().data()),
       streamData.data().size() / sizeof(std::string_view)};
+  evaluateStripe(writer, values, stripeIndex);
   auto policy = writer.createEncodingPolicy(stripeIndex);
   return EncodingFactory::encode<std::string_view>(
       std::move(policy), values, buffer, options);
@@ -766,7 +738,7 @@ TEST_F(SharedDictionaryWriterTest, nullableStripeScope) {
   EXPECT_EQ(materialized, values.materializedValues);
 }
 
-TEST_F(SharedDictionaryWriterTest, nullableStripeScopeAbandon) {
+TEST_F(SharedDictionaryWriterTest, nullableStripeScopeReject) {
   auto writer = createTestWriter(
       pool_.get(),
       writerOptions(
@@ -800,30 +772,6 @@ TEST_F(SharedDictionaryWriterTest, nullableStripeScopeAbandon) {
   encoding->materialize(encoding->rowCount(), materialized.data());
   EXPECT_EQ(materialized, values.materializedValues);
   EXPECT_FALSE(writer.encodeAlphabet(buffer).has_value());
-}
-
-TEST_F(SharedDictionaryWriterTest, stripeScopeRequiresDictionaryCandidate) {
-  auto writer = createTestWriter(
-      pool_.get(),
-      writerOptions(
-          SharedDictionaryScope::Stripe,
-          /*dictionaryId=*/7,
-          nullptr,
-          /*alphabetEncodings=*/{},
-          /*useExternalAlphabet=*/false,
-          /*useVarintRowCount=*/false,
-          EncodingReadFactors{{EncodingType::Trivial, 1.0}}));
-  Buffer buffer{*pool_};
-
-  const std::vector<int32_t> values{1, 2, 3, 4, 5, 6};
-  NIMBLE_ASSERT_THROW(
-      encodeValues(
-          writer,
-          /*stripeIndex=*/0,
-          streamView(descriptor_, values),
-          buffer),
-      "Stripe shared dictionary selection requires regular Dictionary in the "
-      "non-shared value encoding candidates.");
 }
 
 TEST_F(
@@ -1106,32 +1054,30 @@ TEST_F(
   }
 }
 
-TEST_F(SharedDictionaryWriterTest, stripeScopeAbandon) {
+TEST_F(SharedDictionaryWriterTest, stripeScopeReject) {
   struct Chunk {
     std::string testName;
     std::vector<int32_t> values;
   };
 
-  auto options =
-      writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7);
-  options.encodingSelectionPolicyCreator =
-      stripeAbandonEncodingSelectionPolicyCreator();
-  auto writer = createTestWriter(pool_.get(), options);
+  auto writer = createTestWriter(
+      pool_.get(),
+      writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7));
   Buffer buffer{*pool_};
   EXPECT_FALSE(writer.hasUsedDictionary());
 
   const std::vector<int32_t> directFriendlyValues{1, 2, 3, 4, 5, 6};
   const std::vector<Chunk> chunks{
       {
-          "beginning chunk chooses direct and abandons stripe",
+          "beginning chunk chooses direct and rejects the stripe dictionary",
           directFriendlyValues,
       },
       {
-          "middle chunk stays direct after abandon",
+          "middle chunk stays direct after reject",
           repeatedValues(std::array<int32_t, 2>{10, 20}, 512),
       },
       {
-          "ending chunk stays direct after abandon",
+          "ending chunk stays direct after reject",
           repeatedValues(std::array<int32_t, 1>{30}, 512),
       },
   };
@@ -1252,6 +1198,106 @@ TEST_F(SharedDictionaryWriterTest, stripeScopeAbandon) {
         "External shared dictionary 29 cannot encode an alphabet; its "
         "resolver owns the alphabet.");
     EXPECT_TRUE(externalWriter.hasUsedDictionary());
+  }
+}
+
+TEST_F(SharedDictionaryWriterTest, stripeScopeKeepsDictionaryAfterCommit) {
+  auto writer = createTestWriter(
+      pool_.get(),
+      writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7));
+  Buffer buffer{*pool_};
+  const auto repeated = repeatedValues(std::array<int32_t, 2>{10, 20}, 512);
+  const std::vector<int32_t> unique{1, 2, 3, 4, 5, 6};
+
+  // The unique chunk alone would reject the dictionary; it follows the stripe's
+  // decision.
+  for (const auto* values : {&repeated, &unique}) {
+    const auto encoded = encodeValues(
+        writer, /*stripeIndex=*/0, streamView(descriptor_, *values), buffer);
+    EXPECT_EQ(
+        EncodingPrefix::encodingType(encoded), EncodingType::SharedDictionary);
+  }
+
+  const auto alphabet = writer.encodeAlphabet(buffer);
+  ASSERT_TRUE(alphabet.has_value());
+  expectAlphabetEntries(
+      *alphabet, std::array<int32_t, 8>{10, 20, 1, 2, 3, 4, 5, 6}, pool_.get());
+}
+
+TEST_F(SharedDictionaryWriterTest, stripeScopeEvaluatesWholeStripe) {
+  // Every chunk is all distinct, but the stripe repeats the same four values.
+  const std::vector<int32_t> chunk{1, 2, 3, 4};
+  const auto stripe = repeatedValues(chunk, 4);
+
+  {
+    SCOPED_TRACE("one chunk evaluated alone rejects");
+    auto writer = createTestWriter(
+        pool_.get(),
+        writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7));
+    Buffer buffer{*pool_};
+    const auto encoded = encodeValues(
+        writer, /*stripeIndex=*/0, streamView(descriptor_, chunk), buffer);
+    EXPECT_NE(
+        EncodingPrefix::encodingType(encoded), EncodingType::SharedDictionary);
+  }
+
+  {
+    SCOPED_TRACE("the whole stripe evaluated keeps the dictionary");
+    auto writer = createTestWriter(
+        pool_.get(),
+        writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7));
+    Buffer buffer{*pool_};
+    writer.evaluate(stripe, /*stripeIndex=*/0);
+    EXPECT_TRUE(writer.usesDictionary());
+
+    const auto encoded = encodeValues(
+        writer, /*stripeIndex=*/0, streamView(descriptor_, chunk), buffer);
+    EXPECT_EQ(
+        sharedDictionaryIndices(encoded, chunk.size(), pool_.get()),
+        (std::vector<uint32_t>{0, 1, 2, 3}));
+  }
+}
+
+TEST_F(SharedDictionaryWriterTest, stripeScopeEvaluateRequiresValues) {
+  auto writer = createTestWriter(
+      pool_.get(),
+      writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7));
+  NIMBLE_ASSERT_THROW(
+      writer.evaluate(std::vector<int32_t>{}, /*stripeIndex=*/0),
+      "cannot evaluate a stripe without values");
+}
+
+TEST_F(SharedDictionaryWriterTest, stripeScopeEfficacyThresholdIsPerType) {
+  // 3 distinct of 4 values: above the integer default (0.7), within the string
+  // default (0.8).
+  {
+    SCOPED_TRACE("integer default rejects");
+    auto writer = createTestWriter(
+        pool_.get(),
+        writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7));
+    writer.evaluate(std::vector<int32_t>{10, 20, 30, 10}, /*stripeIndex=*/0);
+    EXPECT_FALSE(writer.usesDictionary());
+  }
+
+  {
+    SCOPED_TRACE("integer threshold raised to the fraction keeps");
+    auto options =
+        writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7);
+    options.integerEfficacyThreshold = 0.75;
+    auto writer = createTestWriter(pool_.get(), options);
+    writer.evaluate(std::vector<int32_t>{10, 20, 30, 10}, /*stripeIndex=*/0);
+    EXPECT_TRUE(writer.usesDictionary());
+  }
+
+  {
+    SCOPED_TRACE("string default keeps");
+    auto writer = TestStringSharedDictionaryWriter{
+        pool_.get(),
+        writerOptions(SharedDictionaryScope::Stripe, /*dictionaryId=*/7)};
+    writer.evaluate(
+        std::vector<std::string_view>{"alpha", "bravo", "charlie", "alpha"},
+        /*stripeIndex=*/0);
+    EXPECT_TRUE(writer.usesDictionary());
   }
 }
 

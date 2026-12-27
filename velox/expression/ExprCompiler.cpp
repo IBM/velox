@@ -468,8 +468,17 @@ ExprPtr compileRewrittenExpression(
     }
     case core::ExprKind::kConstant: {
       const auto* constant = expr->asUnchecked<core::ConstantTypedExpr>();
-      result =
-          std::make_shared<ConstantExpr>(constant->toConstantVector(ctx.pool));
+      auto value = constant->toConstantVector(ctx.pool);
+      // A complex constant from the plan is shared by every ExprSet compiled
+      // from it, so drivers on different threads would contend on the
+      // reference count of its base vector. Give each ExprSet a one-row slice:
+      // a new base vector over the same data. wrappedVector() matches the
+      // level of wrappedIndex().
+      if (constant->hasValueVector() && value->valueVector() != nullptr) {
+        value = BaseVector::wrapInConstant(
+            1, 0, value->wrappedVector()->slice(value->wrappedIndex(0), 1));
+      }
+      result = std::make_shared<ConstantExpr>(std::move(value));
       break;
     }
     case core::ExprKind::kLambda: {

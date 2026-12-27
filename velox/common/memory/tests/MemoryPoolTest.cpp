@@ -474,16 +474,16 @@ TEST_P(MemoryPoolTest, reportExternalAllocation) {
   ASSERT_EQ(stats.cumulativeExternalBytes, kReportSize);
   ASSERT_EQ(stats.peakBytes, kReportSize);
 
-  // A paired reportExternalFree of the same size returns the pool to its
-  // original bookkeeping state and bumps the external-free stat without
-  // touching numFrees. peak stays at its max. cumulativeExternalBytes is a
-  // running total of all external allocations and never decreases.
-  child->reportExternalFree(kReportSize);
+  // Partial frees lower the charge while preserving peak and cumulative stats.
+  child->reportExternalFree(kReportSize / 2);
+  ASSERT_EQ(child->usedBytes(), kReportSize / 2);
+  ASSERT_GE(child->reservedBytes(), kReportSize / 2);
+  child->reportExternalFree(kReportSize / 2);
   ASSERT_EQ(child->usedBytes(), 0);
   ASSERT_EQ(child->reservedBytes(), 0);
   stats = child->stats();
   ASSERT_EQ(stats.numFrees, initialStats.numFrees);
-  ASSERT_EQ(stats.numExternalFrees, 1);
+  ASSERT_EQ(stats.numExternalFrees, 2);
   ASSERT_EQ(stats.cumulativeExternalBytes, kReportSize);
   ASSERT_EQ(stats.peakBytes, kReportSize);
 }

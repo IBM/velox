@@ -189,6 +189,15 @@ randomLogUniform(fuzzer::FuzzerGenerator& rng, uint64_t min, uint64_t max);
 /// the files and make those paths reachable.
 std::string randomSpillNumPartitionBits(fuzzer::FuzzerGenerator& rng);
 
+/// Returns random prefix-sort query configs to exercise disabled, fixed-slot,
+/// and packed normalized-key modes (both in memory and when spilling) in
+/// fuzzers across varied key-byte caps ({0, 8, 16, 24, 32, 56, 128}) and low
+/// prefixsort_min_rows ([1, 128]). Logs the chosen configs at INFO when
+/// 'logConfigs' is true.
+std::unordered_map<std::string, std::string> randomPrefixSortConfigs(
+    fuzzer::FuzzerGenerator& rng,
+    bool logConfigs);
+
 // Converts 'plan' into an SQL query and runs in the reference DB.
 // Result is returned as a MaterializedRowMultiset with the
 // ReferenceQueryErrorCode::kSuccess if successful, or an std::nullopt with a

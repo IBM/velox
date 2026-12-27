@@ -29,6 +29,7 @@ SubfieldFilterParser::SubfieldFilterParser(const std::string& prefix)
           {prefix + "between", FunctionKind::kBetween},
           {"in", FunctionKind::kIn},
           {"is_null", FunctionKind::kIsNull},
+          {prefix + "starts_with", FunctionKind::kStartsWith},
           {prefix + "not", FunctionKind::kNot},
           {prefix + "rand", FunctionKind::kRand},
           {prefix + "random", FunctionKind::kRand},

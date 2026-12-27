@@ -623,10 +623,10 @@ IcebergDataSink::createWriterOptions(size_t writerIndex) const {
     const auto& icebergColumn =
         checkedPointerCast<const IcebergColumnHandle>(column);
     const auto& srcField = icebergColumn->field();
-    // Convert dwio ParquetFieldId to connector-local IcebergFieldId at
+    // Convert dwio FieldId to connector-local IcebergFieldId at
     // boundary.
-    std::function<IcebergFieldId(const dwio::common::ParquetFieldId&)> convert =
-        [&](const dwio::common::ParquetFieldId& src) -> IcebergFieldId {
+    std::function<IcebergFieldId(const dwio::common::FieldId&)> convert =
+        [&](const dwio::common::FieldId& src) -> IcebergFieldId {
       IcebergFieldId dst{};
       dst.fieldId = src.fieldId;
       dst.children.reserve(src.children.size());

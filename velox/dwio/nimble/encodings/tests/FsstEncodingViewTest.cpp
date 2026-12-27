@@ -1630,10 +1630,7 @@ TEST_P(FsstEncodingViewTest, readsRangesGivenAnAddStringBuffer) {
   }
 }
 
-TEST_P(FsstEncodingViewTest, readsFewRowsWithoutDecodedLengths) {
-  if (!cacheEncodingView()) {
-    GTEST_SKIP() << "A view without caching does not read decoded lengths.";
-  }
+TEST_F(FsstEncodingViewTest, readsFewRowsWithoutDecodedLengths) {
   std::vector<std::string> storage;
   auto values = makeValues(storage, 256);
   const auto encoded = encodeFsst(values);
@@ -1814,10 +1811,7 @@ TEST_P(FsstEncodingViewTest, rejectsMalformedMetadata) {
       nullableEncoding, "FSST lengths encoding must not be nullable: Nullable");
 }
 
-TEST_P(FsstEncodingViewTest, rejectsMalformedDecodedLengths) {
-  if (!cacheEncodingView()) {
-    GTEST_SKIP() << "A view without caching does not read decoded lengths.";
-  }
+TEST_F(FsstEncodingViewTest, rejectsMalformedDecodedLengths) {
   std::vector<std::string> storage;
   auto values = makeValues(storage, 256);
   const auto encoded = encodeFsst(values);

@@ -68,6 +68,27 @@ inline std::shared_ptr<DateTimeFormatter> initializeFormatter(
   }
   return formatter.value();
 }
+
+// Returns DATETIME_OVERFLOW when 'value' units since the epoch do not fit in
+// BIGINT microseconds. Spark raises it regardless of ANSI mode.
+inline Status checkTimestampOverflow(
+    int64_t value,
+    int64_t microsPerUnit,
+    std::string_view unit) {
+  int64_t micros;
+  if (!__builtin_mul_overflow(value, microsPerUnit, &micros)) [[likely]] {
+    return Status::OK();
+  }
+  if (threadSkipErrorDetails()) {
+    return Status::UserError();
+  }
+  return Status::UserError(
+             "Datetime operation overflow: create a TIMESTAMP from {}L {} "
+             "since the epoch",
+             value,
+             unit)
+      .withErrorCode(std::string(spark_error_code::kDatetimeOverflow));
+}
 } // namespace detail
 
 template <typename T>
@@ -442,6 +463,7 @@ struct GetTimestampFunction {
       const arg_type<Varchar>* /*input*/,
       const arg_type<Varchar>* format) {
     legacyFormatter_ = SparkQueryConfig{config}.legacyDateFormatter();
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
     auto sessionTimezoneName = config.sessionTimezone();
     if (!sessionTimezoneName.empty()) {
       sessionTimeZone_ = tz::locateZone(sessionTimezoneName);
@@ -475,8 +497,11 @@ struct GetTimestampFunction {
       }
     }
     auto dateTimeResult = formatter_->parse(std::string_view(input));
-    // Null as result for parsing error.
     if (dateTimeResult.hasError()) {
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -497,6 +522,7 @@ struct GetTimestampFunction {
   const tz::TimeZone* sessionTimeZone_{tz::locateZone(0)}; // default to GMT.
   bool legacyFormatter_{false};
   bool invalidFormat_{false};
+  bool ansiEnabled_{false};
 };
 
 template <typename T>
@@ -583,6 +609,8 @@ struct DateTruncFunction {
       const arg_type<Varchar>* /*format*/,
       const arg_type<Timestamp>* /*timestamp*/) {
     timeZone_ = getTimeZoneFromConfig(config);
+    isVariableTimeZone_ = timeZone_ != nullptr && timeZone_->id() != 0 &&
+        !timeZone_->offset().has_value();
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -598,7 +626,26 @@ struct DateTruncFunction {
     if (!unitOption.has_value()) {
       return false;
     }
-    result = truncateTimestamp(timestamp, unitOption.value(), timeZone_);
+    const auto unit = unitOption.value();
+    // For variable time zones, historical offsets may not be whole minutes
+    // (e.g. Asia/Shanghai before 1901), and offset transitions (e.g. DST or
+    // LMT) may lie between the instant and its floored local minute. Spark
+    // truncates in session time zone with fallback to ZonedDateTime.truncatedTo
+    // when candidate offset differs. UTC and fixed-offset zones (which are
+    // whole minutes in Velox) can safely truncate UTC directly.
+    if (unit == DateTimeUnit::kMinute && isVariableTimeZone_) {
+      const int64_t localSeconds = getSeconds(timestamp, timeZone_);
+      const int64_t truncatedLocal =
+          truncateEpochTime({localSeconds, 0}, unit).seconds;
+      const int64_t secondsDelta = localSeconds - truncatedLocal;
+      result = Timestamp(timestamp.getSeconds() - secondsDelta, 0);
+      if (getSeconds(result, timeZone_) != truncatedLocal) {
+        result = Timestamp(truncatedLocal, 0);
+        toGMTWithGapCorrection(result, *timeZone_);
+      }
+    } else {
+      result = truncateTimestamp(timestamp, unit, timeZone_);
+    }
     // Spark timestamps are int64 microseconds since the epoch, so truncating
     // the minimum timestamp to a coarser unit cannot be represented.
     if (result < Timestamp::minMicros() || result > Timestamp::maxMicros()) {
@@ -609,6 +656,8 @@ struct DateTruncFunction {
 
  private:
   const tz::TimeZone* timeZone_ = nullptr;
+  // True when session time zone is neither UTC nor fixed-offset.
+  bool isVariableTimeZone_{false};
 };
 
 /// Truncates a date to a specified time unit. Return NULL if the format is
@@ -1076,8 +1125,13 @@ struct MillisToTimestampFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
   template <typename T>
-  FOLLY_ALWAYS_INLINE void call(out_type<Timestamp>& result, const T& millis) {
-    result = Timestamp::fromMillisNoError(millis);
+  FOLLY_ALWAYS_INLINE Status
+  call(out_type<Timestamp>& result, const T& millis) {
+    VELOX_RETURN_NOT_OK(
+        detail::checkTimestampOverflow(
+            millis, Timestamp::kMicrosecondsInMillisecond, "milliseconds"));
+    result = Timestamp::fromMillis(static_cast<int64_t>(millis));
+    return Status::OK();
   }
 };
 
@@ -1085,42 +1139,50 @@ template <typename TExec>
 struct SecondsToTimestampFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
-  template <typename T>
+  template <
+      typename T,
+      typename std::enable_if_t<std::is_integral_v<T>, int> = 0>
+  FOLLY_ALWAYS_INLINE Status call(out_type<Timestamp>& result, T seconds) {
+    VELOX_RETURN_NOT_OK(
+        detail::checkTimestampOverflow(
+            seconds, Timestamp::kMicrosecondsInSecond, "seconds"));
+    result = Timestamp(static_cast<int64_t>(seconds), 0);
+    return Status::OK();
+  }
+
+  template <
+      typename T,
+      typename std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
   FOLLY_ALWAYS_INLINE bool call(out_type<Timestamp>& result, T seconds) {
-    if constexpr (std::is_integral_v<T>) {
-      result = Timestamp(static_cast<int64_t>(seconds), 0);
-      return true;
-    } else {
-      if (!std::isfinite(seconds)) [[unlikely]] {
-        return false;
-      }
-
-      // Cast to double and check bounds to prevent ensuing overflow.
-      const double secondsD = static_cast<double>(seconds);
-
-      if (secondsD >= kMaxSecondsD) {
-        result = Timestamp::maxMicros();
-      } else if (secondsD <= kMinSecondsD) {
-        result = Timestamp::minMicros();
-      } else {
-        // Scale to microseconds and truncate toward zero.
-        const double microsD = secondsD * Timestamp::kMicrosecondsInSecond;
-        const int64_t micros = static_cast<int64_t>(microsD);
-
-        // Split into whole seconds and remaining microseconds.
-        int64_t wholeSeconds = micros / Timestamp::kMicrosecondsInSecond;
-        int64_t remainingMicros = micros % Timestamp::kMicrosecondsInSecond;
-        if (remainingMicros < 0) {
-          wholeSeconds -= 1;
-          remainingMicros += Timestamp::kMicrosecondsInSecond;
-        }
-
-        const int64_t nano =
-            remainingMicros * Timestamp::kNanosecondsInMicrosecond;
-        result = Timestamp(wholeSeconds, nano);
-      }
-      return true;
+    if (!std::isfinite(seconds)) [[unlikely]] {
+      return false;
     }
+
+    // Cast to double and check bounds to prevent ensuing overflow.
+    const double secondsD = static_cast<double>(seconds);
+
+    if (secondsD >= kMaxSecondsD) {
+      result = Timestamp::maxMicros();
+    } else if (secondsD <= kMinSecondsD) {
+      result = Timestamp::minMicros();
+    } else {
+      // Scale to microseconds and truncate toward zero.
+      const double microsD = secondsD * Timestamp::kMicrosecondsInSecond;
+      const int64_t micros = static_cast<int64_t>(microsD);
+
+      // Split into whole seconds and remaining microseconds.
+      int64_t wholeSeconds = micros / Timestamp::kMicrosecondsInSecond;
+      int64_t remainingMicros = micros % Timestamp::kMicrosecondsInSecond;
+      if (remainingMicros < 0) {
+        wholeSeconds -= 1;
+        remainingMicros += Timestamp::kMicrosecondsInSecond;
+      }
+
+      const int64_t nano =
+          remainingMicros * Timestamp::kNanosecondsInMicrosecond;
+      result = Timestamp(wholeSeconds, nano);
+    }
+    return true;
   }
 
  private:

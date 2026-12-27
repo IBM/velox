@@ -1113,14 +1113,14 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
         std::move(readParams));
   }
 
-  void verifySlidingWindowMap(
+  void verifyMapWithOffsets(
       int deduplicatedMapCount,
       const std::vector<int32_t>& keys,
       const std::vector<float>& values,
       const std::vector<int32_t>& offsets,
       const std::vector<int32_t>& nulls = {}) {
     auto type = velox::ROW({
-        {"slidingWindowMap", velox::MAP(velox::INTEGER(), velox::REAL())},
+        {"mapWithOffsets", velox::MAP(velox::INTEGER(), velox::REAL())},
     });
 
     auto rowType = std::dynamic_pointer_cast<const velox::RowType>(type);
@@ -1128,7 +1128,7 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
     LOG(INFO) << "seed: " << seed;
 
     nimble::WriterOptions writerOptions;
-    writerOptions.deduplicatedMapColumns.insert("slidingWindowMap");
+    writerOptions.deduplicatedMapColumns.insert("mapWithOffsets");
     velox::test::VectorMaker vectorMaker{leafPool_.get()};
 
     auto iterations = 20;
@@ -1158,7 +1158,7 @@ class BatchReaderTest : public ::testing::TestWithParam<TestParam> {
           rowType,
           [&](auto& /*type*/) {
             return vectorMaker.rowVector(
-                {"slidingWindowMap"},
+                {"mapWithOffsets"},
                 {
                     vectorMaker.mapVector(
                         offsets, keysVector, valuesVector, nulls),
@@ -2401,15 +2401,15 @@ TEST_P(BatchReaderTest, nullVectors) {
   ASSERT_FALSE(reader.next(1, result));
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapSizeOne) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsSizeOne) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2},
       /* values */ {0.1, 0.2},
       /* offsets */ {0});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2},
       /* values */ {0.1, 0.2},
@@ -2417,15 +2417,15 @@ TEST_P(BatchReaderTest, slidingWindowMapSizeOne) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapSizeTwo) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsSizeTwo) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2, 1, 2},
       /* values */ {0.1, 0.2, 0.1, 0.2},
       /* offsets */ {0, 2});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {1, 2, 1, 2},
       /* values */ {0.1, 0.2, 0.1, 0.2},
@@ -2433,21 +2433,21 @@ TEST_P(BatchReaderTest, slidingWindowMapSizeTwo) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapEmpty) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsEmpty) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
       /* offsets */ {0});
 
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
       /* offsets */ {0, 0, 0});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 1,
       /* keys */ {},
       /* values */ {},
@@ -2455,15 +2455,15 @@ TEST_P(BatchReaderTest, slidingWindowMapEmpty) {
       /* nulls */ {1});
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapMixedEmptyLength) {
-  verifySlidingWindowMap(
+TEST_P(BatchReaderTest, mapWithOffsetsMixedEmptyLength) {
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 5,
       /* keys */ {1, 2, 2, 1, 1, 2, 4, 4},
       /* values */ {0.1, 0.2, 0.2, 0.1, 0.1, 0.3, 0.4, 0.4},
       /* offsets */ {0, 2, 4, 4, 4, 6, 6, 6, 6, 7});
 
   // Nullable cases
-  verifySlidingWindowMap(
+  verifyMapWithOffsets(
       /* deduplicatedMapCount */ 5,
       /* keys */ {1, 2, 2, 1, 1, 2, 4, 4},
       /* values */ {0.1, 0.2, 0.2, 0.1, 0.1, 0.3, 0.4, 0.4},
@@ -5577,7 +5577,7 @@ TEST_P(BatchReaderTest, flatMapSkipAllTrueInMapStreamWithNulls) {
   }
 }
 
-TEST_P(BatchReaderTest, slidingWindowMapNestedInFlatMap) {
+TEST_P(BatchReaderTest, mapWithOffsetsNestedInFlatMap) {
   auto type = velox::ROW({
       {"nested_map",
        velox::MAP(
@@ -9473,6 +9473,79 @@ TEST_P(BatchReaderTest, attributesByColumnEmptyByDefault) {
   ASSERT_EQ(2, rowSchema.childrenCount());
   EXPECT_TRUE(rowSchema.childAt(0)->attributes().empty());
   EXPECT_TRUE(rowSchema.childAt(1)->attributes().empty());
+}
+
+// In field-ID mode with required field IDs, the batch reader fails on a file
+// that it cannot bind by field ID instead of binding the file columns by name.
+TEST_P(BatchReaderTest, requireFieldIds) {
+  facebook::velox::test::VectorMaker vectorMaker(leafPool_.get());
+  // Stamps field IDs 1 to 3 on a, s and s.x, but none on s.y.
+  const auto file =
+      std::make_shared<velox::InMemoryReadFile>(nimble::test::createNimbleFile(
+          *rootPool_,
+          vectorMaker.rowVector(
+              {"a", "s"},
+              {vectorMaker.flatVector<int64_t>({1, 2}),
+               vectorMaker.rowVector(
+                   {"x", "y"},
+                   {vectorMaker.flatVector<int64_t>({3, 4}),
+                    vectorMaker.flatVector<int64_t>({5, 6})})}),
+          {.schemaAttributes = {
+               {1, {{"iceberg.id", "1"}}},
+               {2, {{"iceberg.id", "2"}}},
+               {3, {{"iceberg.id", "3"}}},
+           }}));
+  velox::dwio::common::ReaderOptions options(leafPool_.get(), nullptr);
+  options.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  options.setFileSchema(
+      velox::ROW({
+          {"a2", velox::BIGINT()},
+          {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      }));
+  options.setFieldIds({{1, {}}, {2, {{3, {}}, {4, {}}}}});
+  options.setFieldIdAttributeKey("iceberg.id");
+  // By default, s.y keeps its file name.
+  EXPECT_EQ(
+      velox::nimble::detail::createBatchReader(options, file, {})
+          ->rowType()
+          ->toString(),
+      "ROW<a2:BIGINT,s2:ROW<x2:BIGINT,y:BIGINT>>");
+
+  options.setRequireFieldIds(true);
+  NIMBLE_ASSERT_USER_THROW(
+      velox::nimble::detail::createBatchReader(options, file, {}),
+      "File column must have a field ID in field-ID column mapping mode: "
+      "y in <InMemoryReadFile>");
+  {
+    auto noFieldIds = options;
+    noFieldIds.setFieldIds({});
+    NIMBLE_ASSERT_USER_THROW(
+        velox::nimble::detail::createBatchReader(noFieldIds, file, {}),
+        "Field-ID column mapping must have field IDs: <InMemoryReadFile>");
+  }
+  {
+    auto noKey = options;
+    noKey.setFieldIdAttributeKey("");
+    NIMBLE_ASSERT_USER_THROW(
+        velox::nimble::detail::createBatchReader(noKey, file, {}),
+        "Field-ID column mapping must have a field-ID attribute key: "
+        "<InMemoryReadFile>");
+  }
+  {
+    // a is a BIGINT in the file but a ROW in the table.
+    auto kindMismatch = options;
+    kindMismatch.setFileSchema(
+        velox::ROW({
+            {"a2", velox::ROW("z", velox::BIGINT())},
+            {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+        }));
+    kindMismatch.setFieldIds({{1, {{5, {}}}}, {2, {{3, {}}, {4, {}}}}});
+    NIMBLE_ASSERT_USER_THROW(
+        velox::nimble::detail::createBatchReader(kindMismatch, file, {}),
+        "File schema must match the table schema by field ID: "
+        "<InMemoryReadFile>");
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

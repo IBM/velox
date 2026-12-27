@@ -512,9 +512,7 @@ class DecimalUtil : public DecimalArithmetic {
 
     const auto status = rescaleWithRoundUp<int128_t, T>(
         out,
-        std::min(
-            static_cast<uint8_t>(parsedPrecision),
-            LongDecimalType::kMaxPrecision),
+        std::min<int32_t>(parsedPrecision, LongDecimalType::kMaxPrecision),
         parsedScale,
         toPrecision,
         toScale,

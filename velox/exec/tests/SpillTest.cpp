@@ -808,6 +808,73 @@ TEST_P(SpillTest, orderedReaderUsesReadAheadExecutor) {
   EXPECT_GT(nativeExecutor.numAdds(), 0);
 }
 
+TEST_P(SpillTest, childAsArgs) {
+  constexpr int kNumBatches = 6;
+  constexpr int kNumRowsPerBatch = 100;
+  const SpillPartitionId partitionId{0};
+  setupSpillState({partitionId}, kGB, 0, kNumBatches, kNumRowsPerBatch);
+
+  SpillPartition spillPartition(partitionId, state_->finish(partitionId));
+  common::SpillConfig spillConfig;
+  spillConfig.readBufferSize = 1 << 20;
+  spillConfig.writeBufferSize = 1 << 20;
+  spillConfig.updateAndCheckSpillLimitCb = [](int64_t) {};
+
+  auto merge =
+      spillPartition.createOrderedReader(spillConfig, pool(), &spillStats_);
+  ASSERT_NE(merge, nullptr);
+
+  int32_t numBatchesRead{0};
+  for (auto i = 0; i < values_.size(); ++i) {
+    auto* stream = merge->next();
+    ASSERT_NE(stream, nullptr) << i;
+
+    bool isLastRow{false};
+    const auto rowIndex = stream->currentIndex(&isLastRow);
+    if (rowIndex == 0) {
+      EXPECT_EQ(stream->current()->childAt(0).use_count(), 1);
+    }
+
+    const auto& args = stream->childAsArgs(0);
+    ASSERT_EQ(args.size(), 1);
+    EXPECT_EQ(args[0].get(), stream->current()->childAt(0).get());
+    EXPECT_EQ(&stream->childAsArgs(0), &args);
+    EXPECT_EQ(stream->current()->childAt(0).use_count(), 2);
+
+    if (values_[i].has_value()) {
+      ASSERT_EQ(
+          values_[i].value(),
+          args[0]->asUnchecked<FlatVector<int64_t>>()->valueAt(rowIndex));
+    } else {
+      ASSERT_TRUE(args[0]->isNullAt(rowIndex));
+    }
+
+    stream->pop();
+    if (isLastRow) {
+      ++numBatchesRead;
+    }
+  }
+  ASSERT_EQ(merge->next(), nullptr);
+  EXPECT_GT(numBatchesRead, 1);
+
+  auto rowVector = makeRowVector({
+      makeFlatVector<int64_t>({1, 2}),
+      makeFlatVector<int64_t>({10, 20}),
+      makeFlatVector<int64_t>({100, 200}),
+  });
+  exec::test::TestingSpillMergeStream stream(0, {}, rowVector);
+  const auto& columnZeroArgs = stream.childAsArgs(0);
+  const auto& columnTwoArgs = stream.childAsArgs(2);
+  const auto& columnOneArgs = stream.childAsArgs(1);
+  EXPECT_EQ(columnZeroArgs.at(0).get(), rowVector->childAt(0).get());
+  EXPECT_EQ(columnOneArgs.at(0).get(), rowVector->childAt(1).get());
+  EXPECT_EQ(columnTwoArgs.at(0).get(), rowVector->childAt(2).get());
+
+  stream.pop();
+  stream.pop();
+  VELOX_ASSERT_THROW(stream.childAsArgs(0), "SpillMergeStream is closed");
+}
+
 TEST_P(SpillTest, spillState) {
   // Set the target file size to a large value to avoid new file creation
   // triggered by batch write.
@@ -1987,6 +2054,1101 @@ TEST_P(SpillTest, gatherMerge) {
   gatherMergeTest(1234, 2, 100, true);
   gatherMergeTest(1234, 10, 10, true);
   gatherMergeTest(1234, 10, 100, true);
+}
+
+TEST_P(SpillTest, mergeStreamNormalizedPrefixCache) {
+  // Exercises embedded NUL bytes, >64B string ties, ~55B string boundary before
+  // nullable fixed-width BIGINT + trailing VARCHAR, nullsFirst/nullsLast,
+  // ascending/descending, NaN/+/-0.0, packed booleans, and skewed leading keys.
+  const std::string longSharedPrefix(70, 'x');
+  // Places offset at 9 + (1 + 40 + 2) + (1 + 1 + 2) = 56 right before nullable
+  // 8-byte double k3 (needs 9 bytes) followed by trailing bool k4.
+  const std::string boundary55Prefix(40, 'b');
+  std::vector<std::optional<int64_t>> k0 = {
+      std::nullopt, 100, 100, 100, 100, 100, 100, 200, 300, 300};
+  std::vector<std::optional<std::string>> k1 = {
+      "s",
+      std::nullopt,
+      std::string("a", 1),
+      std::string("a\0", 2),
+      std::string("a\0\x01", 3),
+      std::string("a\x01", 2),
+      longSharedPrefix + "_1",
+      longSharedPrefix + "_2",
+      boundary55Prefix,
+      boundary55Prefix,
+  };
+  std::vector<std::optional<std::string>> k2 = {
+      "c0",
+      "c1",
+      longSharedPrefix + "_z",
+      longSharedPrefix + "_a",
+      "edge:10",
+      "edge:20",
+      "tie_b",
+      "tie_a",
+      "b",
+      "b",
+  };
+  std::vector<std::optional<double>> k3 = {
+      0.0,
+      -0.0,
+      std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      -3.5,
+      3.5,
+      std::nullopt,
+      std::nullopt,
+      5.0,
+  };
+  std::vector<std::optional<bool>> k4 = {
+      true, false, true, false, std::nullopt, true, false, true, true, false};
+
+  // Duplicate rows across multiple streams with ties on long >64B strings.
+  constexpr int32_t kNumStreams{4};
+  for (bool ascending : {true, false}) {
+    for (bool nullsFirst : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format("ascending={} nullsFirst={}", ascending, nullsFirst));
+      const CompareFlags flags{
+          nullsFirst,
+          ascending,
+          false,
+          CompareFlags::NullHandlingMode::kNullAsValue,
+      };
+      const std::vector<SpillSortKey> sortingKeys = {
+          {0, flags}, {1, flags}, {2, flags}, {3, flags}, {4, flags}};
+
+      auto baseBatch = makeRowVector({
+          makeNullableFlatVector<int64_t>(k0),
+          makeNullableFlatVector<std::string>(k1),
+          makeNullableFlatVector<std::string>(k2),
+          makeNullableFlatVector<double>(k3),
+          makeNullableFlatVector<bool>(k4),
+      });
+
+      auto sortBatch = [&](const RowVectorPtr& batch) {
+        std::vector<vector_size_t> order(batch->size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](auto lhs, auto rhs) {
+          for (const auto& [column, compareFlags] : sortingKeys) {
+            const auto result =
+                batch->childAt(column)
+                    ->compare(
+                        batch->childAt(column).get(), lhs, rhs, compareFlags)
+                    .value();
+            if (result != 0) {
+              return result < 0;
+            }
+          }
+          return false;
+        });
+        auto sorted =
+            BaseVector::create<RowVector>(batch->type(), batch->size(), pool());
+        for (vector_size_t i = 0; i < batch->size(); ++i) {
+          sorted->copy(batch.get(), i, order[i], 1);
+        }
+        return sorted;
+      };
+
+      for (uint32_t maxMergeFiles : {uint32_t{0}, uint32_t{2}}) {
+        auto tempDirectory = TempDirectoryPath::create();
+        SpillState state(
+            [&]() -> const std::string& { return tempDirectory->getPath(); },
+            updateSpilledBytesCb_,
+            "prefix_cache_test",
+            sortingKeys,
+            kGB,
+            1 << 20,
+            compressionKind_,
+            std::nullopt,
+            pool(),
+            &spillStats_,
+            "");
+        const SpillPartitionId partitionId{0};
+        state.setPartitionSpilled(partitionId);
+        auto allNullBatch = makeRowVector({
+            makeNullableFlatVector<int64_t>(
+                std::vector<std::optional<int64_t>>(4, std::nullopt)),
+            makeNullableFlatVector<std::string>(
+                std::vector<std::optional<std::string>>(4, std::nullopt)),
+            makeNullableFlatVector<std::string>(
+                std::vector<std::optional<std::string>>(4, std::nullopt)),
+            makeNullableFlatVector<double>(
+                std::vector<std::optional<double>>(4, std::nullopt)),
+            makeNullableFlatVector<bool>(
+                std::vector<std::optional<bool>>(4, std::nullopt)),
+        });
+        state.appendToPartition(partitionId, allNullBatch);
+        state.finishFile(partitionId);
+        for (int32_t streamIdx = 0; streamIdx < kNumStreams; ++streamIdx) {
+          auto sorted = BaseVector::copy(*sortBatch(baseBatch));
+          state.appendToPartition(
+              partitionId, std::static_pointer_cast<RowVector>(sorted));
+          state.finishFile(partitionId);
+        }
+
+        auto spillPartition =
+            SpillPartition(partitionId, state.finish(partitionId));
+        auto spillConfig = common::SpillConfig();
+        spillConfig.numMaxMergeFiles = maxMergeFiles;
+        spillConfig.readBufferSize = 1 << 20;
+        spillConfig.writeBufferSize = 1 << 20;
+        spillConfig.updateAndCheckSpillLimitCb = [](int64_t) {};
+        spillConfig.fileCreateConfig = "";
+        auto merger = spillPartition.createOrderedReader(
+            spillConfig, pool(), &spillStats_);
+
+        const vector_size_t expectedRows =
+            baseBatch->size() * kNumStreams + allNullBatch->size();
+        auto merged = BaseVector::create<RowVector>(
+            baseBatch->type(), expectedRows, pool());
+        vector_size_t outRow{0};
+        while (auto* stream = merger->next()) {
+          merged->copy(
+              stream->current().get(), outRow++, stream->currentIndex(), 1);
+          stream->pop();
+        }
+        ASSERT_EQ(outRow, expectedRows);
+        for (vector_size_t i{1}; i < outRow; ++i) {
+          int32_t compareResult{0};
+          for (const auto& [column, compareFlags] : sortingKeys) {
+            compareResult =
+                merged->childAt(column)
+                    ->compare(
+                        merged->childAt(column).get(), i - 1, i, compareFlags)
+                    .value();
+            if (compareResult != 0) {
+              break;
+            }
+          }
+          ASSERT_LE(compareResult, 0);
+        }
+      }
+    }
+  }
+}
+
+TEST_P(SpillTest, mergeStreamNormalizedPrefixFixedAndComplexFallback) {
+  // Covers TINYINT, SMALLINT, INTEGER, HUGEINT, REAL, TIMESTAMP, multi-batch
+  // spill files, single-stream bypass, and fallback to BaseVector::compare on
+  // both a trailing complex ARRAY key and a leading complex ARRAY key.
+  const CompareFlags ascFlags{
+      true,
+      true,
+      false,
+      CompareFlags::NullHandlingMode::kNullAsValue,
+  };
+  const CompareFlags descFlags{
+      false,
+      false,
+      false,
+      CompareFlags::NullHandlingMode::kNullAsValue,
+  };
+  auto fixedAndComplexBatch = makeRowVector({
+      makeNullableFlatVector<int8_t>({-5, -5, 0, std::nullopt, 7, 7}),
+      makeNullableFlatVector<int16_t>({10, 10, -20, 30, 40, -40}),
+      makeNullableFlatVector<int32_t>({1, 1, 2, 3, -100, 100}),
+      makeNullableFlatVector<int128_t>({
+          HugeInt::build(static_cast<uint64_t>(-1), uint64_t{5}),
+          HugeInt::build(static_cast<uint64_t>(-1), uint64_t{5}),
+          HugeInt::build(uint64_t{0}, uint64_t{0}),
+          HugeInt::build(uint64_t{1}, uint64_t{9}),
+          std::nullopt,
+          HugeInt::build(uint64_t{2}, uint64_t{3}),
+      }),
+      makeNullableFlatVector<float>({
+          1.5f,
+          1.5f,
+          -0.0f,
+          +0.0f,
+          std::numeric_limits<float>::quiet_NaN(),
+          -2.5f,
+      }),
+      makeNullableFlatVector<Timestamp>({
+          Timestamp(10, 5),
+          Timestamp(10, 5),
+          Timestamp(-5, 100),
+          Timestamp(0, 0),
+          Timestamp(20, 1),
+          std::nullopt,
+      }),
+      makeArrayVector<int32_t>({{2, 3}, {1, 9}, {4}, {}, {5, 6}, {7}}),
+  });
+
+  const std::vector<std::vector<SpillSortKey>> keyLayouts = {
+      {
+          {0, ascFlags},
+          {1, descFlags},
+          {2, ascFlags},
+          {3, descFlags},
+          {4, ascFlags},
+          {5, descFlags},
+          {6, ascFlags},
+      },
+      {
+          {6, descFlags},
+          {0, descFlags},
+          {1, ascFlags},
+      },
+  };
+
+  for (const auto& keys : keyLayouts) {
+    for (int32_t numStreams : {1, 3}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "firstKey={} numStreams={}", keys.front().first, numStreams));
+      std::vector<vector_size_t> order(fixedAndComplexBatch->size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](auto lhs, auto rhs) {
+        for (const auto& [column, compareFlags] : keys) {
+          const auto result =
+              fixedAndComplexBatch->childAt(column)
+                  ->compare(
+                      fixedAndComplexBatch->childAt(column).get(),
+                      lhs,
+                      rhs,
+                      compareFlags)
+                  .value();
+          if (result != 0) {
+            return result < 0;
+          }
+        }
+        return false;
+      });
+      auto sortedFixed = BaseVector::create<RowVector>(
+          fixedAndComplexBatch->type(), fixedAndComplexBatch->size(), pool());
+      for (vector_size_t i{0}; i < fixedAndComplexBatch->size(); ++i) {
+        sortedFixed->copy(fixedAndComplexBatch.get(), i, order[i], 1);
+      }
+      auto firstHalf =
+          std::dynamic_pointer_cast<RowVector>(sortedFixed->slice(0, 3));
+      auto secondHalf =
+          std::dynamic_pointer_cast<RowVector>(sortedFixed->slice(3, 3));
+
+      auto tempDirectory = TempDirectoryPath::create();
+      // Small write buffer forces each appendToPartition call to flush its own
+      // serialized batch inside the spill file, exercising multi-batch files.
+      SpillState state(
+          [&]() -> const std::string& { return tempDirectory->getPath(); },
+          updateSpilledBytesCb_,
+          "prefix_cache_fixed_types",
+          keys,
+          kGB,
+          1,
+          compressionKind_,
+          std::nullopt,
+          pool(),
+          &spillStats_,
+          "");
+      const SpillPartitionId partitionId{0};
+      state.setPartitionSpilled(partitionId);
+      for (int32_t streamIdx{0}; streamIdx < numStreams; ++streamIdx) {
+        state.appendToPartition(partitionId, firstHalf);
+        state.appendToPartition(partitionId, secondHalf);
+        state.finishFile(partitionId);
+      }
+      auto spillPartition =
+          SpillPartition(partitionId, state.finish(partitionId));
+      auto spillConfig = common::SpillConfig();
+      spillConfig.readBufferSize = 1 << 20;
+      spillConfig.writeBufferSize = 1 << 20;
+      spillConfig.updateAndCheckSpillLimitCb = [](int64_t) {};
+      auto merger =
+          spillPartition.createOrderedReader(spillConfig, pool(), &spillStats_);
+      const vector_size_t expectedRows{sortedFixed->size() * numStreams};
+      auto merged = BaseVector::create<RowVector>(
+          sortedFixed->type(), expectedRows, pool());
+      vector_size_t outRow{0};
+      while (auto* stream = merger->next()) {
+        merged->copy(
+            stream->current().get(), outRow++, stream->currentIndex(), 1);
+        stream->pop();
+      }
+      ASSERT_EQ(outRow, expectedRows);
+      for (vector_size_t i{1}; i < outRow; ++i) {
+        int32_t compareResult{0};
+        for (const auto& [column, compareFlags] : keys) {
+          compareResult =
+              merged->childAt(column)
+                  ->compare(
+                      merged->childAt(column).get(), i - 1, i, compareFlags)
+                  .value();
+          if (compareResult != 0) {
+            break;
+          }
+        }
+        ASSERT_LE(compareResult, 0);
+      }
+    }
+  }
+}
+
+TEST_P(SpillTest, mergeStreamSingleKeyPerTypeAndEncodings) {
+  // Directly pins every scalar prefix encoder (BOOLEAN, TINYINT, SMALLINT,
+  // INTEGER, BIGINT, HUGEINT, REAL, DOUBLE, TIMESTAMP, VARCHAR) as an isolated
+  // single sort key across all 4 (ascending x nullsFirst) combinations, plus
+  // ConstantVector and DictionaryVector key columns across multi-batch streams.
+  const std::vector<VectorPtr> testColumns = {
+      makeNullableFlatVector<bool>({
+          std::nullopt,
+          false,
+          true,
+          false,
+          true,
+          std::nullopt,
+      }),
+      makeNullableFlatVector<int8_t>({
+          std::numeric_limits<int8_t>::min(),
+          -5,
+          -1,
+          0,
+          1,
+          7,
+          std::numeric_limits<int8_t>::max(),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<int16_t>({
+          std::numeric_limits<int16_t>::min(),
+          -200,
+          0,
+          200,
+          std::numeric_limits<int16_t>::max(),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<int32_t>({
+          std::numeric_limits<int32_t>::min(),
+          -42,
+          0,
+          42,
+          std::numeric_limits<int32_t>::max(),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<int64_t>({
+          std::numeric_limits<int64_t>::min(),
+          -9'999,
+          0,
+          9'999,
+          std::numeric_limits<int64_t>::max(),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<int128_t>({
+          HugeInt::build(uint64_t{1} << 63, uint64_t{0}),
+          HugeInt::build(static_cast<uint64_t>(-1), uint64_t{5}),
+          HugeInt::build(uint64_t{0}, uint64_t{0}),
+          HugeInt::build(uint64_t{1}, uint64_t{9}),
+          HugeInt::build(
+              (uint64_t{1} << 63) - 1, std::numeric_limits<uint64_t>::max()),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<float>({
+          -std::numeric_limits<float>::infinity(),
+          -2.5f,
+          -0.0f,
+          +0.0f,
+          1.5f,
+          std::numeric_limits<float>::infinity(),
+          std::numeric_limits<float>::quiet_NaN(),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<double>({
+          -std::numeric_limits<double>::infinity(),
+          -3.5,
+          -0.0,
+          +0.0,
+          3.5,
+          std::numeric_limits<double>::infinity(),
+          std::numeric_limits<double>::quiet_NaN(),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<Timestamp>({
+          Timestamp(-100, 0),
+          Timestamp(-100, 999),
+          Timestamp(0, 0),
+          Timestamp(10, 5),
+          Timestamp(10, 500),
+          std::nullopt,
+      }),
+      makeNullableFlatVector<std::string>({
+          "",
+          std::string("\0", 1),
+          "a",
+          std::string("a\0", 2),
+          std::string(70, 'x') + "1",
+          std::string(70, 'x') + "2",
+          std::nullopt,
+      }),
+      makeNullableFlatVector<std::string>(
+          {
+              "",
+              std::string("\0", 1),
+              std::string("\xFF", 1),
+              std::string("\xFF\0", 2),
+              std::string("\xFF\xFF", 2),
+              std::nullopt,
+          },
+          VARBINARY()),
+  };
+
+  for (const auto& column : testColumns) {
+    auto batch = makeRowVector({column});
+    for (bool ascending : {true, false}) {
+      for (bool nullsFirst : {true, false}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "type={} asc={} nullsFirst={}",
+                column->type()->toString(),
+                ascending,
+                nullsFirst));
+        const CompareFlags flags{
+            nullsFirst,
+            ascending,
+            false,
+            CompareFlags::NullHandlingMode::kNullAsValue,
+        };
+        const std::vector<SpillSortKey> sortingKeys = {{0, flags}};
+
+        std::vector<vector_size_t> order(batch->size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](auto lhs, auto rhs) {
+          return column->compare(column.get(), lhs, rhs, flags).value() < 0;
+        });
+
+        constexpr int32_t kNumStreams{3};
+        std::vector<std::unique_ptr<SpillMergeStream>> streams;
+        for (int32_t s{0}; s < kNumStreams; ++s) {
+          std::vector<vector_size_t> indices;
+          for (vector_size_t i{s}; i < batch->size(); i += kNumStreams) {
+            indices.push_back(order[i]);
+          }
+          std::vector<RowVectorPtr> streamBatches;
+          for (size_t idx{0}; idx < indices.size(); idx += 2) {
+            const auto count{static_cast<vector_size_t>(
+                std::min<size_t>(2, indices.size() - idx))};
+            auto subBatch =
+                BaseVector::create<RowVector>(batch->type(), count, pool());
+            for (vector_size_t r{0}; r < count; ++r) {
+              subBatch->copy(batch.get(), r, indices[idx + r], 1);
+            }
+            streamBatches.push_back(std::move(subBatch));
+          }
+          streams.push_back(
+              std::make_unique<exec::test::TestingSpillMergeStream>(
+                  static_cast<uint32_t>(s),
+                  sortingKeys,
+                  std::move(streamBatches)));
+        }
+
+        TreeOfLosers<SpillMergeStream> merger(std::move(streams));
+        for (vector_size_t expectedIdx{0}; expectedIdx < batch->size();
+             ++expectedIdx) {
+          auto* stream = merger.next();
+          ASSERT_NE(stream, nullptr);
+          ASSERT_EQ(
+              stream->current()
+                  ->childAt(0)
+                  ->compare(
+                      column.get(),
+                      stream->currentIndex(),
+                      order[expectedIdx],
+                      flags)
+                  .value(),
+              0);
+          stream->pop();
+        }
+        ASSERT_EQ(merger.next(), nullptr);
+      }
+    }
+  }
+
+  // Exercise non-flat ConstantVector and DictionaryVector key columns across
+  // multi-batch streams.
+  for (bool ascending : {true, false}) {
+    const CompareFlags flags{
+        true,
+        ascending,
+        false,
+        CompareFlags::NullHandlingMode::kNullAsValue,
+    };
+    const std::vector<SpillSortKey> sortingKeys = {{0, flags}};
+    const auto rowType = ROW("k", BIGINT());
+
+    auto constTen = makeRowVector({BaseVector::createConstant(
+        BIGINT(), variant(int64_t{10}), 2, pool())});
+    auto constNull =
+        makeRowVector({BaseVector::createNullConstant(BIGINT(), 2, pool())});
+    auto dictBase = makeNullableFlatVector<int64_t>({-5, 20, 5, std::nullopt});
+    const std::vector<vector_size_t> ascDictIndices = {3, 0, 2, 1};
+    const std::vector<vector_size_t> descDictIndices = {3, 1, 2, 0};
+    const auto& dictOrder = ascending ? ascDictIndices : descDictIndices;
+    auto indicesBuf = allocateIndices(4, pool());
+    std::memcpy(
+        indicesBuf->asMutable<vector_size_t>(),
+        dictOrder.data(),
+        4 * sizeof(vector_size_t));
+    auto dictBatch = makeRowVector(
+        {BaseVector::wrapInDictionary(nullptr, indicesBuf, 4, dictBase)});
+
+    std::vector<RowVectorPtr> stream0Batches{constNull, constTen};
+    std::vector<std::unique_ptr<SpillMergeStream>> streams;
+    streams.push_back(
+        std::make_unique<exec::test::TestingSpillMergeStream>(
+            0, sortingKeys, std::move(stream0Batches)));
+    streams.push_back(
+        std::make_unique<exec::test::TestingSpillMergeStream>(
+            1, sortingKeys, dictBatch));
+
+    TreeOfLosers<SpillMergeStream> merger(std::move(streams));
+    auto merged = BaseVector::create<RowVector>(rowType, 8, pool());
+    vector_size_t outRow{0};
+    while (auto* stream = merger.next()) {
+      merged->copy(
+          stream->current().get(), outRow++, stream->currentIndex(), 1);
+      stream->pop();
+    }
+    ASSERT_EQ(outRow, 8);
+    for (vector_size_t i{1}; i < outRow; ++i) {
+      ASSERT_LE(
+          merged->childAt(0)
+              ->compare(merged->childAt(0).get(), i - 1, i, flags)
+              .value(),
+          0);
+    }
+
+    // Also exercise ConstantVector<bool>, ConstantVector<StringView>, and
+    // DictionaryVector adding wrapper-level nulls on (BOOLEAN, VARCHAR).
+    const std::vector<SpillSortKey> twoKeys = {{0, flags}, {1, flags}};
+    const auto twoKeyType = ROW({{"b", BOOLEAN()}, {"s", VARCHAR()}});
+    auto constBoolFalse = makeRowVector({
+        BaseVector::createConstant(BOOLEAN(), variant(false), 2, pool()),
+        BaseVector::createConstant(VARCHAR(), variant("m"), 2, pool()),
+    });
+    auto constBoolTrue = makeRowVector({
+        BaseVector::createConstant(BOOLEAN(), variant(true), 2, pool()),
+        BaseVector::createNullConstant(VARCHAR(), 2, pool()),
+    });
+    auto boolBase = makeFlatVector<bool>({true, false});
+    auto strBase = makeFlatVector<std::string>({std::string("z\0", 2), "a"});
+    auto dictNulls = allocateNulls(3, pool());
+    bits::setNull(dictNulls->asMutable<uint64_t>(), 0, true);
+    const std::vector<vector_size_t> twoKeyOrder = ascending
+        ? std::vector<vector_size_t>{0, 1, 0}
+        : std::vector<vector_size_t>{0, 0, 1};
+    auto twoKeyIdx = allocateIndices(3, pool());
+    std::memcpy(
+        twoKeyIdx->asMutable<vector_size_t>(),
+        twoKeyOrder.data(),
+        3 * sizeof(vector_size_t));
+    auto dictTwoKeyBatch = makeRowVector({
+        BaseVector::wrapInDictionary(dictNulls, twoKeyIdx, 3, boolBase),
+        BaseVector::wrapInDictionary(nullptr, twoKeyIdx, 3, strBase),
+    });
+
+    std::vector<RowVectorPtr> constStreamBatches = ascending
+        ? std::vector<RowVectorPtr>{constBoolFalse, constBoolTrue}
+        : std::vector<RowVectorPtr>{constBoolTrue, constBoolFalse};
+    std::vector<std::unique_ptr<SpillMergeStream>> twoKeyStreams;
+    twoKeyStreams.push_back(
+        std::make_unique<exec::test::TestingSpillMergeStream>(
+            0, twoKeys, std::move(constStreamBatches)));
+    twoKeyStreams.push_back(
+        std::make_unique<exec::test::TestingSpillMergeStream>(
+            1, twoKeys, dictTwoKeyBatch));
+
+    TreeOfLosers<SpillMergeStream> twoKeyMerger(std::move(twoKeyStreams));
+    auto mergedTwoKey = BaseVector::create<RowVector>(twoKeyType, 7, pool());
+    vector_size_t twoKeyOut{0};
+    while (auto* stream = twoKeyMerger.next()) {
+      mergedTwoKey->copy(
+          stream->current().get(), twoKeyOut++, stream->currentIndex(), 1);
+      stream->pop();
+    }
+    ASSERT_EQ(twoKeyOut, 7);
+    for (vector_size_t i{1}; i < twoKeyOut; ++i) {
+      int32_t cmp{0};
+      for (const auto& [col, colFlags] : twoKeys) {
+        cmp =
+            mergedTwoKey->childAt(col)
+                ->compare(mergedTwoKey->childAt(col).get(), i - 1, i, colFlags)
+                .value();
+        if (cmp != 0) {
+          break;
+        }
+      }
+      ASSERT_LE(cmp, 0);
+    }
+
+    // Verify resized RowVector (size_ < child->size()) only decodes [0, size_)
+    // and never reads OOB dictionary indices in the child's trailing slots.
+    auto oobIdxBuf = allocateIndices(4, pool());
+    auto* rawOobIdx = oobIdxBuf->asMutable<vector_size_t>();
+    rawOobIdx[0] = ascending ? 1 : 0;
+    rawOobIdx[1] = ascending ? 0 : 1;
+    rawOobIdx[2] = 0;
+    rawOobIdx[3] = 0;
+    auto innerDict =
+        BaseVector::wrapInDictionary(nullptr, oobIdxBuf, 4, boolBase);
+    auto outerIdxBuf = allocateIndices(4, pool());
+    std::iota(
+        outerIdxBuf->asMutable<vector_size_t>(),
+        outerIdxBuf->asMutable<vector_size_t>() + 4,
+        0);
+    auto oversizedChild =
+        BaseVector::wrapInDictionary(nullptr, outerIdxBuf, 4, innerDict);
+    rawOobIdx[2] = 999'999;
+    rawOobIdx[3] = 999'999;
+    auto shrunkRow = std::make_shared<RowVector>(
+        pool(),
+        ROW("b", BOOLEAN()),
+        nullptr,
+        2,
+        std::vector<VectorPtr>{oversizedChild});
+    std::vector<std::unique_ptr<SpillMergeStream>> shrunkStreams;
+    shrunkStreams.push_back(
+        std::make_unique<exec::test::TestingSpillMergeStream>(
+            0, std::vector<SpillSortKey>{{0, flags}}, shrunkRow));
+    shrunkStreams.push_back(
+        std::make_unique<exec::test::TestingSpillMergeStream>(
+            1,
+            std::vector<SpillSortKey>{{0, flags}},
+            std::make_shared<RowVector>(
+                pool(),
+                ROW("b", BOOLEAN()),
+                nullptr,
+                2,
+                std::vector<VectorPtr>{oversizedChild})));
+    TreeOfLosers<SpillMergeStream> shrunkMerger(std::move(shrunkStreams));
+    vector_size_t shrunkCount{0};
+    while (auto* stream = shrunkMerger.next()) {
+      ++shrunkCount;
+      stream->pop();
+    }
+    ASSERT_EQ(shrunkCount, 4);
+  }
+}
+
+TEST_P(SpillTest, encodeStringPrefixBoundaries) {
+  // Exercises NUL-escaping, 0xFF bytes (which invert to 0x00 in DESC order),
+  // nulls, and 64-byte truncation boundaries (offsets 61..64) across all 4
+  // (ascending x nullsFirst) modes.
+  std::vector<std::optional<std::string>> boundaryStrings{
+      std::nullopt,
+      "",
+      std::string("\0", 1),
+      std::string("\0\0", 2),
+      std::string("\0a", 2),
+      "a",
+      std::string("a\0", 2),
+      std::string("a\0\0", 3),
+      std::string("a\0\x01", 3),
+      std::string("a\x01", 2),
+      std::string("\x01", 1),
+      std::string("\x01\0", 2),
+      std::string("\x01\x01", 2),
+      std::string("\x02", 1),
+      std::string("\xFF", 1),
+      std::string("\xFF\0", 2),
+      std::string("\xFF\xFF", 2),
+  };
+  for (size_t prefixLen : {size_t{60}, size_t{61}, size_t{62}, size_t{63}}) {
+    const std::string base(prefixLen, 'p');
+    boundaryStrings.emplace_back(base);
+    boundaryStrings.emplace_back(base + std::string("\0", 1));
+    boundaryStrings.emplace_back(base + std::string("\0\x01", 2));
+    boundaryStrings.emplace_back(base + std::string("\x01", 1));
+    boundaryStrings.emplace_back(base + std::string("\x01\x01", 2));
+    boundaryStrings.emplace_back(base + std::string("\x02", 1));
+    boundaryStrings.emplace_back(base + "a");
+    boundaryStrings.emplace_back(base + "z");
+    boundaryStrings.emplace_back(base + std::string("\xFF", 1));
+    boundaryStrings.emplace_back(base + std::string("\xFF\0", 2));
+    boundaryStrings.emplace_back(base + std::string("\xFF\xFF", 2));
+  }
+
+  for (bool ascending : {true, false}) {
+    for (bool nullsFirst : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format("ascending={} nullsFirst={}", ascending, nullsFirst));
+      const CompareFlags flags{
+          nullsFirst,
+          ascending,
+          false,
+          CompareFlags::NullHandlingMode::kNullAsValue,
+      };
+      const CompareFlags tieFlags{
+          !nullsFirst,
+          !ascending,
+          false,
+          CompareFlags::NullHandlingMode::kNullAsValue,
+      };
+      const std::vector<SpillSortKey> sortingKeys = {
+          {0, flags},
+          {1, tieFlags},
+      };
+
+      std::vector<std::optional<std::string>> col0;
+      std::vector<std::optional<std::string>> col1;
+      for (const auto& boundaryValue : boundaryStrings) {
+        for (const auto& tieBreaker : {
+                 std::optional<std::string>{std::nullopt},
+                 std::optional<std::string>{""},
+                 std::optional<std::string>{std::string("\0", 1)},
+                 std::optional<std::string>{std::string("\xFF", 1)},
+             }) {
+          col0.push_back(boundaryValue);
+          col1.push_back(tieBreaker);
+        }
+      }
+      auto batch = makeRowVector({
+          makeNullableFlatVector<std::string>(col0),
+          makeNullableFlatVector<std::string>(col1),
+      });
+
+      std::vector<vector_size_t> order(batch->size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](auto lhs, auto rhs) {
+        for (const auto& [column, compareFlags] : sortingKeys) {
+          const auto result =
+              batch->childAt(column)
+                  ->compare(
+                      batch->childAt(column).get(), lhs, rhs, compareFlags)
+                  .value();
+          if (result != 0) {
+            return result < 0;
+          }
+        }
+        return false;
+      });
+
+      // Split sorted rows round-robin across 4 spill streams so every boundary
+      // pair meets inside TreeOfLosers::operator<.
+      constexpr int32_t kNumStreams{4};
+      auto tempDirectory = TempDirectoryPath::create();
+      SpillState state(
+          [&]() -> const std::string& { return tempDirectory->getPath(); },
+          updateSpilledBytesCb_,
+          "encode_string_prefix_boundaries",
+          sortingKeys,
+          kGB,
+          1 << 20,
+          compressionKind_,
+          std::nullopt,
+          pool(),
+          &spillStats_,
+          "");
+      const SpillPartitionId partitionId{0};
+      state.setPartitionSpilled(partitionId);
+      for (int32_t streamIdx{0}; streamIdx < kNumStreams; ++streamIdx) {
+        std::vector<vector_size_t> streamIndices;
+        for (vector_size_t i{streamIdx}; i < batch->size(); i += kNumStreams) {
+          streamIndices.push_back(order[i]);
+        }
+        auto streamBatch = BaseVector::create<RowVector>(
+            batch->type(),
+            static_cast<vector_size_t>(streamIndices.size()),
+            pool());
+        for (vector_size_t i{0}; i < streamBatch->size(); ++i) {
+          streamBatch->copy(batch.get(), i, streamIndices[i], 1);
+        }
+        state.appendToPartition(partitionId, streamBatch);
+        state.finishFile(partitionId);
+      }
+
+      auto spillPartition =
+          SpillPartition(partitionId, state.finish(partitionId));
+      auto spillConfig = common::SpillConfig();
+      spillConfig.readBufferSize = 1 << 20;
+      spillConfig.writeBufferSize = 1 << 20;
+      spillConfig.updateAndCheckSpillLimitCb = [](int64_t) {};
+      auto merger =
+          spillPartition.createOrderedReader(spillConfig, pool(), &spillStats_);
+
+      for (vector_size_t expectedIdx{0}; expectedIdx < batch->size();
+           ++expectedIdx) {
+        auto* stream = merger->next();
+        ASSERT_NE(stream, nullptr);
+        for (const auto& [column, compareFlags] : sortingKeys) {
+          ASSERT_EQ(
+              stream->current()->childAt(column)->compare(
+                  batch->childAt(column).get(),
+                  stream->currentIndex(),
+                  order[expectedIdx],
+                  compareFlags),
+              0);
+        }
+        stream->pop();
+      }
+      ASSERT_EQ(merger->next(), nullptr);
+    }
+  }
+}
+
+TEST_P(SpillTest, mergeStreamMixedCompareFlagsAndUnknownGuard) {
+  // Combines all 4 distinct CompareFlags (ASC/DESC x NULLS FIRST/LAST) inside
+  // one 4-column sort tuple, plus verifies TypeKind::UNKNOWN key guard.
+  const CompareFlags ascNullsFirst{
+      true,
+      true,
+      false,
+      CompareFlags::NullHandlingMode::kNullAsValue,
+  };
+  const CompareFlags descNullsFirst{
+      true,
+      false,
+      false,
+      CompareFlags::NullHandlingMode::kNullAsValue,
+  };
+  const CompareFlags ascNullsLast{
+      false,
+      true,
+      false,
+      CompareFlags::NullHandlingMode::kNullAsValue,
+  };
+  const CompareFlags descNullsLast{
+      false,
+      false,
+      false,
+      CompareFlags::NullHandlingMode::kNullAsValue,
+  };
+
+  std::vector<std::optional<std::string>> c0;
+  std::vector<std::optional<std::string>> c1;
+  std::vector<std::optional<int64_t>> c2;
+  std::vector<std::optional<int8_t>> c3;
+  // Exhaustive cartesian product of nulls, empty, embedded NUL, and 0xFF so
+  // ties cascade through every mixed-flag column.
+  const std::vector<std::optional<std::string>> strChoices{
+      std::nullopt,
+      "",
+      std::string("\0", 1),
+      std::string("\xFF", 1),
+  };
+  const std::vector<std::optional<int64_t>> i64Choices{
+      std::nullopt,
+      -10,
+      10,
+  };
+  const std::vector<std::optional<int8_t>> i8Choices{
+      std::nullopt,
+      int8_t{-128},
+      int8_t{127},
+  };
+  for (const auto& v0 : strChoices) {
+    for (const auto& v1 : strChoices) {
+      for (const auto& v2 : i64Choices) {
+        for (const auto& v3 : i8Choices) {
+          c0.push_back(v0);
+          c1.push_back(v1);
+          c2.push_back(v2);
+          c3.push_back(v3);
+        }
+      }
+    }
+  }
+
+  auto unknownCol = BaseVector::createNullConstant(
+      UNKNOWN(), static_cast<vector_size_t>(c0.size()), pool());
+  auto batch = makeRowVector({
+      makeNullableFlatVector<std::string>(c0),
+      makeNullableFlatVector<std::string>(c1),
+      makeNullableFlatVector<int64_t>(c2),
+      makeNullableFlatVector<int8_t>(c3),
+      unknownCol,
+  });
+
+  // Test both: (A) 4 mixed-flag scalar keys + trailing UNKNOWN key, and (B)
+  // leading UNKNOWN key followed by mixed-flag scalar keys.
+  const std::vector<std::vector<SpillSortKey>> layouts{
+      {
+          {0, ascNullsFirst},
+          {1, descNullsFirst},
+          {2, ascNullsLast},
+          {3, descNullsLast},
+          {4, ascNullsFirst},
+      },
+      {
+          {4, descNullsLast},
+          {0, descNullsLast},
+          {1, ascNullsLast},
+          {2, descNullsFirst},
+          {3, ascNullsFirst},
+      },
+  };
+
+  for (const auto& keys : layouts) {
+    std::vector<vector_size_t> order(batch->size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](auto lhs, auto rhs) {
+      for (const auto& [column, compareFlags] : keys) {
+        const auto result =
+            batch->childAt(column)
+                ->compare(batch->childAt(column).get(), lhs, rhs, compareFlags)
+                .value();
+        if (result != 0) {
+          return result < 0;
+        }
+      }
+      return false;
+    });
+
+    constexpr int32_t kNumStreams{4};
+    std::vector<std::unique_ptr<SpillMergeStream>> streams;
+    for (int32_t s{0}; s < kNumStreams; ++s) {
+      std::vector<vector_size_t> indices;
+      for (vector_size_t i{s}; i < batch->size(); i += kNumStreams) {
+        indices.push_back(order[i]);
+      }
+      auto subBatch = BaseVector::create<RowVector>(
+          batch->type(), static_cast<vector_size_t>(indices.size()), pool());
+      for (vector_size_t r{0}; r < subBatch->size(); ++r) {
+        subBatch->copy(batch.get(), r, indices[r], 1);
+      }
+      streams.push_back(
+          std::make_unique<exec::test::TestingSpillMergeStream>(
+              static_cast<uint32_t>(s), keys, subBatch));
+    }
+
+    TreeOfLosers<SpillMergeStream> merger(std::move(streams));
+    for (vector_size_t expectedIdx{0}; expectedIdx < batch->size();
+         ++expectedIdx) {
+      auto* stream = merger.next();
+      ASSERT_NE(stream, nullptr);
+      for (const auto& [column, compareFlags] : keys) {
+        ASSERT_EQ(
+            stream->current()
+                ->childAt(column)
+                ->compare(
+                    batch->childAt(column).get(),
+                    stream->currentIndex(),
+                    order[expectedIdx],
+                    compareFlags)
+                .value(),
+            0);
+      }
+      stream->pop();
+    }
+    ASSERT_EQ(merger.next(), nullptr);
+  }
+}
+
+TEST_P(SpillTest, mergeStreamFixedWidthNullAtPrefixBoundary) {
+  // Exercises nullable BIGINT (1B null, 1 + 8 = 9B non-null) followed by
+  // TINYINT across the 64-byte boundary:
+  //   - 53 'p's -> offset 55 (55 + 9 == 64: non-NULL BIGINT fits, NULL packs
+  //   TINYINT)
+  //   - 54 'p's -> offset 56 (56 + 9 == 65 > 64: non-NULL BIGINT writes marker
+  //   and stops; NULL packs TINYINT)
+  //   - 55 'p's -> offset 57 (57 + 9 == 66 > 64)
+  //   - 60 'p's -> offset 62 (62 + 1 == 63: NULL BIGINT fits, non-NULL TINYINT
+  //   stops after marker)
+  //   - 61 'p's -> offset 63 (63 + 1 == 64: NULL BIGINT fits at last byte,
+  //   TINYINT stops)
+  //   - 62 'p's -> offset 64 (0 bytes left: both NULL and non-NULL BIGINT stop)
+  std::vector<std::optional<std::string>> c0;
+  std::vector<std::optional<int64_t>> c1;
+  std::vector<std::optional<int8_t>> c2;
+  for (size_t strLen :
+       {size_t{53},
+        size_t{54},
+        size_t{55},
+        size_t{60},
+        size_t{61},
+        size_t{62}}) {
+    const std::string prefix(strLen, 'p');
+    for (const auto& bigVal : {
+             std::optional<int64_t>{std::nullopt},
+             std::optional<int64_t>{-7},
+             std::optional<int64_t>{0},
+             std::optional<int64_t>{7},
+         }) {
+      for (const auto& tinyVal : {
+               std::optional<int8_t>{std::nullopt},
+               std::optional<int8_t>{int8_t{-1}},
+               std::optional<int8_t>{int8_t{1}},
+           }) {
+        c0.emplace_back(prefix);
+        c1.push_back(bigVal);
+        c2.push_back(tinyVal);
+      }
+    }
+  }
+  auto batch = makeRowVector({
+      makeNullableFlatVector<std::string>(c0),
+      makeNullableFlatVector<int64_t>(c1),
+      makeNullableFlatVector<int8_t>(c2),
+  });
+
+  for (bool ascending : {true, false}) {
+    for (bool nullsFirst : {true, false}) {
+      const CompareFlags flags{
+          nullsFirst,
+          ascending,
+          false,
+          CompareFlags::NullHandlingMode::kNullAsValue,
+      };
+      const std::vector<SpillSortKey> keys = {
+          {0, flags},
+          {1, flags},
+          {2, flags},
+      };
+
+      std::vector<vector_size_t> order(batch->size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](auto lhs, auto rhs) {
+        for (const auto& [column, compareFlags] : keys) {
+          const auto result =
+              batch->childAt(column)
+                  ->compare(
+                      batch->childAt(column).get(), lhs, rhs, compareFlags)
+                  .value();
+          if (result != 0) {
+            return result < 0;
+          }
+        }
+        return false;
+      });
+
+      constexpr int32_t kNumStreams{4};
+      std::vector<std::unique_ptr<SpillMergeStream>> streams;
+      for (int32_t s{0}; s < kNumStreams; ++s) {
+        std::vector<vector_size_t> indices;
+        for (vector_size_t i{s}; i < batch->size(); i += kNumStreams) {
+          indices.push_back(order[i]);
+        }
+        auto subBatch = BaseVector::create<RowVector>(
+            batch->type(), static_cast<vector_size_t>(indices.size()), pool());
+        for (size_t r{0}; r < indices.size(); ++r) {
+          subBatch->copy(
+              batch.get(), static_cast<vector_size_t>(r), indices[r], 1);
+        }
+        streams.push_back(
+            std::make_unique<exec::test::TestingSpillMergeStream>(
+                static_cast<uint32_t>(s), keys, std::move(subBatch)));
+      }
+
+      TreeOfLosers<SpillMergeStream> merger(std::move(streams));
+      for (vector_size_t expectedIdx{0}; expectedIdx < batch->size();
+           ++expectedIdx) {
+        auto* stream = merger.next();
+        ASSERT_NE(stream, nullptr);
+        for (const auto& [column, compareFlags] : keys) {
+          ASSERT_EQ(
+              stream->current()
+                  ->childAt(column)
+                  ->compare(
+                      batch->childAt(column).get(),
+                      stream->currentIndex(),
+                      order[expectedIdx],
+                      compareFlags)
+                  .value(),
+              0);
+        }
+        stream->pop();
+      }
+      ASSERT_EQ(merger.next(), nullptr);
+    }
+  }
 }
 
 VELOX_INSTANTIATE_TEST_SUITE_P(

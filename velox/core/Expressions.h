@@ -656,6 +656,7 @@ class CastTypedExpr : public ITypedExpr {
 using CastTypedExprPtr = std::shared_ptr<const CastTypedExpr>;
 
 /// NULLIF(a, b) expression. Returns NULL if a equals b, otherwise returns a.
+/// Evaluates b only on rows where a is not NULL.
 ///
 /// The comparison uses the common supertype of a and b, but the return type is
 /// a's original type. The common type is stored as metadata and used internally

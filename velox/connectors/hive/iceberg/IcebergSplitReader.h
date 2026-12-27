@@ -94,7 +94,7 @@ class IcebergSplitReader : public connector::FileSplitReader {
   // to the table handle's full-schema field IDs when available, otherwise a
   // negative sentinel id that matches no physical field. Returns empty when no
   // Iceberg handles and no full-schema field IDs are available.
-  std::vector<dwio::common::ParquetFieldId> buildFieldIds() const;
+  std::vector<dwio::common::FieldId> buildFieldIds() const;
 
   /// Adapts the data file schema to match the table schema expected by the
   /// query.

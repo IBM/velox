@@ -402,6 +402,130 @@ TEST_F(VariableLengthColumnReaderTest, mapSkipAndRead) {
       *input, *readers.rowReader, 13, [](auto i) { return i >= 50; });
 }
 
+TEST_F(VariableLengthColumnReaderTest, listAndMapSkipNullRows) {
+  // Lists and maps with null rows. The filter on c2 makes their readers skip
+  // 99, 3'899, 99 and 749 rows, so later skips both reallocate and reuse the
+  // buffer of the skipped nulls.
+  constexpr vector_size_t kNumRows{5'000};
+  const auto listSize = [](auto row) { return 1 + row % 4; };
+  const auto mapSize = [](auto row) { return 1 + row % 3; };
+  auto input = makeRowVector({
+      makeArrayVector<int64_t>(
+          kNumRows, listSize, [](auto j) { return j; }, nullEvery(3)),
+      makeMapVector<int64_t, int64_t>(
+          kNumRows,
+          mapSize,
+          [](auto j) { return j; },
+          [](auto j) { return j * 10; },
+          nullEvery(4)),
+      makeFlatIdentityVector<int64_t>(kNumRows),
+  });
+  const std::vector<int64_t> selectedRows{0, 100, 4'000, 4'150, 4'999};
+  const auto makeScanSpec = [&]() {
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    scanSpec->childByName("c2")->setFilter(
+        common::createBigintValues(selectedRows, /*nullAllowed=*/false));
+    return scanSpec;
+  };
+
+  {
+    // Skips move the element readers past the elements of the skipped rows.
+    auto readers = makeReaders(input, makeScanSpec());
+    validateWithFilter(*input, *readers.rowReader, 100, [&](auto i) {
+      return std::find(selectedRows.begin(), selectedRows.end(), i) !=
+          selectedRows.end();
+    });
+  }
+
+  {
+    // Size extraction makes no element readers, so skips only count the rows.
+    auto scanSpec = makeScanSpec();
+    for (const auto* name : {"c0", "c1"}) {
+      scanSpec->childByName(name)->setExtractionType(
+          common::ScanSpec::ExtractionType::kSize);
+    }
+    auto readers = makeReaders(input, scanSpec);
+    std::vector<std::optional<int64_t>> listSizes;
+    std::vector<std::optional<int64_t>> mapSizes;
+    auto result = BaseVector::create(input->type(), 0, pool());
+    while (readers.rowReader->next(100, result) > 0) {
+      const auto* row = result->as<RowVector>();
+      for (auto [column, sizes] :
+           {std::pair{0, &listSizes}, std::pair{1, &mapSizes}}) {
+        const auto* flat =
+            row->childAt(column)->loadedVector()->as<FlatVector<int64_t>>();
+        ASSERT_NE(flat, nullptr);
+        for (vector_size_t i = 0; i < row->size(); ++i) {
+          sizes->push_back(
+              flat->isNullAt(i) ? std::nullopt
+                                : std::optional{flat->valueAt(i)});
+        }
+      }
+    }
+    std::vector<std::optional<int64_t>> expectedListSizes;
+    std::vector<std::optional<int64_t>> expectedMapSizes;
+    for (const auto row : selectedRows) {
+      expectedListSizes.push_back(
+          row % 3 == 0 ? std::nullopt : std::optional<int64_t>{listSize(row)});
+      expectedMapSizes.push_back(
+          row % 4 == 0 ? std::nullopt : std::optional<int64_t>{mapSize(row)});
+    }
+    EXPECT_EQ(listSizes, expectedListSizes);
+    EXPECT_EQ(mapSizes, expectedMapSizes);
+  }
+
+  // Returns the elements of 'row' of an array or map, or null for a null row.
+  const auto rowElements = [](const auto& vector,
+                              const FlatVector<int64_t>& elements,
+                              vector_size_t row) {
+    std::optional<std::vector<int64_t>> values;
+    if (!vector.isNullAt(row)) {
+      values.emplace();
+      for (vector_size_t i = 0; i < vector.sizeAt(row); ++i) {
+        values->push_back(elements.valueAt(vector.offsetAt(row) + i));
+      }
+    }
+    return values;
+  };
+  const auto* inputMap = input->childAt(1)->as<MapVector>();
+  for (const auto& [extractionType, name] :
+       {std::pair{common::ScanSpec::ExtractionType::kKeys, "kKeys"},
+        std::pair{common::ScanSpec::ExtractionType::kValues, "kValues"}}) {
+    // Key or value extraction makes one element reader, which skips move.
+    SCOPED_TRACE(name);
+    const auto& inputElements =
+        *(extractionType == common::ScanSpec::ExtractionType::kKeys
+              ? inputMap->mapKeys()
+              : inputMap->mapValues())
+             ->asFlatVector<int64_t>();
+    std::vector<std::optional<std::vector<int64_t>>> expected;
+    expected.reserve(selectedRows.size());
+    for (const auto row : selectedRows) {
+      expected.push_back(rowElements(
+          *inputMap, inputElements, static_cast<vector_size_t>(row)));
+    }
+
+    auto scanSpec = makeScanSpec();
+    scanSpec->childByName("c1")->setExtractionType(extractionType);
+    auto readers = makeReaders(input, scanSpec);
+    std::vector<std::optional<std::vector<int64_t>>> actual;
+    auto result = BaseVector::create(input->type(), 0, pool());
+    while (readers.rowReader->next(100, result) > 0) {
+      const auto* row = result->as<RowVector>();
+      const auto* array = row->childAt(1)->loadedVector()->as<ArrayVector>();
+      ASSERT_NE(array, nullptr);
+      const auto* elements =
+          array->elements()->loadedVector()->asFlatVector<int64_t>();
+      ASSERT_NE(elements, nullptr);
+      for (vector_size_t i = 0; i < row->size(); ++i) {
+        actual.push_back(rowElements(*array, *elements, i));
+      }
+    }
+    EXPECT_EQ(actual, expected);
+  }
+}
+
 TEST_F(VariableLengthColumnReaderTest, mapSmallBatches) {
   // 50 rows read with batch size 3.
   auto input = makeRowVector({
@@ -689,6 +813,43 @@ TEST_F(VariableLengthColumnReaderTest, deduplicatedMapAllNonNullWithIsNull) {
   auto readers = makeReaders(input, file, scanSpec);
   // IS NULL matches nothing (all rows non-null): output is empty, no crash.
   validateWithFilter(*input, *readers.rowReader, 4, [](auto) { return false; });
+}
+
+// Deduplicated arrays and maps with null rows, in runs of equal rows. The
+// filter on c2 makes their readers skip 99, 3'899, 99 and 749 rows, so later
+// skips both reallocate and reuse the buffer of the skipped nulls.
+TEST_F(VariableLengthColumnReaderTest, deduplicatedSkipNullRows) {
+  constexpr int64_t kNumRows{5'000};
+  std::vector<NullableArray<int64_t>> arrays;
+  std::vector<NullableMap<int64_t>> maps;
+  for (int64_t row{0}; row < kNumRows; ++row) {
+    const auto run = row / 4;
+    arrays.push_back(
+        row % 3 == 0 ? std::nullopt
+                     : makeNullableArray<int64_t>({run, run + 1}));
+    maps.push_back(
+        row % 4 == 1 ? std::nullopt
+                     : makeNullableMap<int64_t>({{0, run}, {1, run + 1}}));
+  }
+  auto input = makeRowVector({
+      makeNullableArrayVector<int64_t>(arrays),
+      makeNullableMapVector<int64_t, int64_t>(maps),
+      makeFlatIdentityVector<int64_t>(kNumRows),
+  });
+  auto file = test::createNimbleFile(
+      *rootPool(),
+      input,
+      {.dictionaryArrayColumns = {"c0"}, .deduplicatedMapColumns = {"c1"}});
+  const std::vector<int64_t> selectedRows{0, 100, 4'000, 4'150, 4'999};
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c2")->setFilter(
+      common::createBigintValues(selectedRows, /*nullAllowed=*/false));
+  auto readers = makeReaders(input, file, scanSpec);
+  validateWithFilter(*input, *readers.rowReader, 100, [&](auto i) {
+    return std::find(selectedRows.begin(), selectedRows.end(), i) !=
+        selectedRows.end();
+  });
 }
 
 TEST_F(VariableLengthColumnReaderTest, deduplicatedArrayReuseAfterFullLoad) {

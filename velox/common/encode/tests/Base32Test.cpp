@@ -31,6 +31,14 @@ TEST(Base32Test, encode) {
   EXPECT_EQ(Base32::encode("foobar"), "MZXW6YTBOI======");
 }
 
+TEST(Base32Test, calculateEncodedSize) {
+  EXPECT_EQ(Base32::calculateEncodedSize(0), 0);
+  EXPECT_EQ(Base32::calculateEncodedSize(1), 8);
+  EXPECT_EQ(Base32::calculateEncodedSize(5), 8);
+  EXPECT_EQ(Base32::calculateEncodedSize(6), 16);
+  EXPECT_EQ(Base32::calculateEncodedSize(16), 32);
+}
+
 TEST(Base32Test, roundTrip) {
   // Encodes 'value', decodes the result, and verifies it matches the original.
   auto verify = [](std::string_view value) {

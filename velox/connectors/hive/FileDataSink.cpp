@@ -196,10 +196,7 @@ void FileDataSink::write(size_t index, RowVectorPtr input) {
   writerInfo_[index]->numWrittenRows += dataInput->size();
   writerInfo_[index]->currentFileWrittenRows += dataInput->size();
 
-  // File rotation is not supported for bucketed tables (require one file per
-  // bucket with predictable name) or sorted writes (SortingWriter not
-  // recreated).
-  if (maxTargetFileBytes_ == 0 || isBucketed() || sortWrite()) {
+  if (maxTargetFileBytes_ == 0 || !canRotate()) {
     return;
   }
 
@@ -207,6 +204,10 @@ void FileDataSink::write(size_t index, RowVectorPtr input) {
   if (currentFileBytes >= maxTargetFileBytes_) {
     rotateWriter(index);
   }
+}
+
+bool FileDataSink::canRotate() const {
+  return !isBucketed() && !sortWrite();
 }
 
 uint64_t FileDataSink::getCurrentFileBytes(size_t writerIndex) const {

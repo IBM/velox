@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
 
 namespace facebook::velox::connector::paimon::aggregate {
@@ -27,14 +28,6 @@ TEST(AggregatorErrorsTest, failRetract) {
       failRetract("listagg", "tags"),
       "Paimon aggregate function listagg cannot retract a row unless "
       "'fields.tags.ignore-retract' is true");
-}
-
-TEST(AggregatorErrorsTest, checkType) {
-  checkType(/*supported=*/true, "sum", "price", BIGINT());
-  VELOX_ASSERT_USER_THROW(
-      checkType(/*supported=*/false, "sum", "price", ARRAY(BIGINT())),
-      "Paimon aggregate function sum does not support the type of column "
-      "price: ARRAY<BIGINT>");
 }
 
 } // namespace

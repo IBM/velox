@@ -42,6 +42,10 @@ General Aggregate Functions
 
     Like ``approx_percentile(x, percentages)`` with an explicit ``accuracy``.
 
+.. spark:function:: array_agg(x) -> array<[same as x]>
+
+    This is an alias for :spark:func:`collect_list`.
+
 .. spark:function:: avg(x) -> double|decimal
 
     Returns the average (arithmetic mean) of all non-null input values.
@@ -180,6 +184,10 @@ General Aggregate Functions
     Returns the first non-null value of ``x``. Supports the same types as
     :spark:func:`first`.
 
+.. spark:function:: first_value(x) -> x
+
+    This is an alias for :spark:func:`first`.
+
 .. spark:function:: kurtosis(x) -> double
 
     Returns the Pearson's kurtosis of all input values. When the count of `x` is not empty,
@@ -197,6 +205,10 @@ General Aggregate Functions
 
     Returns the last non-null value of ``x``. Supports the same types as
     :spark:func:`last`.
+
+.. spark:function:: last_value(x) -> x
+
+    This is an alias for :spark:func:`last`.
 
 .. spark:function:: max(x) -> [same as x]
 
@@ -229,6 +241,10 @@ General Aggregate Functions
         ) AS t(x, y);
 
     Returns c
+
+.. spark:function:: mean(x) -> double|decimal
+
+    This is an alias for :spark:func:`avg`.
 
 .. spark:function:: min(x) -> [same as x]
 
@@ -280,15 +296,26 @@ General Aggregate Functions
 
     Returns 10
 
+.. spark:function:: percentile_approx(x, percentage) -> [same as x]
+
+    This is an alias for :spark:func:`approx_percentile`, with the same
+    signatures.
+
 .. spark:function:: regr_replacement(x) -> double
 
     Returns the `m2` (the sum of the second central moment) of input values.
+    This matches Spark 4.3 and later; Spark 4.2 and earlier can return NaN for values with large
+    magnitude, such as 1.5E154, depending on how the input rows are split across partial aggregations.
 
 .. spark:function:: skewness(x) -> double
 
     Returns the skewness of all input values. When the count of `x` is greater than or equal to 1,
     a non-null output will be generated. When the value of `m2` in the accumulator is 0, a null
     output will be generated.
+
+.. spark:function:: std(x) -> double
+
+    This is an alias for :spark:func:`stddev`.
 
 .. spark:function:: stddev(x) -> double
 

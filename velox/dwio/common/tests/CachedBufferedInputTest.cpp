@@ -431,6 +431,34 @@ TEST_F(CachedBufferedInputTest, reset) {
   EXPECT_EQ(stats.numEntries, 4);
 }
 
+TEST_F(CachedBufferedInputTest, nextFetchSize) {
+  const std::string content(1 << 20, 'a');
+  io::ReaderOptions readerOptions(pool_.get());
+  readerOptions.setDataIoStats(dataIoStats_);
+  readerOptions.setMetadataIoStats(metadataIoStats_);
+  auto& ids = fileIds();
+  CachedBufferedInput input(
+      std::make_shared<InMemoryReadFile>(content),
+      MetricsLog::voidLog(),
+      StringIdLease(ids, "nextFetchSizeFile"),
+      cache_.get(),
+      tracker_,
+      StringIdLease(ids, "nextFetchSizeGroup"),
+      dataIoStats_,
+      nullptr,
+      executor_.get(),
+      readerOptions,
+      FileIoContext{.pool = &readerOptions.memoryPool()});
+  EXPECT_EQ(input.nextFetchSize(), 0);
+
+  auto stream1 = input.enqueue({0, 10'000}, nullptr);
+  auto stream2 = input.enqueue({100'000, 20'000}, nullptr);
+  EXPECT_EQ(input.nextFetchSize(), 30'000);
+
+  input.load(LogType::TEST);
+  EXPECT_EQ(input.nextFetchSize(), 0);
+}
+
 TEST_F(CachedBufferedInputTest, duplicateRegionsShareCoalescedRead) {
   testDuplicateRegionsShareCoalescedRead(false);
 }

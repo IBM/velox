@@ -35,6 +35,7 @@ velox_add_library(
   ConcurrentRuntimeStatWriter.cpp
   Counters.cpp
   Fs.cpp
+  IdentityProjection.cpp
   PeriodicStatsReporter.cpp
   RandomUtil.cpp
   RuntimeMetrics.cpp

@@ -120,7 +120,7 @@ std::string toFullFunctionName(
     const std::string& prefix) {
   // Special forms are registered without a prefix.
   static const std::unordered_set<std::string> specialForms{
-      "cast", "and", "coalesce", "if", "or", "switch", "try"};
+      "cast", "and", "case", "coalesce", "if", "or", "switch", "try"};
   if (specialForms.count(functionName)) {
     return functionName;
   }

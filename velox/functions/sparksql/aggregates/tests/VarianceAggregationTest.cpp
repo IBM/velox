@@ -99,6 +99,10 @@ TEST_F(VarianceAggregationTest, stddevSamp) {
   testVarianceAggregate("stddev_samp");
 }
 
+TEST_F(VarianceAggregationTest, alias) {
+  testVarianceAggregate("std");
+}
+
 TEST_F(VarianceAggregationTest, variance) {
   testVarianceAggregate("variance");
 }

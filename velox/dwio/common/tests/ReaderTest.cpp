@@ -536,5 +536,97 @@ TEST_F(ReaderTest, projectColumnsWithSelectionEmptyInput) {
   EXPECT_EQ(result.selectedRows, nullptr);
 }
 
+TEST_F(ReaderTest, renameColumnsByFieldId) {
+  // Node IDs in preorder: 0 is the root, 1 to 5 are a, b, s, s.x and s.y, 6 to
+  // 8 are l, its element and the element's p, and 9 to 12 are m, its key, its
+  // value and the value's q.
+  const auto fileType = TypeWithId::create(ROW({
+      {"a", INTEGER()},
+      {"b", BIGINT()},
+      {"s", ROW({"x", "y"}, BIGINT())},
+      {"l", ARRAY(ROW("p", BIGINT()))},
+      {"m", MAP(BIGINT(), ROW("q", BIGINT()))},
+  }));
+  const std::vector<std::optional<int32_t>> fileFieldIds{
+      std::nullopt, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112};
+  // The table widened a to BIGINT, dropped b, swapped the fields of s, added c
+  // and renamed the other columns.
+  const auto tableType = ROW({
+      {"s2", ROW({"y2", "x2"}, BIGINT())},
+      {"a2", BIGINT()},
+      {"l2", ARRAY(ROW("p2", BIGINT()))},
+      {"m2", MAP(BIGINT(), ROW("q2", BIGINT()))},
+      {"c", BIGINT()},
+  });
+  const std::vector<FieldId> tableFieldIds{
+      {103, {{105, {}}, {104, {}}}},
+      {101, {}},
+      {106, {{107, {{108, {}}}}}},
+      {109, {{110, {}}, {111, {{112, {}}}}}},
+      {200, {}},
+  };
+
+  // Keeps the file order and the file types, and names b by its node ID.
+  const auto expected = ROW({
+      {"a2", INTEGER()},
+      {"$unmatched_2", BIGINT()},
+      {"s2", ROW({"x2", "y2"}, BIGINT())},
+      {"l2", ARRAY(ROW("p2", BIGINT()))},
+      {"m2", MAP(BIGINT(), ROW("q2", BIGINT()))},
+  });
+  EXPECT_EQ(
+      Reader::renameColumnsByFieldId(
+          *fileType,
+          [&](uint32_t nodeId) { return fileFieldIds[nodeId]; },
+          tableType,
+          tableFieldIds,
+          /*requireFieldIds=*/false,
+          "test.file")
+          ->toString(),
+      expected->toString());
+}
+
+TEST_F(ReaderTest, renameColumnsByFieldIdRequireFieldIds) {
+  // Node IDs in preorder: 0 is the root, 1 is a, 2 to 4 are s, s.x and s.y,
+  // and 5 and 6 are l and its element.
+  const auto fileType = TypeWithId::create(ROW({
+      {"a", BIGINT()},
+      {"s", ROW({"x", "y"}, BIGINT())},
+      {"l", ARRAY(BIGINT())},
+  }));
+  // The element of l has no field ID, which an array element does not need.
+  std::vector<std::optional<int32_t>> fileFieldIds{
+      std::nullopt, 101, 102, 103, 104, 105, std::nullopt};
+  const auto tableType = ROW({
+      {"a2", BIGINT()},
+      {"s2", ROW({"x2", "y2"}, BIGINT())},
+      {"l2", ARRAY(BIGINT())},
+  });
+  const std::vector<FieldId> tableFieldIds{
+      {101, {}}, {102, {{103, {}}, {104, {}}}}, {105, {{106, {}}}}};
+  const auto renameColumns = [&](const std::vector<FieldId>& fieldIds) {
+    return Reader::renameColumnsByFieldId(
+        *fileType,
+        [&](uint32_t nodeId) { return fileFieldIds[nodeId]; },
+        tableType,
+        fieldIds,
+        /*requireFieldIds=*/true,
+        "test.file");
+  };
+
+  EXPECT_EQ(renameColumns(tableFieldIds)->toString(), tableType->toString());
+  // s2 has a field ID for x2 only.
+  VELOX_ASSERT_USER_THROW(
+      renameColumns({{101, {}}, {102, {{103, {}}}}, {105, {{106, {}}}}}),
+      "Field-ID column mapping must have a field ID per field of each table "
+      "ROW: test.file");
+  // s.y has no field ID.
+  fileFieldIds[4] = std::nullopt;
+  VELOX_ASSERT_USER_THROW(
+      renameColumns(tableFieldIds),
+      "File column must have a field ID in field-ID column mapping mode: y in "
+      "test.file");
+}
+
 } // namespace
 } // namespace facebook::velox::dwio::common

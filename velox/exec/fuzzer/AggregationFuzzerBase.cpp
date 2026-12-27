@@ -552,7 +552,8 @@ velox::fuzzer::ResultOrError AggregationFuzzerBase::execute(
     std::shared_ptr<TempDirectoryPath> spillDirectory;
     AssertQueryBuilder builder(plan);
 
-    builder.configs(queryConfigs_);
+    builder.configs(randomPrefixSortConfigs(rng_, /*logConfigs=*/true))
+        .configs(queryConfigs_);
 
     int32_t spillPct{0};
     if (injectSpill) {

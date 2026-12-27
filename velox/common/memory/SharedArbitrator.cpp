@@ -37,46 +37,44 @@ namespace {
 template <typename T>
 T getConfig(
     const std::unordered_map<std::string, std::string>& configs,
-    const std::string_view& key,
+    std::string_view key,
     const T& defaultValue) {
-  if (configs.count(std::string(key)) > 0) {
-    try {
-      return folly::to<T>(configs.at(std::string(key)));
-    } catch (const std::exception& e) {
-      VELOX_USER_FAIL(
-          "Failed while parsing SharedArbitrator configs: {}", e.what());
-    }
-  }
-  return defaultValue;
+  const config::ConfigBase wrappedConfig{std::unordered_map(configs)};
+  return wrappedConfig.get<T>(std::string(key), defaultValue);
 }
+
+uint64_t getCapacityConfig(
+    const std::unordered_map<std::string, std::string>& configs,
+    std::string_view key,
+    std::string_view defaultValue) {
+  const config::ConfigBase wrappedConfig{std::unordered_map(configs)};
+  if (auto capacity = wrappedConfig.get<uint64_t>(
+          std::string(key), config::toCapacityBytes)) {
+    return *capacity;
+  }
+  return config::tryToCapacity(
+             std::string(defaultValue), config::CapacityUnit::BYTE)
+      .value();
+}
+
 } // namespace
 
 int64_t SharedArbitrator::ExtraConfig::reservedCapacity(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs, kReservedCapacity, std::string(kDefaultReservedCapacity)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs, kReservedCapacity, kDefaultReservedCapacity);
 }
 
 uint64_t SharedArbitrator::ExtraConfig::memoryPoolInitialCapacity(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs,
-          kMemoryPoolInitialCapacity,
-          std::string(kDefaultMemoryPoolInitialCapacity)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs, kMemoryPoolInitialCapacity, kDefaultMemoryPoolInitialCapacity);
 }
 
 uint64_t SharedArbitrator::ExtraConfig::memoryPoolReservedCapacity(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs,
-          kMemoryPoolReservedCapacity,
-          std::string(kDefaultMemoryPoolReservedCapacity)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs, kMemoryPoolReservedCapacity, kDefaultMemoryPoolReservedCapacity);
 }
 
 uint64_t SharedArbitrator::ExtraConfig::maxMemoryArbitrationTimeNs(
@@ -92,12 +90,8 @@ uint64_t SharedArbitrator::ExtraConfig::maxMemoryArbitrationTimeNs(
 
 uint64_t SharedArbitrator::ExtraConfig::memoryPoolMinFreeCapacity(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs,
-          kMemoryPoolMinFreeCapacity,
-          std::string(kDefaultMemoryPoolMinFreeCapacity)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs, kMemoryPoolMinFreeCapacity, kDefaultMemoryPoolMinFreeCapacity);
 }
 
 double SharedArbitrator::ExtraConfig::memoryPoolMinFreeCapacityPct(
@@ -110,12 +104,8 @@ double SharedArbitrator::ExtraConfig::memoryPoolMinFreeCapacityPct(
 
 uint64_t SharedArbitrator::ExtraConfig::memoryPoolMinReclaimBytes(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs,
-          kMemoryPoolMinReclaimBytes,
-          std::string(kDefaultMemoryPoolMinReclaimBytes)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs, kMemoryPoolMinReclaimBytes, kDefaultMemoryPoolMinReclaimBytes);
 }
 
 double SharedArbitrator::ExtraConfig::memoryPoolMinReclaimPct(
@@ -126,22 +116,18 @@ double SharedArbitrator::ExtraConfig::memoryPoolMinReclaimPct(
 
 uint64_t SharedArbitrator::ExtraConfig::memoryPoolSpillCapacityLimit(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs,
-          kMemoryPoolSpillCapacityLimit,
-          std::string(kDefaultMemoryPoolSpillCapacityLimit)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs,
+      kMemoryPoolSpillCapacityLimit,
+      kDefaultMemoryPoolSpillCapacityLimit);
 }
 
 uint64_t SharedArbitrator::ExtraConfig::memoryPoolAbortCapacityLimit(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs,
-          kMemoryPoolAbortCapacityLimit,
-          std::string(kDefaultMemoryPoolAbortCapacityLimit)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs,
+      kMemoryPoolAbortCapacityLimit,
+      kDefaultMemoryPoolAbortCapacityLimit);
 }
 
 bool SharedArbitrator::ExtraConfig::globalArbitrationEnabled(
@@ -157,12 +143,10 @@ bool SharedArbitrator::ExtraConfig::checkUsageLeak(
 
 uint64_t SharedArbitrator::ExtraConfig::fastExponentialGrowthCapacityLimitBytes(
     const std::unordered_map<std::string, std::string>& configs) {
-  return config::toCapacity(
-      getConfig<std::string>(
-          configs,
-          kFastExponentialGrowthCapacityLimit,
-          std::string(kDefaultFastExponentialGrowthCapacityLimit)),
-      config::CapacityUnit::BYTE);
+  return getCapacityConfig(
+      configs,
+      kFastExponentialGrowthCapacityLimit,
+      kDefaultFastExponentialGrowthCapacityLimit);
 }
 
 double SharedArbitrator::ExtraConfig::slowCapacityGrowPct(

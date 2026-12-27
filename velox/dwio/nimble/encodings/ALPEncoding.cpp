@@ -24,11 +24,14 @@
 #include <vector>
 
 #include "velox/common/base/BitUtil.h"
+#include "velox/dwio/nimble/encodings/AlpParameterCache.h"
 #include "velox/dwio/nimble/encodings/selection/NestedAlpSizeEstimation.h"
 
 namespace facebook::nimble {
 
 namespace {
+
+using detail::alp::SelectedParameters;
 
 // Describes how a sample encodes under one (exponent, factor) pair.
 struct EncodedSampleStats {
@@ -40,14 +43,45 @@ struct EncodedSampleStats {
   uint64_t maxZigZag{0};
 };
 
+// Estimates the encoded bits of 'numValues' values from their stats under one
+// pair. Each value costs the bit width of the integer range, and each
+// exception costs 'exceptionBits'.
+uint64_t estimateBits(
+    const EncodedSampleStats& stats,
+    uint32_t numValues,
+    uint64_t exceptionBits) {
+  // Exceptions encode as zero, which widens the integer range.
+  const uint64_t minEncoded = stats.exceptionCount == 0 ? stats.minZigZag : 0;
+  const uint64_t bitWidth = 64 - std::countl_zero(stats.maxZigZag - minEncoded);
+  return bitWidth * numValues + stats.exceptionCount * exceptionBits;
+}
+
+// Estimated bits at which the parameter search abandons a pair, with the
+// terms estimateBits() prices it by.
+struct SearchBound {
+  // Values the estimate prices: the size of the search subset.
+  uint32_t numValues;
+  // Estimated bits of one exception.
+  uint64_t exceptionBits;
+  // Estimated bits of the best pair of the same scale so far.
+  uint64_t abandonAtBits;
+};
+
 // Returns the stats of 'logicalValues' under (exponent, factor), from the
 // vectorized transform with a scalar tail.
+//
+// With a 'bound', returns nullopt once the values transformed so far include
+// an exception and estimateBits() of them reaches 'bound->abandonAtBits'.
+// Later values only widen the integer range and add exceptions, so the
+// estimate over all values is at least as large: the pair cannot beat the
+// bound, and with an exception it does not represent every value either.
 template <typename T>
-EncodedSampleStats exponentFactorStats(
+std::optional<EncodedSampleStats> exponentFactorStats(
     std::span<const T> logicalValues,
     const typename ALPEncoding<T>::physicalType* physicalValues,
     int exponent,
-    int factor) {
+    int factor,
+    const SearchBound* bound) {
   using Alp = ALPEncoding<T>;
   const double exponentMultiplier = Alp::kPow10Double[exponent];
   const double factorMultiplier = Alp::kPow10Double[factor];
@@ -59,6 +93,11 @@ EncodedSampleStats exponentFactorStats(
     }
     stats.minZigZag = std::min(stats.minZigZag, zigZag);
     stats.maxZigZag = std::max(stats.maxZigZag, zigZag);
+  };
+  const auto reachedBound = [&]() {
+    return bound != nullptr && stats.exceptionCount > 0 &&
+        estimateBits(stats, bound->numValues, bound->exceptionBits) >=
+        bound->abandonAtBits;
   };
   alignas(64) uint64_t zigZagLanes[Alp::kBatchSize];
   alignas(64) bool okLanes[Alp::kBatchSize];
@@ -74,6 +113,9 @@ EncodedSampleStats exponentFactorStats(
     for (size_t lane = 0; lane < Alp::kBatchSize; ++lane) {
       add(okLanes[lane], zigZagLanes[lane]);
     }
+    if (reachedBound()) {
+      return std::nullopt;
+    }
   }
   for (; i < logicalValues.size(); ++i) {
     uint64_t zigZag{0};
@@ -88,17 +130,34 @@ EncodedSampleStats exponentFactorStats(
   return stats;
 }
 
-// Estimates the encoded bits of 'numValues' values from their stats under one
-// pair. Each value costs the bit width of the integer range, and each
-// exception costs 'exceptionBits'.
-uint64_t estimateBits(
-    const EncodedSampleStats& stats,
-    uint32_t numValues,
+// Estimated bits per value by which the pair selected among reused candidates
+// may exceed the full search that found them. Beyond it the data has changed,
+// and a full search replaces the candidates.
+constexpr double kReusedCandidatesSlackBitsPerValue{1.0};
+
+// Returns the pair of 'pairs' with the fewest estimated bits on 'samples',
+// pricing each exception at 'exceptionBits'. Equal bits keep the smaller
+// exponent, then factor.
+template <typename T>
+SelectedParameters selectAmongPairs(
+    std::span<const T> samples,
+    std::span<const AlpParameterCache::Parameters> pairs,
     uint64_t exceptionBits) {
-  // Exceptions encode as zero, which widens the integer range.
-  const uint64_t minEncoded = stats.exceptionCount == 0 ? stats.minZigZag : 0;
-  const uint64_t bitWidth = 64 - std::countl_zero(stats.maxZigZag - minEncoded);
-  return bitWidth * numValues + stats.exceptionCount * exceptionBits;
+  const auto* physicalValues =
+      EncodingPhysicalType<T>::asEncodingPhysicalTypeSpan(samples).data();
+  const auto numValues = static_cast<uint32_t>(samples.size());
+  SelectedParameters best;
+  for (const auto& pair : pairs) {
+    const auto stats = exponentFactorStats<T>(
+        samples, physicalValues, pair.exponent, pair.factor, /*bound=*/nullptr);
+    const uint64_t numBits = estimateBits(*stats, numValues, exceptionBits);
+    if (std::tie(numBits, pair.exponent, pair.factor) <
+        std::tie(
+            best.numBits, best.parameters.exponent, best.parameters.factor)) {
+      best = {.parameters = pair, .numBits = numBits};
+    }
+  }
+  return best;
 }
 
 } // namespace
@@ -119,6 +178,75 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::findBestExponentFactor(
         values[detail::NestedAlpSizeEstimation::sampledRowIndex(
             i, sampleSize, numValues)]);
   }
+
+  // An exception stores its raw value and its position. The size estimate
+  // prices the positions as FixedBitWidth over 'rowCount' rows: the bits of
+  // the last row, rounded up to a byte unless 'options' asks for exact bits.
+  int positionBits = velox::bits::bitsRequired(rowCount - 1);
+  if (!options.fixedBitWidthUseExactBits) {
+    positionBits = velox::bits::roundUp(positionBits, 8);
+  }
+  const uint64_t exceptionBits = sizeof(physicalType) * 8 + positionBits;
+
+  auto* cache = options.alpParameterCache;
+  if (cache == nullptr) {
+    const auto selected =
+        searchExponentFactor(samples, exceptionBits).selected.parameters;
+    return {selected.exponent, selected.factor};
+  }
+  const auto sampleBytes = std::as_bytes(std::span<const cppDataType>{samples});
+  if (const auto remembered = cache->find(sampleBytes, exceptionBits)) {
+    return {remembered->exponent, remembered->factor};
+  }
+  const auto selected =
+      selectExponentFactor(samples, rowCount, exceptionBits, *cache);
+  cache->add(sampleBytes, exceptionBits, selected);
+  return {selected.exponent, selected.factor};
+}
+
+template <typename T>
+AlpParameterCache::Parameters ALPEncoding<T>::selectExponentFactor(
+    std::span<const cppDataType> samples,
+    uint32_t rowCount,
+    uint64_t exceptionBits,
+    AlpParameterCache& cache) {
+  const auto* cached = cache.candidates();
+  // Dictionary alphabets and RLE run values can have fewer rows and a
+  // different exception cost. Preserve the larger stream's candidates and
+  // budget while searching those inputs.
+  if (cached != nullptr &&
+      (rowCount < cached->rowCount ||
+       (rowCount == cached->rowCount &&
+        exceptionBits != cached->exceptionBits))) {
+    return searchExponentFactor(samples, exceptionBits).selected.parameters;
+  }
+  if (cached != nullptr && rowCount == cached->rowCount) {
+    if (const auto* reused = cache.reuseCandidates()) {
+      const auto selected =
+          selectAmongPairs<cppDataType>(samples, reused->pairs, exceptionBits);
+      if (selected.numBits <=
+          (reused->bitsPerValue + kReusedCandidatesSlackBitsPerValue) *
+              samples.size()) {
+        return selected.parameters;
+      }
+    }
+  }
+  auto search = searchExponentFactor(samples, exceptionBits);
+  const auto selected = search.selected;
+  cache.setCandidates({
+      .pairs = std::move(search.candidates),
+      .bitsPerValue = static_cast<double>(selected.numBits) / samples.size(),
+      .rowCount = rowCount,
+      .exceptionBits = exceptionBits,
+  });
+  return selected.parameters;
+}
+
+template <typename T>
+typename ALPEncoding<T>::ParameterSearch ALPEncoding<T>::searchExponentFactor(
+    std::span<const cppDataType> samples,
+    uint64_t exceptionBits) {
+  const auto sampleSize = static_cast<uint32_t>(samples.size());
   // Search every pair on a small subset of the sample, then pick among the
   // best few scales on the whole sample, as the ALP paper does. Searching the
   // whole sample costs about as much as encoding a stripe.
@@ -130,21 +258,12 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::findBestExponentFactor(
   for (uint32_t i = 0; i < searchSize; ++i) {
     searchSamples.emplace_back(samples[uint64_t{i} * sampleSize / searchSize]);
   }
-  const auto physicalValues =
-      [](const std::vector<cppDataType>& logicalValues) {
-        return EncodingPhysicalType<cppDataType>::asEncodingPhysicalTypeSpan(
-                   std::span<const cppDataType>{logicalValues})
-            .data();
-      };
+  const auto physicalValues = [](std::span<const cppDataType> logicalValues) {
+    return EncodingPhysicalType<cppDataType>::asEncodingPhysicalTypeSpan(
+               logicalValues)
+        .data();
+  };
 
-  // An exception stores its raw value and its position. The size estimate
-  // prices the positions as FixedBitWidth over 'rowCount' rows: the bits of
-  // the last row, rounded up to a byte unless 'options' asks for exact bits.
-  int positionBits = velox::bits::bitsRequired(rowCount - 1);
-  if (!options.fixedBitWidthUseExactBits) {
-    positionBits = velox::bits::roundUp(positionBits, 8);
-  }
-  const uint64_t exceptionBits = sizeof(physicalType) * 8 + positionBits;
   struct Candidate {
     uint64_t numBits{std::numeric_limits<uint64_t>::max()};
     uint8_t exponent{0};
@@ -164,17 +283,31 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::findBestExponentFactor(
       if (scale >= fullyRepresentedScale) {
         continue;
       }
-      const auto stats = exponentFactorStats<cppDataType>(
-          searchSamples, physicalValues(searchSamples), exponent, factor);
-      const uint64_t numBits = estimateBits(stats, searchSize, exceptionBits);
       auto& best = bestPerScale[scale];
+      const SearchBound bound{
+          .numValues = searchSize,
+          .exceptionBits = exceptionBits,
+          .abandonAtBits = best.has_value()
+              ? best->numBits
+              : std::numeric_limits<uint64_t>::max(),
+      };
+      const auto stats = exponentFactorStats<cppDataType>(
+          searchSamples,
+          physicalValues(searchSamples),
+          exponent,
+          factor,
+          &bound);
+      if (!stats.has_value()) {
+        continue;
+      }
+      const uint64_t numBits = estimateBits(*stats, searchSize, exceptionBits);
       if (!best.has_value() || numBits < best->numBits) {
         best = Candidate{
             numBits,
             static_cast<uint8_t>(exponent),
             static_cast<uint8_t>(factor)};
       }
-      if (stats.exceptionCount == 0) {
+      if (stats->exceptionCount == 0) {
         fullyRepresentedScale = std::min(fullyRepresentedScale, scale);
       }
     }
@@ -197,18 +330,15 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::findBestExponentFactor(
       });
   candidates.resize(numCandidates);
 
-  // Equal bits on the whole sample keep the smaller exponent, then factor.
-  Candidate best;
+  ParameterSearch search;
+  search.candidates.reserve(numCandidates);
   for (const auto& candidate : candidates) {
-    const auto stats = exponentFactorStats<cppDataType>(
-        samples, physicalValues(samples), candidate.exponent, candidate.factor);
-    const uint64_t numBits = estimateBits(stats, sampleSize, exceptionBits);
-    if (std::tie(numBits, candidate.exponent, candidate.factor) <
-        std::tie(best.numBits, best.exponent, best.factor)) {
-      best = {numBits, candidate.exponent, candidate.factor};
-    }
+    search.candidates.push_back(
+        {.exponent = candidate.exponent, .factor = candidate.factor});
   }
-  return {best.exponent, best.factor};
+  search.selected =
+      selectAmongPairs<cppDataType>(samples, search.candidates, exceptionBits);
+  return search;
 }
 
 template <typename T>

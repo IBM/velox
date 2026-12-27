@@ -10931,6 +10931,705 @@ TEST(EncodedKeyBoundsTest, isPointLookup) {
   }
 }
 
+TEST_F(KeyEncoderTest, encodeSingleRowMatchesBatchEncoding) {
+  const std::vector<std::string> values = {
+      "",
+      std::string("\0", 1),
+      std::string("\x01", 1),
+      std::string("\0\x01", 2),
+      std::string("\x01\0", 2),
+      std::string("\x02", 1),
+      "abc",
+      std::string("a\0b\x01\xFF", 6),
+      std::string(40, 'q'),
+      std::string(20, 'q') + std::string("\0", 1) + std::string(20, 'r'),
+  };
+  auto strCol = makeFlatVector<std::string>(values);
+  DecodedVector decoded(*strCol);
+  auto input = makeRowVector({"k"}, {strCol});
+  const auto rowType = asRowType(input->type());
+
+  for (bool ascending : {true, false}) {
+    auto encoder = KeyEncoder::create(
+        {"k"}, rowType, {velox::core::SortOrder{ascending, true}}, pool_.get());
+    std::vector<char> buffer;
+    std::vector<std::string_view> fullKeys;
+    encoder->encode(input, fullKeys, [&buffer](size_t size) -> void* {
+      buffer.resize(size);
+      return buffer.data();
+    });
+
+    for (vector_size_t row{0}; row < static_cast<vector_size_t>(values.size());
+         ++row) {
+      const std::string_view expected = fullKeys[row];
+      {
+        std::vector<uint8_t> out(expected.size() + 2, 0xAAu);
+        uint32_t offset{2};
+        EXPECT_TRUE(
+            KeyEncoder::encode(
+                TypeKind::VARCHAR,
+                decoded,
+                row,
+                ascending,
+                true,
+                out.data(),
+                offset));
+        EXPECT_EQ(
+            std::string_view(
+                reinterpret_cast<const char*>(out.data() + 2), offset - 2),
+            expected);
+      }
+      for (uint32_t maxBytes{0};
+           maxBytes <= static_cast<uint32_t>(expected.size() + 2);
+           ++maxBytes) {
+        std::vector<uint8_t> out(maxBytes + 2, 0xAAu);
+        uint32_t offset{2};
+        const bool complete = KeyEncoder::encode(
+            TypeKind::VARCHAR,
+            decoded,
+            row,
+            ascending,
+            true,
+            out.data(),
+            offset,
+            offset + maxBytes);
+        EXPECT_EQ(complete, maxBytes >= expected.size());
+        const size_t written = offset - 2;
+        ASSERT_LE(written, expected.size());
+        ASSERT_LE(written, maxBytes);
+        EXPECT_EQ(
+            std::string_view(
+                reinterpret_cast<const char*>(out.data() + 2), written),
+            expected.substr(0, written));
+      }
+    }
+
+    // Verify uint32_t overflow safety when 'offset' is near UINT32_MAX.
+    for (uint32_t highOffset : {
+             std::numeric_limits<uint32_t>::max() - 1,
+             std::numeric_limits<uint32_t>::max(),
+         }) {
+      uint32_t offset = highOffset;
+      EXPECT_FALSE(
+          KeyEncoder::encode(
+              TypeKind::VARCHAR,
+              decoded,
+              1,
+              ascending,
+              true,
+              nullptr,
+              offset,
+              highOffset));
+      EXPECT_EQ(offset, highOffset);
+    }
+  }
+}
+
+TEST_F(KeyEncoderTest, encodeScalarValueOverload) {
+  // 1. Null fixed-width cells write only the 1-byte null marker into a
+  // non-zeroed buffer whenever at least 1 byte of capacity remains.
+  for (bool ascending : {true, false}) {
+    for (bool nullsFirst : {true, false}) {
+      std::vector<uint8_t> out(32, 0xAAu);
+      uint32_t offset{3};
+      EXPECT_FALSE(
+          KeyEncoder::encode(
+              TypeKind::BIGINT,
+              nullptr,
+              /*isNull=*/true,
+              /*includeNullByte=*/true,
+              ascending,
+              nullsFirst,
+              out.data(),
+              offset,
+              offset));
+      EXPECT_EQ(offset, 3);
+      EXPECT_EQ(out[3], 0xAAu);
+
+      EXPECT_TRUE(
+          KeyEncoder::encode(
+              TypeKind::BIGINT,
+              nullptr,
+              /*isNull=*/true,
+              /*includeNullByte=*/true,
+              ascending,
+              nullsFirst,
+              out.data(),
+              offset,
+              offset + 1));
+      EXPECT_EQ(offset, 4);
+      EXPECT_EQ(out[3], nullsFirst ? 0x00u : 0x01u);
+      EXPECT_EQ(out[4], 0xAAu);
+    }
+  }
+
+  // 2. Non-null fixed-width cells with includeNullByte = true / false match
+  // KeyEncoder::encode on non-zeroed buffers (both unbounded and bounded).
+  const std::vector<int64_t> bigints = {-999'999'999LL, -1, 0, 1, 42'000'000LL};
+  const auto bigintInput = makeRowVector({makeFlatVector<int64_t>(bigints)});
+  for (bool ascending : {true, false}) {
+    for (bool nullsFirst : {true, false}) {
+      auto encoder = KeyEncoder::create(
+          {"c0"},
+          asRowType(bigintInput->type()),
+          {core::SortOrder(ascending, nullsFirst)},
+          pool_.get());
+      std::vector<char> buffer;
+      std::vector<std::string_view> fullKeys;
+      encoder->encode(bigintInput, fullKeys, [&buffer](size_t size) -> void* {
+        buffer.resize(size);
+        return buffer.data();
+      });
+      for (size_t row{0}; row < bigints.size(); ++row) {
+        for (bool includeNullByte : {true, false}) {
+          const std::string_view expected =
+              includeNullByte ? fullKeys[row] : fullKeys[row].substr(1);
+          {
+            std::vector<uint8_t> out(32, 0xCCu);
+            uint32_t offset{2};
+            EXPECT_TRUE(
+                KeyEncoder::encode(
+                    TypeKind::BIGINT,
+                    &bigints[row],
+                    /*isNull=*/false,
+                    includeNullByte,
+                    ascending,
+                    nullsFirst,
+                    out.data(),
+                    offset,
+                    std::nullopt));
+            EXPECT_EQ(
+                std::string_view(
+                    reinterpret_cast<const char*>(out.data() + 2), offset - 2),
+                expected);
+            EXPECT_EQ(out[offset], 0xCCu);
+          }
+          for (uint32_t cap{0};
+               cap <= static_cast<uint32_t>(expected.size() + 1);
+               ++cap) {
+            std::vector<uint8_t> out(32, 0xCCu);
+            uint32_t offset{2};
+            const bool complete = KeyEncoder::encode(
+                TypeKind::BIGINT,
+                &bigints[row],
+                /*isNull=*/false,
+                includeNullByte,
+                ascending,
+                nullsFirst,
+                out.data(),
+                offset,
+                offset + cap);
+            EXPECT_EQ(complete, cap >= expected.size());
+            const size_t written = offset - 2;
+            ASSERT_LE(written, expected.size());
+            ASSERT_LE(written, cap);
+            EXPECT_EQ(
+                std::string_view(
+                    reinterpret_cast<const char*>(out.data() + 2), written),
+                expected.substr(0, written));
+            EXPECT_EQ(out[offset], 0xCCu);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Inline and out-of-line StringView cells (with \0 / \x01 / \xFF) match
+  // KeyEncoder::encode across both unbounded and all maxBytes truncation
+  // points.
+  const std::vector<std::string> rawStrings = {
+      "",
+      "inline_str",
+      std::string("out_of_line_\0_\x01_\xFF_end", 21),
+      std::string(40, 'a') + std::string("\0\x01\xFF", 3) +
+          std::string(52, 'b'),
+  };
+  const auto strInput =
+      makeRowVector({makeFlatVector<std::string>(rawStrings)});
+  for (bool ascending : {true, false}) {
+    for (bool nullsFirst : {true, false}) {
+      auto encoder = KeyEncoder::create(
+          {"c0"},
+          asRowType(strInput->type()),
+          {core::SortOrder(ascending, nullsFirst)},
+          pool_.get());
+      std::vector<char> buffer;
+      std::vector<std::string_view> fullKeys;
+      encoder->encode(strInput, fullKeys, [&buffer](size_t size) -> void* {
+        buffer.resize(size);
+        return buffer.data();
+      });
+
+      for (size_t row{0}; row < rawStrings.size(); ++row) {
+        const StringView view(rawStrings[row]);
+        for (bool includeNullByte : {true, false}) {
+          const std::string_view expected =
+              includeNullByte ? fullKeys[row] : fullKeys[row].substr(1);
+          for (uint32_t cap{0};
+               cap <= static_cast<uint32_t>(expected.size() + 2);
+               ++cap) {
+            std::vector<uint8_t> out(cap + 4, 0xEEu);
+            uint32_t offset{1};
+            const bool complete = KeyEncoder::encode(
+                TypeKind::VARCHAR,
+                &view,
+                /*isNull=*/false,
+                includeNullByte,
+                ascending,
+                nullsFirst,
+                out.data(),
+                offset,
+                offset + cap);
+            EXPECT_EQ(complete, cap >= expected.size());
+            const size_t written = offset - 1;
+            ASSERT_LE(written, expected.size());
+            ASSERT_LE(written, cap);
+            EXPECT_EQ(
+                std::string_view(
+                    reinterpret_cast<const char*>(out.data() + 1), written),
+                expected.substr(0, written));
+            EXPECT_EQ(out[offset], 0xEEu);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(KeyEncoderTest, encodeFixedWidthCellLayouts) {
+  // Both static KeyEncoder::encode overloads use the same compact layout: a
+  // null cell is just the 1-byte marker, and the marker is written before the
+  // value capacity is checked for non-null fixed-width cells. For every type
+  // supported by batch KeyEncoder::encode, compare both null and non-null
+  // outputs directly against batch KeyEncoder::encode.
+  const auto check = [&](const VectorPtr& vector,
+                         TypeKind kind,
+                         uint32_t valueBytes,
+                         const void* value) {
+    // Row 0 is null, row 1 holds 'value'.
+    DecodedVector decoded(*vector);
+    const auto rowInput = makeRowVector({vector});
+    for (bool ascending : {true, false}) {
+      for (bool nullsFirst : {true, false}) {
+        std::vector<char> batchBuffer;
+        std::vector<std::string_view> batchKeys;
+        if (kind != TypeKind::HUGEINT) {
+          auto batchEncoder = KeyEncoder::create(
+              {"c0"},
+              asRowType(rowInput->type()),
+              {core::SortOrder(ascending, nullsFirst)},
+              pool_.get());
+          batchEncoder->encode(
+              rowInput, batchKeys, [&batchBuffer](size_t size) -> void* {
+                batchBuffer.resize(size);
+                return batchBuffer.data();
+              });
+          ASSERT_EQ(batchKeys.size(), 2);
+        }
+
+        for (vector_size_t row : {0, 1}) {
+          const bool isNull = row == 0;
+          const uint8_t marker = (isNull == nullsFirst) ? 0x00u : 0x01u;
+          const uint32_t expectedWidth = isNull ? 1 : 1 + valueBytes;
+
+          // Exact capacity: both overloads complete and match batch
+          // KeyEncoder::encode (including the 1-byte null row).
+          std::vector<uint8_t> decodedOut(32, 0xAAu);
+          uint32_t decodedOffset{3};
+          EXPECT_TRUE(
+              KeyEncoder::encode(
+                  kind,
+                  decoded,
+                  row,
+                  ascending,
+                  nullsFirst,
+                  decodedOut.data(),
+                  decodedOffset,
+                  decodedOffset + expectedWidth));
+          EXPECT_EQ(decodedOffset, 3 + expectedWidth);
+          EXPECT_EQ(decodedOut[3], marker);
+          EXPECT_EQ(decodedOut[3 + expectedWidth], 0xAAu);
+
+          std::vector<uint8_t> rowOut(32, 0xAAu);
+          uint32_t rowOffset{3};
+          EXPECT_TRUE(
+              KeyEncoder::encode(
+                  kind,
+                  isNull ? nullptr : value,
+                  isNull,
+                  /*includeNullByte=*/true,
+                  ascending,
+                  nullsFirst,
+                  rowOut.data(),
+                  rowOffset,
+                  rowOffset + expectedWidth));
+          EXPECT_EQ(rowOffset, decodedOffset);
+          EXPECT_EQ(rowOut, decodedOut);
+          if (!batchKeys.empty()) {
+            EXPECT_EQ(
+                std::string_view(
+                    reinterpret_cast<const char*>(decodedOut.data() + 3),
+                    expectedWidth),
+                batchKeys[row]);
+            EXPECT_EQ(
+                std::string_view(
+                    reinterpret_cast<const char*>(rowOut.data() + 3),
+                    expectedWidth),
+                batchKeys[row]);
+          }
+
+          // Marker-only / short capacity: marker is written before value
+          // capacity is checked, so only a null cell completes.
+          decodedOut.assign(32, 0xAAu);
+          decodedOffset = 3;
+          EXPECT_EQ(
+              KeyEncoder::encode(
+                  kind,
+                  decoded,
+                  row,
+                  ascending,
+                  nullsFirst,
+                  decodedOut.data(),
+                  decodedOffset,
+                  decodedOffset + valueBytes),
+              isNull);
+          EXPECT_EQ(decodedOffset, 4);
+          EXPECT_EQ(decodedOut[3], marker);
+          EXPECT_EQ(decodedOut[4], 0xAAu);
+
+          rowOut.assign(32, 0xAAu);
+          rowOffset = 3;
+          EXPECT_EQ(
+              KeyEncoder::encode(
+                  kind,
+                  isNull ? nullptr : value,
+                  isNull,
+                  /*includeNullByte=*/true,
+                  ascending,
+                  nullsFirst,
+                  rowOut.data(),
+                  rowOffset,
+                  rowOffset + valueBytes),
+              isNull);
+          EXPECT_EQ(rowOffset, decodedOffset);
+          EXPECT_EQ(rowOut, decodedOut);
+
+          // Zero capacity: neither overload writes anything.
+          decodedOut.assign(32, 0xAAu);
+          decodedOffset = 3;
+          EXPECT_FALSE(
+              KeyEncoder::encode(
+                  kind,
+                  decoded,
+                  row,
+                  ascending,
+                  nullsFirst,
+                  decodedOut.data(),
+                  decodedOffset,
+                  decodedOffset));
+          EXPECT_EQ(decodedOffset, 3);
+          EXPECT_EQ(decodedOut[3], 0xAAu);
+
+          // Compact without the marker: a value needs exactly 'valueBytes'.
+          if (!isNull) {
+            std::vector<uint8_t> out(32, 0xAAu);
+            uint32_t offset{3};
+            EXPECT_FALSE(
+                KeyEncoder::encode(
+                    kind,
+                    value,
+                    /*isNull=*/false,
+                    /*includeNullByte=*/false,
+                    ascending,
+                    nullsFirst,
+                    out.data(),
+                    offset,
+                    offset + valueBytes - 1));
+            EXPECT_EQ(offset, 3);
+            EXPECT_EQ(out[3], 0xAAu);
+            EXPECT_TRUE(
+                KeyEncoder::encode(
+                    kind,
+                    value,
+                    /*isNull=*/false,
+                    /*includeNullByte=*/false,
+                    ascending,
+                    nullsFirst,
+                    out.data(),
+                    offset,
+                    offset + valueBytes));
+            EXPECT_EQ(offset, 3 + valueBytes);
+            if (!batchKeys.empty()) {
+              EXPECT_EQ(
+                  std::string_view(
+                      reinterpret_cast<const char*>(out.data() + 3),
+                      valueBytes),
+                  batchKeys[1].substr(1));
+            }
+          }
+        }
+      }
+    }
+  };
+
+  auto checkUnaligned = [&]<typename T>(
+                            TypeKind kind, const std::vector<T>& values) {
+    for (const T value : values) {
+      alignas(16) std::array<uint8_t, 32> unalignedBuffer{};
+      ASSERT_LE(sizeof(T) + 1, unalignedBuffer.size());
+      std::memcpy(unalignedBuffer.data() + 1, &value, sizeof(T));
+      ASSERT_EQ(
+          reinterpret_cast<uintptr_t>(unalignedBuffer.data() + 1) % 2, 1u);
+      check(
+          makeNullableFlatVector<T>({std::nullopt, value}),
+          kind,
+          sizeof(T),
+          unalignedBuffer.data() + 1);
+    }
+
+    // Verify pairwise encoded byte order matches BaseVector::compare across
+    // nulls and all values (including HUGEINT, which batch KeyEncoder does not
+    // support, and floating-point -0.0 / +0.0 / NaN).
+    std::vector<std::optional<T>> nullableValues{std::nullopt};
+    for (const T value : values) {
+      nullableValues.emplace_back(value);
+    }
+    const auto vector = makeNullableFlatVector<T>(nullableValues);
+    DecodedVector decoded(*vector);
+    for (const bool ascending : {true, false}) {
+      for (const bool nullsFirst : {true, false}) {
+        const CompareFlags flags{
+            .nullsFirst = nullsFirst,
+            .ascending = ascending,
+            .equalsOnly = false,
+            .nullHandlingMode = CompareFlags::NullHandlingMode::kNullAsValue};
+        std::vector<std::string> rawKeys(nullableValues.size());
+        std::vector<std::string> decodedKeys(nullableValues.size());
+        for (size_t i{0}; i < nullableValues.size(); ++i) {
+          alignas(16) std::array<uint8_t, 32> unalignedCell{};
+          const bool isNull = !nullableValues[i].has_value();
+          if (!isNull) {
+            const T cellValue = *nullableValues[i];
+            std::memcpy(unalignedCell.data() + 1, &cellValue, sizeof(T));
+          }
+          std::array<uint8_t, 32> rawOut{};
+          uint32_t rawOffset{0};
+          ASSERT_TRUE(
+              KeyEncoder::encode(
+                  kind,
+                  isNull ? nullptr : unalignedCell.data() + 1,
+                  isNull,
+                  /*includeNullByte=*/true,
+                  ascending,
+                  nullsFirst,
+                  rawOut.data(),
+                  rawOffset,
+                  std::nullopt));
+          rawKeys[i].assign(
+              reinterpret_cast<const char*>(rawOut.data()), rawOffset);
+
+          std::array<uint8_t, 32> decOut{};
+          uint32_t decOffset{0};
+          ASSERT_TRUE(
+              KeyEncoder::encode(
+                  kind,
+                  decoded,
+                  static_cast<vector_size_t>(i),
+                  ascending,
+                  nullsFirst,
+                  decOut.data(),
+                  decOffset));
+          decodedKeys[i].assign(
+              reinterpret_cast<const char*>(decOut.data()), decOffset);
+          EXPECT_EQ(rawKeys[i], decodedKeys[i]);
+        }
+        for (size_t i{0}; i < nullableValues.size(); ++i) {
+          for (size_t j{0}; j < nullableValues.size(); ++j) {
+            const int expected = vector
+                                     ->compare(
+                                         vector.get(),
+                                         static_cast<vector_size_t>(i),
+                                         static_cast<vector_size_t>(j),
+                                         flags)
+                                     .value();
+            EXPECT_EQ(rawKeys[i] < rawKeys[j], expected < 0);
+            EXPECT_EQ(rawKeys[i] == rawKeys[j], expected == 0);
+          }
+        }
+      }
+    }
+  };
+
+  const int64_t bigint{42};
+  const int8_t tinyint{5};
+  check(
+      makeNullableFlatVector<int64_t>({std::nullopt, 42}),
+      TypeKind::BIGINT,
+      sizeof(bigint),
+      &bigint);
+  check(
+      makeNullableFlatVector<int8_t>({std::nullopt, int8_t{5}}),
+      TypeKind::TINYINT,
+      sizeof(tinyint),
+      &tinyint);
+
+  // Deliberately unaligned (+1 byte offset) native cells across BOOLEAN,
+  // integer widths, floating-point (incl. -0.0, inf, NaNs), HUGEINT, and
+  // TIMESTAMP.
+  checkUnaligned(TypeKind::BOOLEAN, std::vector<bool>{false, true});
+  checkUnaligned(
+      TypeKind::SMALLINT, std::vector<int16_t>{-32'768, -1, 0, 1, 32'767});
+  checkUnaligned(
+      TypeKind::INTEGER,
+      std::vector<int32_t>{-2'000'000'000, -1, 0, 1, 2'000'000'000});
+  float altFloatNan{};
+  const uint32_t altFloatNanBits{0x7FC01234u};
+  std::memcpy(&altFloatNan, &altFloatNanBits, sizeof(altFloatNan));
+  checkUnaligned(
+      TypeKind::REAL,
+      std::vector<float>{
+          -std::numeric_limits<float>::infinity(),
+          -3.5f,
+          -0.0f,
+          0.0f,
+          3.5f,
+          std::numeric_limits<float>::infinity(),
+          std::numeric_limits<float>::quiet_NaN(),
+          altFloatNan});
+  double altDoubleNan{};
+  const uint64_t altDoubleNanBits{0x7FF8000012345678ULL};
+  std::memcpy(&altDoubleNan, &altDoubleNanBits, sizeof(altDoubleNan));
+  checkUnaligned(
+      TypeKind::DOUBLE,
+      std::vector<double>{
+          -std::numeric_limits<double>::infinity(),
+          -1.25,
+          -0.0,
+          0.0,
+          1.25,
+          std::numeric_limits<double>::infinity(),
+          std::numeric_limits<double>::quiet_NaN(),
+          altDoubleNan});
+  checkUnaligned(
+      TypeKind::HUGEINT,
+      std::vector<int128_t>{
+          std::numeric_limits<int128_t>::min(),
+          HugeInt::build(-1, 0),
+          -1,
+          HugeInt::build(0, 0),
+          1,
+          HugeInt::build(123'456, 789'012),
+          std::numeric_limits<int128_t>::max()});
+  checkUnaligned(
+      TypeKind::TIMESTAMP,
+      std::vector<Timestamp>{
+          Timestamp(-100, 999'999'999),
+          Timestamp(0, 0),
+          Timestamp(1'700'000'000, 123'456'789)});
+
+#ifndef NDEBUG
+  {
+    std::array<uint8_t, 16> out{};
+    uint32_t offset{0};
+    VELOX_ASSERT_THROW(
+        KeyEncoder::encode(
+            TypeKind::BIGINT,
+            nullptr,
+            /*isNull=*/true,
+            /*includeNullByte=*/false,
+            /*ascending=*/true,
+            /*nullsFirst=*/true,
+            out.data(),
+            offset,
+            std::nullopt),
+        "Null cell requires includeNullByte to be true");
+    VELOX_ASSERT_THROW(
+        KeyEncoder::encode(
+            TypeKind::BIGINT,
+            nullptr,
+            /*isNull=*/false,
+            /*includeNullByte=*/true,
+            /*ascending=*/true,
+            /*nullsFirst=*/true,
+            out.data(),
+            offset,
+            std::nullopt),
+        "Non-null cell requires non-null value pointer");
+  }
+#endif
+}
+
+TEST_F(KeyEncoderTest, canEncode) {
+  struct CustomBigintType final : public BigintType {
+    CustomBigintType() : BigintType{ProvideCustomComparison{}} {}
+  };
+
+  for (const bool ascending : {true, false}) {
+    for (const bool nullsFirst : {true, false}) {
+      const CompareFlags validFlags{
+          .nullsFirst = nullsFirst,
+          .ascending = ascending,
+          .equalsOnly = false,
+          .nullHandlingMode = CompareFlags::NullHandlingMode::kNullAsValue};
+      for (const TypePtr& type : std::vector<TypePtr>{
+               BOOLEAN(),
+               TINYINT(),
+               SMALLINT(),
+               INTEGER(),
+               BIGINT(),
+               HUGEINT(),
+               REAL(),
+               DOUBLE(),
+               VARCHAR(),
+               VARBINARY(),
+               TIMESTAMP(),
+               DATE(),
+               DECIMAL(10, 2),
+               DECIMAL(38, 10)}) {
+        EXPECT_TRUE(KeyEncoder::canEncode(type, validFlags))
+            << type->toString();
+      }
+      EXPECT_FALSE(KeyEncoder::canEncode(nullptr, validFlags));
+      EXPECT_FALSE(KeyEncoder::canEncode(UNKNOWN(), validFlags));
+      EXPECT_FALSE(KeyEncoder::canEncode(ARRAY(BIGINT()), validFlags));
+      EXPECT_FALSE(KeyEncoder::canEncode(MAP(BIGINT(), VARCHAR()), validFlags));
+      EXPECT_FALSE(KeyEncoder::canEncode(ROW({BIGINT()}), validFlags));
+      EXPECT_FALSE(
+          KeyEncoder::canEncode(
+              std::make_shared<CustomBigintType>(), validFlags));
+    }
+  }
+
+  EXPECT_FALSE(
+      KeyEncoder::canEncode(
+          BIGINT(),
+          CompareFlags{
+              .nullsFirst = true,
+              .ascending = true,
+              .equalsOnly = true,
+              .nullHandlingMode =
+                  CompareFlags::NullHandlingMode::kNullAsValue}));
+  EXPECT_FALSE(
+      KeyEncoder::canEncode(
+          BIGINT(),
+          CompareFlags{
+              .nullsFirst = true,
+              .ascending = true,
+              .equalsOnly = false,
+              .nullHandlingMode =
+                  CompareFlags::NullHandlingMode::kNullAsIndeterminate}));
+  // Index KeyEncoder::create() keeps existing eligibility (matching KeyDecoder)
+  // for custom-comparison primitive types, while KeyEncoder::canEncode()
+  // rejects them for sort/spill callers.
+  EXPECT_NE(
+      KeyEncoder::create(
+          {"c0"},
+          ROW({{"c0", std::make_shared<CustomBigintType>()}}),
+          {core::kAscNullsFirst},
+          pool_.get()),
+      nullptr);
+}
+
 } // namespace facebook::velox::serializer::test
 
 int main(int argc, char** argv) {

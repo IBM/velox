@@ -72,6 +72,13 @@ class PaimonMergeFunction {
   /// key has no row in the output.
   virtual PaimonRowKind resultKind() const = 0;
 
+  /// Returns whether a row of kind 'kind' sets the sequence number of the
+  /// merged row. The merged row gets the sequence number of the last row that
+  /// does, or 0 if none does. In aggregation every row does, and in
+  /// partial-update every row but the DELETE and UPDATE_BEFORE rows that
+  /// 'ignore-delete' ignores.
+  virtual bool setsSequenceNumber(PaimonRowKind kind) const = 0;
+
   /// Writes the merged columns to row 'row' of 'output', whose children at the
   /// channels are flat vectors.
   virtual void write(vector_size_t row, RowVector& output) const = 0;

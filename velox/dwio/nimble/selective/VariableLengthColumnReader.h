@@ -112,7 +112,9 @@ class DeduplicatedReadHelper {
       velox::RowSet rows,
       size_t alphabetSize);
 
-  void skip(uint64_t numValues, size_t alphabetSize);
+  /// Moves the dictionary run states past 'numRows' rows with nulls 'nulls'
+  /// and returns the read offset of the element readers after those rows.
+  int64_t skip(velox::vector_size_t numRows, const uint64_t* nulls);
 
   void makeNestedRowSet(
       const velox::RowSet& rows,

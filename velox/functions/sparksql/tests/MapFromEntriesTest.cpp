@@ -21,6 +21,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/ArrayConstructor.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/vector/tests/TestingDictionaryArrayElementsFunction.h"
 
@@ -114,8 +115,9 @@ TEST_F(MapFromEntriesTest, nullKeys) {
       {variant::row({variant::null(TypeKind::INTEGER), 0})},
       {variant::row({1, 11})}};
   auto input = makeArrayOfRowVector(rowType, data);
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       evaluate("map_from_entries(c0)", makeRowVector({input})),
+      spark_error_code::kNullMapKey,
       "Cannot use null as map key!");
 }
 

@@ -17,6 +17,7 @@
 
 #include <utility>
 
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/reader/FeatureSelection.h"
 #include "velox/dwio/nimble/reader/FieldIdResolver.h"
@@ -267,7 +268,8 @@ class NimbleReader : public dwio::common::Reader {
     // This walk only fires when the table's per-column field-id tree
     // was set on ReaderOptions and a field-id attribute key is provided;
     // otherwise it is a no-op and the existing position/name-based
-    // behavior is preserved.
+    // behavior is preserved. With `requireFieldIds()`, the reader fails
+    // instead of falling back.
     if (options_.columnMappingMode() ==
         dwio::common::ColumnMappingMode::kFieldId) {
       facebook::nimble::BatchReader tmpReader(
@@ -275,15 +277,28 @@ class NimbleReader : public dwio::common::Reader {
       if (!options_.fileSchema()) {
         options_.setFileSchema(tmpReader.type());
       }
-      const auto& fileSchemaType = tmpReader.schema();
+      const auto& nimbleSchemaType = tmpReader.schema();
       const auto& fieldIdAttributeKey = options_.fieldIdAttributeKey();
-      if (fileSchemaType != nullptr && !options_.fieldIds().empty() &&
+      const bool requireFieldIds = options_.requireFieldIds();
+      if (requireFieldIds) {
+        NIMBLE_USER_CHECK(
+            !options_.fieldIds().empty(),
+            "Field-ID column mapping must have field IDs: {}",
+            readFile_->getName());
+        NIMBLE_USER_CHECK(
+            !fieldIdAttributeKey.empty(),
+            "Field-ID column mapping must have a field-ID attribute key: {}",
+            readFile_->getName());
+      }
+      if (nimbleSchemaType != nullptr && !options_.fieldIds().empty() &&
           !fieldIdAttributeKey.empty()) {
         auto resolution = resolveSchema(
             options_.fileSchema(),
             options_.fieldIds(),
-            *fileSchemaType,
-            fieldIdAttributeKey);
+            *nimbleSchemaType,
+            fieldIdAttributeKey,
+            requireFieldIds,
+            readFile_->getName());
         if (resolution.has_value()) {
           tableNamedSchema_ = resolution->tableNamedSchema;
           options_.setFileSchema(resolution->fileNamedSchema);

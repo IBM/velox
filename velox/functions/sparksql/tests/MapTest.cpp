@@ -17,6 +17,7 @@
 #include "velox/common/base/VeloxException.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Variant.h"
 
@@ -792,8 +793,9 @@ TEST_F(MapTest, constantKeysBuildFlatMap) {
     EXPECT_EQ(flatMap.mapValuesAt(1), data->childAt(1));
   }
 
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       evaluate("map(cast(null as bigint), c0)", data),
+      spark_error_code::kNullMapKey,
       "Cannot use null as map key!");
   EXPECT_EQ(
       evaluate("map(c0, c1)", data)->encoding(), VectorEncoding::Simple::MAP);

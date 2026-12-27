@@ -20,6 +20,11 @@ add_executable(
 
 add_test(velox_arrow_bridge_test velox_arrow_bridge_test)
 
+# libarrow.a is statically linked and needs zlib at link time. It is not
+# guaranteed to arrive transitively (e.g. via Folly::folly), so link it
+# explicitly.
+find_package(ZLIB REQUIRED)
+
 target_link_libraries(
   velox_arrow_bridge_test
   velox_core
@@ -27,6 +32,9 @@ target_link_libraries(
   velox_vector_test_lib
   velox_test_util
   arrow
+  ZLIB::ZLIB
+  zstd::zstd
+  Snappy::snappy
   GTest::gtest
   GTest::gtest_main
   GTest::gmock

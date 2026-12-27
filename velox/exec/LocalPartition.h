@@ -70,6 +70,9 @@ class LocalExchangeVectorPool {
 
   RowVectorPtr pop();
 
+  /// Releases all pooled vectors immediately.
+  void reset();
+
  private:
   const int64_t capacity_;
   int64_t totalSize_{0};
@@ -138,6 +141,11 @@ class LocalExchangeQueue {
   /// available.
   RowVectorPtr getVector() {
     return vectorPool_->pop();
+  }
+
+  /// Releases all cached reusable vectors from the vector pool.
+  void resetVectorPool() {
+    vectorPool_->reset();
   }
 
   /// Returns true if all producers have sent no more data signal.

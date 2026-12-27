@@ -189,7 +189,7 @@ class HybridFlatMap {
   /// Returns `key`, a key that a group lists, as a reader key of type T. An
   /// integer T gets the key's value from parseCanonicalIntegerKey(). A
   /// std::string_view or velox::StringView T views `key`, which must outlive
-  /// it. The batch reader parses schema keys with it.
+  /// it. The batch and selective readers parse schema keys with it.
   template <typename T>
   static T parseKey(std::string_view key);
 
@@ -198,7 +198,7 @@ class HybridFlatMap {
   /// Default group that lists its keys in each decode run lists none here, and
   /// holds every key that findGroup() does not find. Looks up each key once,
   /// so the cost follows the number of selected keys, not of schema keys. The
-  /// batch reader decides which groups to read with it.
+  /// batch and selective readers decide which groups to read with it.
   template <typename Keys>
   std::vector<bool> groupsHoldingKeys(const Keys& keys) const;
 
@@ -595,13 +595,13 @@ bool sameLogicalType(const TypeLike& lhs, const TypeLike& rhs) {
           sameLogicalType(
                  dereferenceType(lhs.asMap().values()),
                  dereferenceType(rhs.asMap().values()));
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       return sameLogicalType(
-                 dereferenceType(lhs.asSlidingWindowMap().keys()),
-                 dereferenceType(rhs.asSlidingWindowMap().keys())) &&
+                 dereferenceType(lhs.asMapWithOffsets().keys()),
+                 dereferenceType(rhs.asMapWithOffsets().keys())) &&
           sameLogicalType(
-                 dereferenceType(lhs.asSlidingWindowMap().values()),
-                 dereferenceType(rhs.asSlidingWindowMap().values()));
+                 dereferenceType(lhs.asMapWithOffsets().values()),
+                 dereferenceType(rhs.asMapWithOffsets().values()));
     case Kind::Row: {
       const auto& lhsRow = lhs.asRow();
       const auto& rhsRow = rhs.asRow();

@@ -67,6 +67,11 @@ struct BatchReadParams : public FieldReaderParams {
   // If nullptr we'll use the default one, that doesn't pre-load stripes.
   std::shared_ptr<velox::dwio::common::UnitLoaderFactory> unitLoaderFactory{};
 
+  /// Retain the current stripe's metadata until the next stripe is loaded.
+  /// Reuses decoded metadata across stripes in the same group without pinning
+  /// earlier groups in the tablet cache.
+  bool retainCurrentStripeGroupMetadata{false};
+
   /// Resolves External shared integer dictionaries referenced by the file.
   std::shared_ptr<const ExternalDictionaryResolver> externalDictionaryResolver;
 
@@ -194,7 +199,8 @@ class BatchReader {
 
   velox::memory::MemoryPool& pool_;
   std::shared_ptr<const TabletReader> tabletReader_;
-  std::optional<StripeIdentifier> stripeIdentifier_;
+  // Bridges the gap between unloading the old unit and loading the next one.
+  std::optional<StripeIdentifier> retainedStripeMetadata_;
   const BatchReadParams parameters_;
   std::shared_ptr<const Type> schema_;
   std::shared_ptr<const velox::RowType> type_;

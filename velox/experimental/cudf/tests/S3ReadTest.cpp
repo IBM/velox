@@ -102,6 +102,9 @@ class S3ReadTest : public S3Test, public ::test::VectorTestBase {
     auto hiveConnector = factory.newConnector(
         kCudfHiveConnectorId,
         siloServer_->s3Config({
+            {facebook::velox::cudf_velox::connector::hive::CudfHiveConfig::
+                 kParsedFooterCacheBytes,
+             "1048576"},
             {facebook::velox::connector::hive::HiveConfig::
                  kEnableFileHandleCache,
              "false"},
@@ -166,17 +169,18 @@ class S3ReadTest : public S3Test, public ::test::VectorTestBase {
   }
 
   // Scans int.parquet through 'split' and checks the rows.
-  void scanIntParquet(
+  std::shared_ptr<facebook::velox::exec::Task> scanIntParquet(
       const std::shared_ptr<facebook::velox::connector::ConnectorSplit>& split,
       bool useBufferedInput) {
     using facebook::velox::cudf_velox::connector::hive::CudfHiveConfig;
+    std::shared_ptr<facebook::velox::exec::Task> task;
     auto copy = AssertQueryBuilder(intParquetScanPlan())
                     .connectorSessionProperty(
                         kCudfHiveConnectorId,
                         CudfHiveConfig::kUseBufferedInputSession,
                         useBufferedInput ? "true" : "false")
                     .split(split)
-                    .copyResults(pool());
+                    .copyResults(pool(), task);
 
     // expectedResults is the data in int.parquet file.
     const int64_t kExpectedRows = 10;
@@ -186,6 +190,7 @@ class S3ReadTest : public S3Test, public ::test::VectorTestBase {
          makeFlatVector<int64_t>(
              kExpectedRows, [](auto row) { return row + 1000; })});
     assertEqualResults({expectedResults}, {copy});
+    return task;
   }
 
   // Where the split carries the file size, if anywhere. Presto sends it as
@@ -307,4 +312,28 @@ TEST_F(S3ReadTest, fileSizeInSplitSkipsHeadRequests) {
       EXPECT_EQ(s3MetadataCalls(), 0);
     }
   }
+}
+
+// The same S3 URI can resolve to different objects because KvikIO and
+// BufferedInput configure their endpoints and credentials independently.
+TEST_F(S3ReadTest, remoteKvikioBypassesBufferedFooterCache) {
+  const auto size = uploadIntParquet();
+  pointKvikioAtTestServer();
+  const auto scan = [&](bool buffered) {
+    auto split =
+        facebook::velox::connector::hive::HiveConnectorSplitBuilder(
+            filesystems::s3URI(kBucketName, kIntParquet))
+            .connectorId(kCudfHiveConnectorId)
+            .fileFormat(dwio::common::FileFormat::PARQUET)
+            .fileProperties(
+                FileProperties{.fileSize = size, .modificationTime = 7})
+            .build();
+    auto task = scanIntParquet(split, buffered);
+    return task->taskStats().pipelineStats[0].operatorStats[0].runtimeStats;
+  };
+  EXPECT_EQ(scan(true).at("cudfScanFooterCacheMisses").sum, 1);
+  auto direct = scan(false);
+  EXPECT_EQ(direct["cudfScanFooterCacheHits"].sum, 0);
+  EXPECT_EQ(direct["cudfScanFooterCacheMisses"].sum, 0);
+  EXPECT_EQ(scan(true).at("cudfScanFooterCacheHits").sum, 1);
 }

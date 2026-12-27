@@ -2981,6 +2981,16 @@ TEST(FilterTest, makeOrBytesRangeBounded) {
     VELOX_ASSERT_FILTER(
         expected, makeOr(Filter::between("F", "J"), Filter::lessThan("C")));
   }
+
+  // a in ('M', 'P') OR a between 'F' and 'J'
+  {
+    auto expected = Filter::orFilter<Filter>(
+        Filter::between("F", "J"), Filter::in({"M", "P"}));
+    VELOX_ASSERT_FILTER(
+        expected, makeOr(Filter::in({"M", "P"}), Filter::between("F", "J")));
+    VELOX_ASSERT_FILTER(
+        expected, makeOr(Filter::between("F", "J"), Filter::in({"M", "P"})));
+  }
 }
 
 // Test NULL comparison handling - comparisons with NULL should return

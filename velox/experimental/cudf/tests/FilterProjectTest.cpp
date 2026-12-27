@@ -16,6 +16,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/AstExpressionUtils.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluatorRegistry.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/tests/CudfFunctionBaseTest.h"
@@ -1363,6 +1364,105 @@ TEST_F(CudfFilterProjectTest, dateAddDateNullDateSkipsValueRangeCheck) {
       "date_add('day', amount, event_date) AS plus_day",
       "date_add('month', amount, event_date) AS plus_month"};
   assertProjectMatchesVelox(vectors, projections);
+}
+
+// Array subscript, date_add, date plus interval, from_unixtime and LIKE over a
+// pattern column with an invalid escape fail the whole batch on one bad row.
+// An AND or OR guard, written before or after the kernel, decides the rows
+// that hold a bad value, so they never reach it and the GPU matches Velox CPU.
+TEST_F(CudfFilterProjectTest, failFastKernelGuardedByConjunct) {
+  auto data = makeRowVector(
+      {"event_id",
+       "a",
+       "event_date",
+       "amount",
+       "whole_days",
+       "interval_val",
+       "seconds",
+       "idx",
+       "s",
+       "p"},
+      {makeFlatVector<int64_t>({0, 1, 2, 3}),
+       makeArrayVector<int64_t>({{1, 2, 3}, {1}, {4, 5, -6}, {}}),
+       makeFlatVector<int32_t>(
+           {toDateDays("2020-01-01"),
+            toDateDays("2020-06-15"),
+            toDateDays("2020-12-31"),
+            toDateDays("2021-03-01")},
+           DATE()),
+       makeFlatVector<int64_t>(
+           {1,
+            std::numeric_limits<int64_t>::max(),
+            -2,
+            std::numeric_limits<int64_t>::min()}),
+       makeFlatVector<bool>({true, false, true, false}),
+       makeFlatVector<int64_t>(
+           {kMillisInDay, kMillisInHour, -2 * kMillisInDay, kMillisInHour},
+           INTERVAL_DAY_TIME()),
+       makeFlatVector<double>({0.0, 1e300, 5.0, -1e300}),
+       makeFlatVector<int64_t>({1, 0, -1, 5}),
+       makeFlatVector<std::string>({"abc", "a", "%b", "x"}),
+       makeFlatVector<std::string>({"a%", "#a", "#%b", "x#"})});
+  std::vector<RowVectorPtr> vectors{data};
+
+  // A false guard decides AND, and a true one decides OR.
+  const std::string toUnixtime = "to_unixtime(from_unixtime(seconds)) >= 0.0";
+  const std::string dateAdd =
+      "date_add('day', amount, event_date) > event_date";
+  const std::string plusInterval =
+      "plus(event_date, interval_val) > event_date";
+  for (const auto& [guard, op, failing] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"abs(seconds) < 1e10", "AND", toUnixtime},
+           {"abs(seconds) >= 1e10", "OR", toUnixtime},
+           {"cardinality(a) >= 3", "AND", "a[3] > 0"},
+           {"cardinality(a) < 3", "OR", "a[3] > 0"},
+           {"idx <> 0", "AND", "element_at(a, idx) > 0"},
+           {"idx = 0", "OR", "element_at(a, idx) > 0"},
+           {"amount BETWEEN -10 AND 10", "AND", dateAdd},
+           {"amount NOT BETWEEN -10 AND 10", "OR", dateAdd},
+           {"whole_days", "AND", plusInterval},
+           {"NOT whole_days", "OR", plusInterval},
+           {"whole_days", "AND", "like(s, p, '#')"},
+           {"NOT whole_days", "OR", "like(s, p, '#')"}}) {
+    for (const auto& condition :
+         {fmt::format("{} {} {}", guard, op, failing),
+          fmt::format("{} {} {}", failing, op, guard)}) {
+      SCOPED_TRACE(condition);
+      assertFilterMatchesVelox(vectors, condition);
+      assertProjectMatchesVelox(vectors, {condition + " AS r"});
+    }
+  }
+}
+
+// The same kernels over the fields of a ROW, which a field reference reads with
+// the field's own null mask, so the guard's row mask must reach each field.
+TEST_F(CudfFilterProjectTest, failFastKernelGuardedOnRowField) {
+  auto data = makeRowVector(
+      {"event_id", "s"},
+      {makeFlatVector<int64_t>({0, 1, 2, 3}),
+       makeRowVector(
+           {"a", "idx"},
+           {makeArrayVector<int64_t>({{1, 2, 3}, {1}, {4, 5, -6}, {}}),
+            makeFlatVector<int64_t>({1, 0, -1, 5})})});
+  std::vector<RowVectorPtr> vectors{data};
+
+  for (const auto& [guard, op, failing] :
+       std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"cardinality(s.a) >= 3", "AND", "s.a[3] > 0"},
+           {"cardinality(s.a) < 3", "OR", "s.a[3] > 0"},
+           {"s.idx <> 0", "AND", "element_at(s.a, s.idx) > 0"},
+           {"s.idx = 0", "OR", "element_at(s.a, s.idx) > 0"}}) {
+    for (const auto& condition :
+         {fmt::format("{} {} {}", guard, op, failing),
+          fmt::format("{} {} {}", failing, op, guard)}) {
+      SCOPED_TRACE(condition);
+      assertFilterMatchesVelox(vectors, condition);
+      assertProjectMatchesVelox(vectors, {condition + " AS r"});
+    }
+  }
+  assertProjectMatchesVelox(
+      vectors, {"if(cardinality(s.a) >= 3, s.a[3], CAST(0 AS BIGINT)) AS r"});
 }
 
 TEST_F(CudfFilterProjectTest, dateTruncTimestampUnits) {
@@ -3230,6 +3330,74 @@ TEST_F(CudfPrestoFunctionTest, arrayJoinMatchesCpu) {
   }
 }
 
+// A kernel whose only argument that can fail is a constant checks it once, not
+// per row, so narrowing an and/or operand to the undecided rows cannot change
+// the result and the conjunct stays with AST. subscript still fails per row on
+// a constant index, past the end of a row's array. Either operand of an and/or
+// can be narrowed, while an IF narrows only its branches.
+TEST_F(CudfPrestoFunctionTest, constantArgumentNeedsNoOperandNarrowing) {
+  const auto rowType = ROW(
+      {{"guard", BOOLEAN()},
+       {"a", ARRAY(BIGINT())},
+       {"i", BIGINT()},
+       {"d", DATE()},
+       {"n", BIGINT()},
+       {"iv", INTERVAL_DAY_TIME()}});
+  const auto needsNarrowing = [&](const std::string& expr) {
+    SCOPED_TRACE(expr);
+    return cudf_velox::needsOperandNarrowing(
+        cudf_velox::test_utils::optimizeTypedExpr(
+            expr, rowType, queryCtx_.get(), &execCtx_));
+  };
+
+  for (const std::string pattern : {"guard AND {}", "{} AND guard"}) {
+    const auto withGuard = [&](const std::string& operand) {
+      return needsNarrowing(fmt::format(fmt::runtime(pattern), operand));
+    };
+    EXPECT_FALSE(withGuard("element_at(a, 2) > 0"));
+    EXPECT_FALSE(withGuard("date_add('day', CAST(30 AS BIGINT), d) > d"));
+    EXPECT_FALSE(withGuard("plus(d, INTERVAL 30 DAYS) > d"));
+
+    EXPECT_TRUE(withGuard("element_at(a, i) > 0"));
+    EXPECT_TRUE(withGuard("a[3] > 0"));
+    EXPECT_TRUE(withGuard("date_add('day', n, d) > d"));
+    EXPECT_TRUE(withGuard("plus(d, iv) > d"));
+  }
+
+  EXPECT_FALSE(needsNarrowing("if(a[3] > 0, i, n)"));
+  EXPECT_TRUE(needsNarrowing("if(guard, a[3], n)"));
+}
+
+// An and/or reading both join sides stays in the AST even when an operand can
+// fail, so only t_arr[2] is precomputed, on the probe side. A non-AST
+// subexpression reading both sides cannot be precomputed on either.
+TEST_F(CudfPrestoFunctionTest, joinFilterConjunctStaysOnAst) {
+  const auto probeType =
+      ROW({{"t_k", INTEGER()}, {"t_date", DATE()}, {"t_arr", ARRAY(BIGINT())}});
+  const auto buildType = ROW({{"u_k", INTEGER()}, {"u_date", DATE()}});
+  const auto rowType = ROW(
+      {{"t_k", INTEGER()},
+       {"t_date", DATE()},
+       {"t_arr", ARRAY(BIGINT())},
+       {"u_k", INTEGER()},
+       {"u_date", DATE()}});
+  const auto spansBothSides = [&](const std::string& filter) {
+    SCOPED_TRACE(filter);
+    return cudf_velox::hasNonAstSubexprSpanningBothSides(
+        cudf_velox::test_utils::optimizeTypedExpr(
+            filter, rowType, queryCtx_.get(), &execCtx_),
+        probeType,
+        buildType);
+  };
+
+  EXPECT_FALSE(spansBothSides("u_date >= t_date AND t_arr[2] > 0"));
+  EXPECT_FALSE(spansBothSides("t_arr[2] > 0 AND u_date >= t_date"));
+  EXPECT_FALSE(spansBothSides("u_date >= t_date OR t_arr[2] > 0"));
+
+  EXPECT_TRUE(
+      spansBothSides("u_date >= t_date AND element_at(t_arr, u_k) > 0"));
+}
+
 TEST_F(CudfSimpleFilterProjectTest, castToSmallInt) {
   auto castValue = evaluateOnce<int16_t, int32_t>("cast(c0 as smallint)", 12);
   EXPECT_EQ(castValue, 12);
@@ -3275,7 +3443,7 @@ class CudfPrestoCastTest : public CudfSimpleFilterProjectTest {
         columns.front()->view(),
         cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
         stream,
-        mr);
+        cudf_velox::withTempMr(mr));
     return evaluate(
         makeTypedExpr(expr, input->rowType()),
         input->rowType(),
@@ -3482,13 +3650,23 @@ TEST_F(CudfPrestoCastTest, castTemporalToVarchar) {
   for (const int32_t day :
        {2'146'764'180, std::numeric_limits<int32_t>::max()}) {
     SCOPED_TRACE(day);
+    const auto input =
+        makeRowVector({makeFlatVector<int32_t>({day, 0}, DATE())});
     VELOX_ASSERT_UNSUPPORTED_THROW(
         evaluate(
-            makeTypedExpr("cast(c0 as varchar)", ROW("c0", DATE())),
-            makeRowVector({makeFlatVector<int32_t>({day, 0}, DATE())})),
+            makeTypedExpr("cast(c0 as varchar)", ROW("c0", DATE())), input),
         "Cast to VARCHAR of a DATE before day -2147483648 or after day "
         "2146764179 of 1970-01-01 is not supported on the GPU "
         "(https://github.com/facebookincubator/velox/issues/19785)");
+    // An if whose condition excludes the day hands the cast that row as null,
+    // so the batch succeeds as on the CPU.
+    for (const auto* expr :
+         {"if(c0 < cast('9999-12-31' as date), cast(c0 as varchar), 'far')",
+          "if(c0 < cast('9999-12-31' as date), try_cast(c0 as varchar), "
+          "'far')"}) {
+      SCOPED_TRACE(expr);
+      assertExpressionMatchesCpu(expr, input, ROW("c0", DATE()));
+    }
   }
 
   // A DATE prints the same under legacy_cast and under a session time zone.

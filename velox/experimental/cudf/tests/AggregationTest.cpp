@@ -494,6 +494,73 @@ TEST_F(AggregationTest, multiKeyDistinct) {
   testMultiKey(vectors, true, true);
 }
 
+// A distinct (grouping keys without aggregates) drops rows with a null in any
+// key when ignoreNullKeys is set.
+TEST_F(AggregationTest, distinctIgnoreNullKeys) {
+  // Every row of the first batch has a null key. The later batches hold
+  // duplicate and new keys.
+  std::vector<RowVectorPtr> data = {
+      makeRowVector({
+          makeNullableFlatVector<int64_t>({std::nullopt, 3}),
+          makeNullableFlatVector<int64_t>({5, std::nullopt}),
+      }),
+      makeRowVector({
+          makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 1, 1}),
+          makeNullableFlatVector<int64_t>({10, 10, std::nullopt, 20}),
+      }),
+      makeRowVector({
+          makeNullableFlatVector<int64_t>({std::nullopt, 1, 2}),
+          makeNullableFlatVector<int64_t>({std::nullopt, 20, 30}),
+      }),
+  };
+
+  for (auto step :
+       {core::AggregationNode::Step::kSingle,
+        core::AggregationNode::Step::kPartial}) {
+    SCOPED_TRACE(core::AggregationNode::toName(step));
+    // The batch size keeps the three input vectors from being combined, so
+    // that the partial step merges each of them into its buffered result.
+    auto assertDistinct = [&](bool ignoreNullKeys,
+                              const RowVectorPtr& expected) {
+      auto plan = PlanBuilder()
+                      .values(data)
+                      .aggregation({"c0", "c1"}, {}, {}, step, ignoreNullKeys)
+                      .planNode();
+      AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+          .assertResults(expected);
+    };
+
+    assertDistinct(
+        true,
+        makeRowVector({
+            makeFlatVector<int64_t>({1, 2}),
+            makeFlatVector<int64_t>({20, 30}),
+        }));
+
+    assertDistinct(
+        false,
+        makeRowVector({
+            makeNullableFlatVector<int64_t>(
+                {std::nullopt, 3, std::nullopt, 1, 1, std::nullopt, 2}),
+            makeNullableFlatVector<int64_t>(
+                {5, std::nullopt, 10, std::nullopt, 20, std::nullopt, 30}),
+        }));
+  }
+
+  // Every row has a null key.
+  auto plan = PlanBuilder()
+                  .values({data[0]})
+                  .aggregation(
+                      {"c0", "c1"},
+                      {},
+                      {},
+                      core::AggregationNode::Step::kSingle,
+                      /*ignoreNullKeys=*/true)
+                  .planNode();
+  AssertQueryBuilder(plan).assertEmptyResults();
+}
+
 TEST_F(AggregationTest, aggregateOfNulls) {
   auto rowVector = makeRowVector({
       BatchMaker::createVector<TypeKind::BIGINT>(

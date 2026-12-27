@@ -36,19 +36,20 @@ void registerDecimalCeil(const std::string& prefix) {
           S2::name(), "0", exec::ParameterType::kIntegerParameter),
   };
 
+  const auto ceilNames = prefixedNames(prefix, {"ceil", "ceiling"});
   registerFunction<
       DecimalCeilFunction,
       LongDecimal<P2, S2>,
-      LongDecimal<P1, S1>>({prefix + "ceil"}, constraints);
+      LongDecimal<P1, S1>>(ceilNames, constraints);
 
   registerFunction<
       DecimalCeilFunction,
       ShortDecimal<P2, S2>,
-      LongDecimal<P1, S1>>({prefix + "ceil"}, constraints);
+      LongDecimal<P1, S1>>(ceilNames, constraints);
 
   registerFunction<
       DecimalCeilFunction,
       ShortDecimal<P2, S2>,
-      ShortDecimal<P1, S1>>({prefix + "ceil"}, constraints);
+      ShortDecimal<P1, S1>>(ceilNames, constraints);
 }
 } // namespace facebook::velox::functions::sparksql

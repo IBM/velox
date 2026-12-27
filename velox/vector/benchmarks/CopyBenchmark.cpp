@@ -362,6 +362,295 @@ BENCHMARK_MULTI(copyStructNonContiguous) {
   return kIter * kSize;
 }
 
+RowVectorPtr makeStruct(test::VectorMaker& vectorMaker, vector_size_t size) {
+  return vectorMaker.rowVector({
+      vectorMaker.flatVector<int64_t>(size, std::identity{}),
+      vectorMaker.flatVector<float>(size, std::identity{}),
+  });
+}
+
+RowVectorPtr makeWideStruct(
+    test::VectorMaker& vectorMaker,
+    vector_size_t size) {
+  std::vector<VectorPtr> children;
+  for (int i = 0; i < 10; ++i) {
+    children.emplace_back(vectorMaker.flatVector<int64_t>(
+        size, [i](auto row) { return row * 10 + i; }));
+  }
+  return vectorMaker.rowVector(children);
+}
+
+VectorPtr makeShuffledDictionary(
+    const VectorPtr& base,
+    memory::MemoryPool* pool) {
+  const auto size = base->size();
+  auto indices = makeIndices(size, pool, [size](auto row) {
+    // 13 and 'size' are coprime, so this shuffles the rows.
+    return (row * 13) % size;
+  });
+  return BaseVector::wrapInDictionary(nullptr, indices, size, base);
+}
+
+// Copies all rows of 'source' at once.
+size_t runCopyAll(const VectorPtr& source, memory::MemoryPool* pool) {
+  SelectivityVector selected(source->size());
+  return runBenchmark(source, selected, source->type(), pool);
+}
+
+// Copies the rows of a struct one at a time, each to the same row of the
+// target.
+BENCHMARK_MULTI(copyStructOneAtATime) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{10'000};
+  auto source = makeStruct(vectorMaker, kSize);
+  SelectivityVector selected(kSize);
+  suspender.dismiss();
+
+  return runBenchmark(source, selected, source->type(), pool.get(), 1);
+}
+
+// Copies the rows of a struct one at a time, each to another row of the
+// target.
+BENCHMARK_MULTI(copyStructOneAtATimeToOtherRows) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{10'000};
+  auto source = makeStruct(vectorMaker, kSize);
+  auto target = BaseVector::create(source->type(), kSize, pool.get());
+  suspender.dismiss();
+
+  constexpr int kIter{100};
+  for (int i = 0; i < kIter; ++i) {
+    for (vector_size_t row = 0; row < kSize; ++row) {
+      target->copy(source.get(), row, kSize - 1 - row, 1);
+    }
+  }
+  return kIter * kSize;
+}
+
+// Copies all rows of a struct with one row in seven null.
+BENCHMARK_MULTI(copyStructWithNulls) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{10'000};
+  auto source = makeStruct(vectorMaker, kSize);
+  for (vector_size_t row = 0; row < kSize; row += 7) {
+    source->setNull(row, true);
+  }
+  SelectivityVector selected(kSize);
+  suspender.dismiss();
+
+  return runBenchmark(source, selected, source->type(), pool.get());
+}
+
+// Copies all rows of a dictionary that shuffles the rows of a struct.
+BENCHMARK_MULTI(copyStructDictionaryEncoded) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  auto source =
+      makeShuffledDictionary(makeStruct(vectorMaker, 10'000), pool.get());
+  suspender.dismiss();
+
+  return runCopyAll(source, pool.get());
+}
+
+// Copies all rows of a constant struct.
+BENCHMARK_MULTI(copyStructConstant) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{10'000};
+  auto source =
+      BaseVector::wrapInConstant(kSize, 0, makeStruct(vectorMaker, 1));
+  SelectivityVector selected(kSize);
+  suspender.dismiss();
+
+  return runBenchmark(source, selected, source->type(), pool.get());
+}
+
+// Copies the rows of a struct missing a child one at a time, as the selective
+// struct reader makes them.
+BENCHMARK_MULTI(copyStructOneAtATimeMissingChild) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{10'000};
+  auto source = makeStruct(vectorMaker, kSize);
+  source->childAt(1) = nullptr;
+  SelectivityVector selected(kSize);
+  suspender.dismiss();
+
+  return runBenchmark(source, selected, source->type(), pool.get(), 1);
+}
+
+// Fills a 100'000-row target one row at a time, the anti-pattern whose cost
+// grows with the target.
+BENCHMARK_MULTI(copyStructOneAtATimeLargeTarget) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{100'000};
+  auto source = makeStruct(vectorMaker, kSize);
+  SelectivityVector selected(kSize);
+  suspender.dismiss();
+
+  return runBenchmark(source, selected, source->type(), pool.get(), 1);
+}
+
+// Copies all rows of a struct with 10 BIGINT children.
+BENCHMARK_MULTI(copyWideStruct) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  VectorPtr source = makeWideStruct(vectorMaker, 10'000);
+  suspender.dismiss();
+
+  return runCopyAll(source, pool.get());
+}
+
+// Copies all rows of a struct with 10 BIGINT children and one row in seven
+// null.
+BENCHMARK_MULTI(copyWideStructWithNulls) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{10'000};
+  auto source = makeWideStruct(vectorMaker, kSize);
+  for (vector_size_t row = 0; row < kSize; row += 7) {
+    source->setNull(row, true);
+  }
+  suspender.dismiss();
+
+  return runCopyAll(source, pool.get());
+}
+
+// Copies all rows of a dictionary that shuffles a struct with 10 BIGINT
+// children.
+BENCHMARK_MULTI(copyWideStructDictionaryEncoded) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  auto source =
+      makeShuffledDictionary(makeWideStruct(vectorMaker, 10'000), pool.get());
+  suspender.dismiss();
+
+  return runCopyAll(source, pool.get());
+}
+
+// Copies all rows of a dictionary that keeps every other row of a struct, as
+// a filter makes.
+BENCHMARK_MULTI(copyStructDictionaryEveryOtherRow) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{10'000};
+  auto indices =
+      makeIndices(kSize, pool.get(), [](auto row) { return row * 2; });
+  auto source = BaseVector::wrapInDictionary(
+      nullptr, indices, kSize, makeStruct(vectorMaker, 2 * kSize));
+  suspender.dismiss();
+
+  return runCopyAll(source, pool.get());
+}
+
+// Appends all rows of 'source' to a target until it has 10'000 rows, as
+// append() and output buffering do.
+size_t runAppend(const VectorPtr& source, memory::MemoryPool* pool) {
+  constexpr vector_size_t kSize{10'000};
+  const auto batchSize = source->size();
+  constexpr int kIter{100};
+  for (int i = 0; i < kIter; ++i) {
+    folly::BenchmarkSuspender suspender;
+    auto target = BaseVector::create(source->type(), 0, pool);
+    suspender.dismiss();
+    for (vector_size_t row = 0; row < kSize; row += batchSize) {
+      target->resize(row + batchSize);
+      target->copy(source.get(), row, 0, batchSize);
+    }
+  }
+  return kIter * kSize;
+}
+
+BENCHMARK_MULTI(appendStruct) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  VectorPtr source = makeStruct(vectorMaker, 1'000);
+  suspender.dismiss();
+
+  return runAppend(source, pool.get());
+}
+
+BENCHMARK_MULTI(appendStructWithNulls) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  constexpr vector_size_t kSize{1'000};
+  auto source = makeStruct(vectorMaker, kSize);
+  for (vector_size_t row = 0; row < kSize; row += 7) {
+    source->setNull(row, true);
+  }
+  suspender.dismiss();
+
+  return runAppend(source, pool.get());
+}
+
+BENCHMARK_MULTI(appendStructDictionaryEncoded) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  auto source =
+      makeShuffledDictionary(makeStruct(vectorMaker, 1'000), pool.get());
+  suspender.dismiss();
+
+  return runAppend(source, pool.get());
+}
+
+// Appends small batches, the anti-pattern where each batch is short next to
+// the rows before it.
+BENCHMARK_MULTI(appendStructDictionaryEncodedSmallBatches) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  auto source =
+      makeShuffledDictionary(makeStruct(vectorMaker, 100), pool.get());
+  suspender.dismiss();
+
+  return runAppend(source, pool.get());
+}
+
+BENCHMARK_MULTI(appendStructConstant) {
+  folly::BenchmarkSuspender suspender;
+  std::shared_ptr<memory::MemoryPool> pool{
+      memory::memoryManager()->addLeafPool()};
+  test::VectorMaker vectorMaker{pool.get()};
+  auto source =
+      BaseVector::wrapInConstant(1'000, 0, makeStruct(vectorMaker, 1));
+  suspender.dismiss();
+
+  return runAppend(source, pool.get());
+}
+
 } // namespace
 } // namespace facebook::velox
 

@@ -435,7 +435,7 @@ class ReadWithVisitorTest : public ::testing::Test,
   struct FileContext {
     std::string fileData;
     std::shared_ptr<ReaderBase> readerBase;
-    std::unique_ptr<StripeStreams> streams;
+    std::unique_ptr<FileStripeStreams> streams;
     dwio::common::SplitStats stats{dwio::common::FileFormat::NIMBLE};
     std::unique_ptr<RowSizeTracker> rowSizeTracker;
     EncodingFactory encodingFactory;
@@ -459,7 +459,7 @@ class ReadWithVisitorTest : public ::testing::Test,
             readFile, FileIoContext{.pool = pool()}),
         readerOpts);
 
-    ctx->streams = std::make_unique<StripeStreams>(ctx->readerBase);
+    ctx->streams = std::make_unique<FileStripeStreams>(ctx->readerBase);
     ctx->streams->setStripe(0);
 
     ctx->rowSizeTracker =

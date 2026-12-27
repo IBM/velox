@@ -89,6 +89,7 @@ velox_add_library(
   DirectInputStream.h
   ErrorTolerance.h
   ExecutorBarrier.h
+  FieldId.h
   FileMetadata.h
   FileSink.h
   FilterNode.h
@@ -106,7 +107,6 @@ velox_add_library(
   OnDemandUnitLoader.h
   Options.h
   OutputStream.h
-  ParquetFieldId.h
   ParallelFor.h
   ParallelUnitLoader.h
   PositionProvider.h

@@ -1503,6 +1503,119 @@ TEST_F(SharedDictionaryE2ETest, stripeScopeIdleStripe) {
   EXPECT_FALSE(reader.next(kStripeRows, output));
 }
 
+TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWholeStripeBeforeChunking) {
+  // Each batch is one chunk of 16 distinct values, and every batch repeats
+  // them: a chunk alone is all distinct, the stripe repeats 16 values 8 times.
+  constexpr velox::vector_size_t kBatchRows{16};
+  constexpr int kNumBatches{8};
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto batch = maker.rowVector(
+      {"value"}, {maker.flatVector<int32_t>(kBatchRows, [](auto row) {
+        return row * 1'000;
+      })});
+
+  struct TestParam {
+    std::string name;
+    bool eagerChunking;
+    bool memoryPressure;
+  };
+  // Eager chunking caps each stream on its own account. Constant memory
+  // pressure runs soft chunking and then escalates to hard chunking.
+  for (const auto& param :
+       {TestParam{"eager chunking", true, false},
+        TestParam{"soft and hard chunking", false, true}}) {
+    SCOPED_TRACE(param.name);
+    auto options = makeSharedDictionaryWriterOptions();
+    options.maxStreamChunkRawSize = kBatchRows * sizeof(int32_t);
+    options.eagerChunking = param.eagerChunking;
+    options.flushPolicyFactory = [memoryPressure = param.memoryPressure] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/
+          [memoryPressure](const StripeProgress&) { return memoryPressure; });
+    };
+    addColumnDictionary(
+        options,
+        sharedDictionaryConfig(
+            SharedDictionaryScope::Stripe, /*dictionaryId=*/0),
+        "value");
+
+    std::string file;
+    Writer writer{
+        batch->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options)};
+    for (int i = 0; i < kNumBatches; ++i) {
+      writer.write(batch);
+    }
+    writer.close();
+
+    const auto tablet = openTablet(file);
+    const auto schema = readSchema(*tablet);
+    const auto typesByStripe = streamDataEncodingTypesByStripe(
+        *tablet, scalarStreamId(*schema->asRow().childAt(0)));
+    ASSERT_EQ(typesByStripe.size(), 1);
+    // The stream is still cut into regular chunks when the stripe flushes.
+    EXPECT_GT(typesByStripe[0].size(), 1);
+    expectStripeEncodingTypes(
+        typesByStripe, /*stripeIndex=*/0, EncodingType::SharedDictionary);
+  }
+}
+
+TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWithChunkingOff) {
+  // With chunking off the stripe is one chunk. 16 distinct values repeated 8
+  // times keep the dictionary; 128 distinct values reject it.
+  constexpr velox::vector_size_t kRows{128};
+  velox::test::VectorMaker maker{leafPool_.get()};
+  struct TestParam {
+    std::string name;
+    std::function<int32_t(velox::vector_size_t)> value;
+    bool keepsDictionary;
+  };
+  for (const auto& param :
+       {TestParam{
+            "repeated values keep the dictionary",
+            [](auto row) { return (row % 16) * 1'000; },
+            true},
+        TestParam{
+            "distinct values reject the dictionary",
+            [](auto row) { return row * 1'000; },
+            false}}) {
+    SCOPED_TRACE(param.name);
+    const auto input = maker.rowVector(
+        {"value"}, {maker.flatVector<int32_t>(kRows, param.value)});
+    auto options = makeSharedDictionaryWriterOptions();
+    options.enableChunking = false;
+    addColumnDictionary(
+        options,
+        sharedDictionaryConfig(
+            SharedDictionaryScope::Stripe, /*dictionaryId=*/0),
+        "value");
+
+    std::string file;
+    Writer writer{
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options)};
+    writer.write(input);
+    writer.close();
+
+    const auto tablet = openTablet(file);
+    const auto schema = readSchema(*tablet);
+    const auto typesByStripe = streamDataEncodingTypesByStripe(
+        *tablet, scalarStreamId(*schema->asRow().childAt(0)));
+    ASSERT_EQ(typesByStripe.size(), 1);
+    expectStripeEncodingTypes(
+        typesByStripe,
+        /*stripeIndex=*/0,
+        EncodingType::SharedDictionary,
+        param.keepsDictionary ? EncodingTypeComparison::Equal
+                              : EncodingTypeComparison::NotEqual);
+  }
+}
+
 TEST_F(SharedDictionaryE2ETest, fileScopeCompactRowCountRoundTrip) {
   const std::vector<StripeValueType> stripeValueTypes{
       StripeValueType::Dictionary, StripeValueType::Direct};

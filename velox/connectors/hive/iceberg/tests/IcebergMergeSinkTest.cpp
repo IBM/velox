@@ -75,13 +75,13 @@ class IcebergMergeSinkTest : public IcebergTestBase {
             "id",
             connector::FileColumnHandle::ColumnType::kRegular,
             BIGINT(),
-            parquet::ParquetFieldId{1, {}}));
+            dwio::common::FieldId{1, {}}));
     columnHandles.emplace_back(
         std::make_shared<const IcebergColumnHandle>(
             "name",
             connector::FileColumnHandle::ColumnType::kRegular,
             VARCHAR(),
-            parquet::ParquetFieldId{2, {}}));
+            dwio::common::FieldId{2, {}}));
 
     auto locationHandle = std::make_shared<LocationHandle>(
         outputDir, outputDir, LocationHandle::TableType::kNew);

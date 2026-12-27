@@ -30,24 +30,17 @@ using namespace facebook::velox::exec::test;
 
 class OperatorUtilsTest : public OperatorTestBase {
  protected:
-  void TearDown() override {
-    driverCtx_.reset();
-    driver_.reset();
-    task_.reset();
-    OperatorTestBase::TearDown();
-  }
-
-  OperatorUtilsTest() {
-    VectorMaker vectorMaker{pool_.get()};
-    std::vector<RowVectorPtr> values = {vectorMaker.rowVector(
-        {vectorMaker.flatVector<int32_t>(1, [](auto row) { return row; })})};
+  void SetUp() override {
+    OperatorTestBase::SetUp();
     core::PlanFragment planFragment;
-    const core::PlanNodeId id{"0"};
-    planFragment.planNode = std::make_shared<core::ValuesNode>(id, values);
+    planFragment.planNode = std::make_shared<core::ValuesNode>(
+        "0",
+        std::vector<RowVectorPtr>{
+            makeRowVector({makeFlatVector<int32_t>({0})})});
     executor_ = std::make_shared<folly::CPUThreadPoolExecutor>(4);
 
     task_ = Task::create(
-        "SpillOperatorGroupTest_task",
+        "OperatorUtilsTest",
         std::move(planFragment),
         0,
         core::QueryCtx::create(executor_.get()),
@@ -58,9 +51,16 @@ class OperatorUtilsTest : public OperatorTestBase {
     driverCtx_->driver = driver_.get();
   }
 
+  void TearDown() override {
+    driverCtx_.reset();
+    driver_.reset();
+    task_.reset();
+    OperatorTestBase::TearDown();
+  }
+
   void gatherCopyTest(
-      const std::shared_ptr<const RowType>& targetType,
-      const std::shared_ptr<const RowType>& sourceType,
+      const RowTypePtr& targetType,
+      const RowTypePtr& sourceType,
       int numSources,
       bool flattenSources = true) {
     folly::Random::DefaultGenerator rng(1);
@@ -373,8 +373,8 @@ TEST_F(OperatorUtilsTest, wrapChildConstant) {
 }
 
 TEST_F(OperatorUtilsTest, gatherCopy) {
-  std::shared_ptr<const RowType> rowType;
-  std::shared_ptr<const RowType> reversedRowType;
+  RowTypePtr rowType;
+  RowTypePtr reversedRowType;
   {
     std::vector<std::string> names = {
         "bool_val",
@@ -451,9 +451,82 @@ TEST_F(OperatorUtilsTest, gatherCopy) {
   }
 }
 
+TEST_F(OperatorUtilsTest, gatherCopyRunsOfComplexRows) {
+  constexpr vector_size_t kNumRows{20};
+  const auto makeSource = [&](int32_t base) {
+    return makeRowVector({
+        makeArrayVector<int32_t>(
+            kNumRows,
+            [](auto row) { return row % 3; },
+            [base](auto row) { return base + row; },
+            [](auto row) { return row == 5; }),
+        makeRowVector(
+            {makeFlatVector<int32_t>(
+                kNumRows, [base](auto row) { return base + row; })},
+            [](auto row) { return row == 7; }),
+        makeMapVector<int32_t, int64_t>(
+            kNumRows,
+            [](auto row) { return row % 2; },
+            [base](auto row) { return base + row; },
+            [](auto row) { return row; }),
+    });
+  };
+  const auto first = makeSource(0);
+  const auto second = makeSource(1'000);
+
+  // Runs of consecutive rows of one source, a run cut by a gap in the source
+  // rows, and alternating sources.
+  const std::vector<std::pair<const RowVector*, vector_size_t>> rows{
+      {first.get(), 3},
+      {first.get(), 4},
+      {first.get(), 5},
+      {first.get(), 6},
+      {first.get(), 7},
+      {first.get(), 9},
+      {first.get(), 10},
+      {second.get(), 11},
+      {second.get(), 12},
+      {first.get(), 13},
+      {second.get(), 0},
+      {second.get(), 19},
+  };
+  std::vector<const RowVector*> sources;
+  std::vector<vector_size_t> sourceIndices;
+  for (const auto& [source, row] : rows) {
+    sources.emplace_back(source);
+    sourceIndices.emplace_back(row);
+  }
+
+  constexpr vector_size_t kTargetIndex{4};
+  auto target =
+      BaseVector::create<RowVector>(first->type(), kNumRows, pool_.get());
+  for (auto i = 0; i < target->childrenSize(); ++i) {
+    target->childAt(i)->resize(kNumRows);
+  }
+  gatherCopy(
+      target.get(),
+      kTargetIndex,
+      static_cast<vector_size_t>(rows.size()),
+      sources,
+      sourceIndices);
+
+  for (auto column = 0; column < target->childrenSize(); ++column) {
+    SCOPED_TRACE(fmt::format("column {}", column));
+    const auto& vector = target->childAt(column);
+    for (auto i = 0; i < rows.size(); ++i) {
+      const auto* source = sources[i]->childAt(column).get();
+      ASSERT_EQ(
+          vector->isNullAt(kTargetIndex + i),
+          source->isNullAt(sourceIndices[i]));
+      ASSERT_TRUE(
+          vector->equalValueAt(source, kTargetIndex + i, sourceIndices[i]));
+    }
+  }
+}
+
 TEST_F(OperatorUtilsTest, gatherCopyEncoding) {
-  std::shared_ptr<const RowType> rowType;
-  std::shared_ptr<const RowType> reversedRowType;
+  RowTypePtr rowType;
+  RowTypePtr reversedRowType;
   {
     std::vector<std::string> names = {
         "bool_val",
@@ -768,10 +841,8 @@ TEST_F(OperatorUtilsTest, projectChildren) {
   }
 
   {
-    std::vector<IdentityProjection> identicalProjections{};
-    for (auto i = 0; i < srcRowType->size(); ++i) {
-      identicalProjections.emplace_back(i, i);
-    }
+    const auto identicalProjections =
+        IdentityProjection::passThrough(srcRowType->size());
     std::vector<VectorPtr> projectedChildren(srcRowType->size());
     projectChildren(
         projectedChildren,
@@ -883,46 +954,6 @@ TEST_F(OperatorUtilsTest, reclaimableSectionGuard) {
   ASSERT_FALSE(mockOp.testingNonReclaimable());
 }
 
-TEST_F(OperatorUtilsTest, memStatsFromPool) {
-  auto leafPool = rootPool_->addLeafChild("leaf-1.0");
-  void* buffer;
-  buffer = leafPool->allocate(2L << 20);
-  leafPool->free(buffer, 2L << 20);
-  const auto stats = MemoryStats::memStatsFromPool(leafPool.get());
-  ASSERT_EQ(stats.userMemoryReservation, 0);
-  ASSERT_EQ(stats.systemMemoryReservation, 0);
-  ASSERT_EQ(stats.peakUserMemoryReservation, 2L << 20);
-  ASSERT_EQ(stats.peakSystemMemoryReservation, 0);
-  ASSERT_EQ(stats.numMemoryAllocations, 1);
-}
-
-TEST_F(OperatorUtilsTest, dynamicFilterStats) {
-  DynamicFilterStats dynamicFilterStats;
-  ASSERT_TRUE(dynamicFilterStats.empty());
-  const std::string nodeId1{"node1"};
-  const std::string nodeId2{"node2"};
-  dynamicFilterStats.producerNodeIds.emplace(nodeId1);
-  ASSERT_FALSE(dynamicFilterStats.empty());
-  DynamicFilterStats dynamicFilterStatsToMerge;
-  dynamicFilterStatsToMerge.producerNodeIds.emplace(nodeId1);
-  ASSERT_FALSE(dynamicFilterStatsToMerge.empty());
-  dynamicFilterStats.add(dynamicFilterStatsToMerge);
-  ASSERT_EQ(dynamicFilterStats.producerNodeIds.size(), 1);
-  ASSERT_EQ(
-      dynamicFilterStats.producerNodeIds,
-      std::unordered_set<core::PlanNodeId>({nodeId1}));
-
-  dynamicFilterStatsToMerge.producerNodeIds.emplace(nodeId2);
-  dynamicFilterStats.add(dynamicFilterStatsToMerge);
-  ASSERT_EQ(dynamicFilterStats.producerNodeIds.size(), 2);
-  ASSERT_EQ(
-      dynamicFilterStats.producerNodeIds,
-      std::unordered_set<core::PlanNodeId>({nodeId1, nodeId2}));
-
-  dynamicFilterStats.clear();
-  ASSERT_TRUE(dynamicFilterStats.empty());
-}
-
 TEST_F(OperatorUtilsTest, outputBatchRows) {
   RowTypePtr rowType = ROW({"c0"}, {INTEGER()});
   {
@@ -1029,10 +1060,8 @@ TEST_F(OperatorUtilsTest, wrapMany) {
 
       });
   auto rowType = row->type();
-  std::vector<IdentityProjection> identicalProjections{};
-  for (auto i = 0; i < rowType->size(); ++i) {
-    identicalProjections.emplace_back(i, i);
-  }
+  const auto identicalProjections =
+      IdentityProjection::passThrough(rowType->size());
 
   // Now wrap 'row' in 'newIndices' keeping wraps to one level and deduplicating
   // dictionary transposes.

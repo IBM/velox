@@ -33,6 +33,20 @@ struct TempWrapper {
 template <template <class...> typename T, typename... TArgs>
 using ParameterBinder = TempWrapper<T<exec::VectorExec, TArgs...>>;
 
+/// Returns 'names' with 'prefix' prepended to each, to register one function
+/// under several names. For example, prefixedNames("spark_", {"first",
+/// "first_value"}) returns {"spark_first", "spark_first_value"}.
+inline std::vector<std::string> prefixedNames(
+    std::string_view prefix,
+    std::initializer_list<std::string_view> names) {
+  std::vector<std::string> result;
+  result.reserve(names.size());
+  for (const auto name : names) {
+    result.push_back(fmt::format("{}{}", prefix, name));
+  }
+  return result;
+}
+
 // Register a UDF with the given aliases. If an alias already
 // exists and 'overwrite' is true, the existing entry in the function
 // registry is overwritten by the current UDF. If an alias already exists and

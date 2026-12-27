@@ -1842,10 +1842,12 @@ void AggregationTestBase::testAccumulators(
     bool incremental) {
   PlanBuilder builder(pool());
   makeSource(builder);
-  exec::TaskPtr sourceTask;
+  // Copy the batches. A Values source emits the same vector each time an input
+  // repeats, so loading an uncopied batch on this thread races with drivers
+  // still reading it.
   const auto batches = AssertQueryBuilder(builder.planNode())
                            .configs(config)
-                           .results(sourceTask);
+                           .copyResultBatches(pool());
   const auto& node = static_cast<const core::AggregationNode&>(
       *builder.singleAggregation(groupingKeys, aggregates).planNode());
   const auto& inputType = node.sources()[0]->outputType();

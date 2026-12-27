@@ -45,10 +45,7 @@ MarkDistinct::MarkDistinct(
     maskChannels_.push_back(inputType_->getChildIdx(mask->name()));
   }
 
-  // Set all input columns as identity projection.
-  for (auto i = 0; i < inputType_->size(); ++i) {
-    identityProjections_.emplace_back(i, i);
-  }
+  identityProjections_ = IdentityProjection::passThrough(inputType_->size());
 
   // Result projections: one per marker output column. The first marker is the
   // no-mask marker; additional markers correspond to each mask.

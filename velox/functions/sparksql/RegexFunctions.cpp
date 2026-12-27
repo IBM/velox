@@ -217,6 +217,14 @@ std::shared_ptr<exec::VectorFunction> makeRegexExtract(
   return makeRe2Extract(name, inputArgs, config, /*emptyNoMatch=*/true);
 }
 
+std::shared_ptr<exec::VectorFunction> makeRegexExtractAll(
+    const std::string& name,
+    const std::vector<exec::VectorFunctionArg>& inputArgs,
+    const core::QueryConfig& config) {
+  return makeRe2ExtractAll(
+      name, inputArgs, config, /*emptyMatchAdvancesByCharacter=*/true);
+}
+
 std::vector<std::shared_ptr<exec::FunctionSignature>>
 regexpExtractSignatures() {
   // varchar, constant varchar -> varchar

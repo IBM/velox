@@ -16,6 +16,8 @@
 #pragma once
 
 #include "velox/functions/Udf.h"
+#include "velox/functions/sparksql/ArraySizeLimit.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 
 namespace facebook::velox::functions::sparksql {
 
@@ -46,7 +48,10 @@ struct ArrayInsert {
     if (srcArray == nullptr || pos == nullptr) {
       return false;
     }
-    VELOX_USER_CHECK_NE(*pos, 0, "Array insert position should not be 0.");
+    if (*pos == 0) {
+      SPARK_USER_FAIL(
+          kInvalidIndexOfZero, "Array insert position should not be 0.");
+    }
 
     if (*pos > 0) {
       // Insert element into input array on the given position. Append nulls
@@ -54,11 +59,7 @@ struct ArrayInsert {
       // array size.
       const int64_t newArrayLength =
           std::max((int64_t)srcArray->size() + 1, (int64_t)*pos);
-      VELOX_USER_CHECK_LE(
-          newArrayLength,
-          kMaxNumberOfElements,
-          "The size of result array must be less than or equal to {}.",
-          kMaxNumberOfElements);
+      checkResultLength(newArrayLength);
 
       out.reserve(newArrayLength);
       int32_t posIdx = *pos - 1;
@@ -82,11 +83,7 @@ struct ArrayInsert {
         // and the original array. If legacyNegativeIndex_ is true, the new
         // array size is larger by 1.
         int64_t newArrayLength = -(int64_t)(*pos) + legacyNegativeIndex_;
-        VELOX_USER_CHECK_LE(
-            newArrayLength,
-            kMaxNumberOfElements,
-            "The size of result array must be less than or equal to {}.",
-            kMaxNumberOfElements);
+        checkResultLength(newArrayLength);
 
         out.reserve(newArrayLength);
         item ? out.push_back(*item) : out.add_null();
@@ -104,11 +101,7 @@ struct ArrayInsert {
         // the left by 1.
         int64_t posIdx = *pos + srcArray->size() + !legacyNegativeIndex_;
         int64_t newArrayLength = (int64_t)srcArray->size() + 1;
-        VELOX_USER_CHECK_LE(
-            newArrayLength,
-            kMaxNumberOfElements,
-            "The size of result array must be less than or equal to {}.",
-            kMaxNumberOfElements);
+        checkResultLength(newArrayLength);
 
         out.reserve(newArrayLength);
         int32_t nextIdx = 0;
@@ -130,6 +123,24 @@ struct ArrayInsert {
   }
 
  private:
+  // Spark reports COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION only above its own
+  // limit, so a length between the two limits fails without that code.
+  static void checkResultLength(int64_t newArrayLength) {
+    if (newArrayLength > kMaxRoundedArrayLength) {
+      SPARK_USER_FAIL(
+          kCollectionSizeLimitExceededFunction,
+          "({} vs. {}) The size of result array must be less than or equal to {}.",
+          newArrayLength,
+          kMaxNumberOfElements,
+          kMaxNumberOfElements);
+    }
+    VELOX_USER_CHECK_LE(
+        newArrayLength,
+        kMaxNumberOfElements,
+        "The size of result array must be less than or equal to {}.",
+        kMaxNumberOfElements);
+  }
+
   // If true, -1 points to the last but one position. Otherwise, -1 points to
   // the last position.
   bool legacyNegativeIndex_;

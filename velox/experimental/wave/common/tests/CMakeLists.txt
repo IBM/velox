@@ -25,6 +25,7 @@ add_executable(
   HashTestUtil.cpp
   AtomicTest.cu
   IntSetTest.cu
+  ScanTest.cu
   StringFunctionsTest.cu
 )
 

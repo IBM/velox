@@ -20,8 +20,8 @@
 #include "velox/connectors/hive/iceberg/IcebergColumnHandle.h"
 #include "velox/connectors/hive/iceberg/IcebergDataFileStatistics.h"
 #include "velox/connectors/hive/iceberg/IcebergStatsCollector.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/FileMetadata.h"
-#include "velox/dwio/common/ParquetFieldId.h"
 
 namespace facebook::velox::connector::hive::iceberg {
 
@@ -39,7 +39,7 @@ class IcebergParquetStatsCollector : public IcebergStatsCollector {
   /// Returns the Parquet field IDs for all input columns.
   /// The field IDs are written to the Parquet data file's column metadata.
   /// The return object describes a multi-column input.
-  const parquet::ParquetFieldId& parquetFieldIds() const {
+  const dwio::common::FieldId& parquetFieldIds() const {
     return parquetFieldIds_;
   }
 
@@ -71,9 +71,9 @@ class IcebergParquetStatsCollector : public IcebergStatsCollector {
   }
 
   // Hierarchical Parquet field IDs for all input columns. A single
-  // ParquetFieldId can describe all the columns including their nested
+  // FieldId can describe all the columns including their nested
   // children.
-  parquet::ParquetFieldId parquetFieldIds_;
+  dwio::common::FieldId parquetFieldIds_;
 
   // Set of field IDs for which bounds collection should be skipped.
   // This includes MAP and ARRAY types and all their descendants.

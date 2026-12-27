@@ -37,10 +37,7 @@ PlanNodeStats& PlanNodeStats::operator+=(const PlanNodeStats& another) {
   addInputTiming.add(another.addInputTiming);
   getOutputTiming.add(another.getOutputTiming);
   finishTiming.add(another.finishTiming);
-  cpuWallTiming.add(another.addInputTiming);
-  cpuWallTiming.add(another.getOutputTiming);
-  cpuWallTiming.add(another.finishTiming);
-  cpuWallTiming.add(another.isBlockedTiming);
+  cpuWallTiming.add(another.cpuWallTiming);
 
   backgroundTiming.add(another.backgroundTiming);
 
@@ -136,10 +133,7 @@ void PlanNodeStats::addTotals(const OperatorStats& stats, bool gateByBoundary) {
   addInputTiming.add(stats.addInputTiming);
   getOutputTiming.add(stats.getOutputTiming);
   finishTiming.add(stats.finishTiming);
-  cpuWallTiming.add(stats.addInputTiming);
-  cpuWallTiming.add(stats.getOutputTiming);
-  cpuWallTiming.add(stats.finishTiming);
-  cpuWallTiming.add(stats.isBlockedTiming);
+  cpuWallTiming.add(stats.driverTiming());
 
   backgroundTiming.add(stats.backgroundTiming);
 
@@ -202,8 +196,10 @@ std::string PlanNodeStats::toString(
   if (physicalWrittenBytes > 0) {
     out << ", Physical written output: " << succinctBytes(physicalWrittenBytes);
   }
-  out << ", Cpu time: " << succinctNanos(cpuWallTiming.cpuNanos)
-      << ", Wall time: " << succinctNanos(cpuWallTiming.wallNanos)
+  auto totalTiming = cpuWallTiming;
+  totalTiming.add(backgroundTiming);
+  out << ", Cpu time: " << succinctNanos(totalTiming.cpuNanos)
+      << ", Wall time: " << succinctNanos(totalTiming.wallNanos)
       << ", Blocked wall time: " << succinctNanos(blockedWallNanos)
       << ", Peak memory: " << succinctBytes(peakMemoryBytes)
       << ", Memory allocations: " << numMemoryAllocations;
@@ -226,13 +222,14 @@ std::string PlanNodeStats::toString(
         << folly::join(',', dynamicFilterStats.producerNodeIds);
   }
 
-  out << ", CPU breakdown: B/I/O/F "
+  out << ", CPU breakdown: B/I/O/F/Bg "
       << fmt::format(
-             "({}/{}/{}/{})",
+             "({}/{}/{}/{}/{})",
              succinctNanos(isBlockedTiming.cpuNanos),
              succinctNanos(addInputTiming.cpuNanos),
              succinctNanos(getOutputTiming.cpuNanos),
-             succinctNanos(finishTiming.cpuNanos));
+             succinctNanos(finishTiming.cpuNanos),
+             succinctNanos(backgroundTiming.cpuNanos));
 
   if (includeRuntimeStats) {
     out << ", Runtime stats: (";

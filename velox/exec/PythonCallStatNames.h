@@ -33,9 +33,6 @@ struct PythonCallStatNames {
   static constexpr std::string_view kFunctionWallNanos =
       "pythonFunctionWallNanos";
 
-  /// CPU time of the worker process, user and system.
-  static constexpr std::string_view kWorkerCpuNanos = "pythonWorkerCpuNanos";
-
   /// Peak resident memory of the worker process.
   static constexpr std::string_view kWorkerPeakMemoryBytes =
       "pythonWorkerPeakMemoryBytes";

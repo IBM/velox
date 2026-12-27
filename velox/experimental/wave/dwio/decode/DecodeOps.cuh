@@ -538,6 +538,18 @@ __device__ bool testFloatingPointRange(
   return true;
 }
 
+// Returns true if the 128-bit value of 'high' and 'low' is within the
+// inclusive 'bounds'.
+template <typename Bounds>
+__device__ bool inWideRange(const Bounds& bounds, int64_t high, uint64_t low) {
+  const auto& lower = bounds[0];
+  const auto& upper = bounds[1];
+  if (high < lower.high || (high == lower.high && low < lower.low)) {
+    return false;
+  }
+  return high < upper.high || (high == upper.high && low <= upper.low);
+}
+
 /// Tests the filter of 'op' on the non-null value 'data'. Integers of any
 /// width are tested as int64_t. A float or double is in 'data' as its bits,
 /// in an int32_t or int64_t. Nulls are tested by the caller with
@@ -584,6 +596,11 @@ __device__ bool testFilter(const GpuDecode* op, T data) {
                filter.hashSet.size,
                static_cast<int64_t>(data)) ==
         (kFilterKind == WaveFilterKind::kBigintHash);
+  } else if constexpr (kFilterKind == WaveFilterKind::kHugeintRange) {
+    return inWideRange(filter.wideRange, data.high, data.low);
+  } else if constexpr (kFilterKind == WaveFilterKind::kTimestampRange) {
+    return inWideRange(
+        filter.wideRange, data.seconds, static_cast<uint64_t>(data.nanos));
   } else {
     return true;
   }

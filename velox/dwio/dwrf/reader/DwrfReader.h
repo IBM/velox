@@ -240,7 +240,7 @@ class DwrfRowReader : public StrideIndexProvider,
 
   dwio::common::UnitLoaderStats unitLoadStats_;
 
-  // Set to true after clearing filter caches, i.e. adding a dynamic filter.
+  // Set to true after seeking or clearing filter caches.
   // Causes filters to be re-evaluated against stride stats on next stride
   // instead of next stripe.
   bool recomputeStridesToSkip_{false};

@@ -1271,10 +1271,9 @@ int32_t DateTimeFormatter::format(
   int64_t offset = 0;
   Timestamp t = timestamp;
   if (timezone != nullptr) {
-    const auto utcSeconds = timestamp.getSeconds();
-    t.toTimezone(*timezone);
-
-    offset = t.getSeconds() - utcSeconds;
+    offset = timezone->utcOffset(std::chrono::seconds(timestamp.getSeconds()))
+                 .count();
+    t = Timestamp(timestamp.getSeconds() + offset, timestamp.getNanos());
   }
   const auto timePoint = t.toTimePointMs(allowOverflow);
   const auto daysTimePoint = date::floor<date::days>(timePoint);

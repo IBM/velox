@@ -634,6 +634,13 @@ TEST_F(ApproxPercentileAggregateTest, singleRow) {
   testGlobalAgg<int32_t>(values, 1.0, 0, 42);
 }
 
+TEST_F(ApproxPercentileAggregateTest, alias) {
+  AggregationTester(*this)
+      .inputs(makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 4, 5})}))
+      .aggregates({"spark_percentile_approx(c0, 0.5)"})
+      .assertResults(makeRowVector({makeFlatVector<int32_t>({3})}));
+}
+
 // Test large dataset for stress testing.
 TEST_F(ApproxPercentileAggregateTest, largeDataset) {
   vector_size_t size = 100'000;

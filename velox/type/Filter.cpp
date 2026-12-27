@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@
 #include "velox/type/Filter.h"
 
 #include "velox/common/EnumDefine.h"
+#include "velox/common/serialization/NativeSerdeIO.h"
 
 namespace facebook::velox::common {
 
@@ -433,6 +435,44 @@ std::unique_ptr<Filter> BigintValuesUsingBloomFilter::clone(
           newNullAllowed,
           blocks_,
           exact_ ? exact_->clone(newNullAllowed) : nullptr));
+}
+
+void BigintValuesUsingBloomFilter::serializeBinary(std::string& out) const {
+  VELOX_CHECK_NULL(
+      exact_, "Serialization of a merged bloom filter is not supported");
+  common::NativeStringWriter writer(out);
+  writer.writeValue<bool>(nullAllowed());
+  writer.writeValue<uint32_t>(xsimd::batch<uint32_t>::size);
+  writer.writeValue<uint32_t>(blocks_.size());
+  for (const auto& block : blocks_) {
+    for (auto word : block.data) {
+      writer.writeValue<uint32_t>(word);
+    }
+  }
+}
+
+std::unique_ptr<Filter> BigintValuesUsingBloomFilter::deserializeBinary(
+    std::string_view data) {
+  common::NativeStringReader reader(data);
+  const auto nullAllowed = reader.readValue<bool>();
+  const auto simdWidth = reader.readValue<uint32_t>();
+  VELOX_USER_CHECK_EQ(
+      simdWidth,
+      xsimd::batch<uint32_t>::size,
+      "Cannot deserialize BigintValuesUsingBloomFilter serialized on hardware with different SIMD length");
+  const auto numBlocks = reader.readValue<uint32_t>();
+  std::vector<SplitBlockBloomFilter::Block> blocks(numBlocks);
+  for (auto& block : blocks) {
+    for (auto& word : block.data) {
+      word = reader.readValue<uint32_t>();
+    }
+  }
+  VELOX_USER_CHECK(
+      reader.atEnd(),
+      "Trailing bytes in BigintValuesUsingBloomFilter binary data");
+  return std::unique_ptr<BigintValuesUsingBloomFilter>(
+      new BigintValuesUsingBloomFilter(
+          nullAllowed, std::move(blocks), /*exact=*/nullptr));
 }
 
 bool BigintValuesUsingBloomFilter::testingEquals(const Filter& other) const {
@@ -3155,30 +3195,35 @@ std::unique_ptr<Filter> tryMergeFloatingPointRanges(
       });
 }
 
+// Returns a MultiRange of the byte ranges and sets of byte values in
+// 'disjuncts', ranges first, or nullptr if a disjunct is of another kind.
 std::unique_ptr<Filter> tryMergeBytesRanges(
     std::vector<std::unique_ptr<Filter>>& disjuncts) {
   if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return isBytesRange(filter);
+        return isBytesRange(filter) || isBytesValues(filter);
       })) {
     return nullptr;
   }
 
   const bool nullAllowed = isNullAllowed(disjuncts);
-  std::sort(
-      disjuncts.begin(), disjuncts.end(), [](const auto& lhs, const auto& rhs) {
-        const auto* lhsRange = lhs->template as<BytesRange>();
-        const auto* rhsRange = rhs->template as<BytesRange>();
-        if (lhsRange->isLowerUnbounded() && rhsRange->isLowerUnbounded()) {
-          return false;
-        }
-        if (lhsRange->isLowerUnbounded()) {
-          return true;
-        }
-        if (rhsRange->isLowerUnbounded()) {
-          return false;
-        }
-        return lhsRange->lower() < rhsRange->lower();
+  const auto values = std::stable_partition(
+      disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return isBytesRange(filter);
       });
+  std::sort(disjuncts.begin(), values, [](const auto& lhs, const auto& rhs) {
+    const auto* lhsRange = lhs->template as<BytesRange>();
+    const auto* rhsRange = rhs->template as<BytesRange>();
+    if (lhsRange->isLowerUnbounded() && rhsRange->isLowerUnbounded()) {
+      return false;
+    }
+    if (lhsRange->isLowerUnbounded()) {
+      return true;
+    }
+    if (rhsRange->isLowerUnbounded()) {
+      return false;
+    }
+    return lhsRange->lower() < rhsRange->lower();
+  });
   return std::make_unique<MultiRange>(std::move(disjuncts), nullAllowed);
 }
 
@@ -3617,6 +3662,15 @@ std::unique_ptr<BytesRange>
 Filter::betweenExclusive(std::string min, std::string max, bool nullAllowed) {
   return std::make_unique<BytesRange>(
       std::move(min), false, true, std::move(max), false, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange> Filter::betweenUpperExclusive(
+    std::string min,
+    std::string max,
+    bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      std::move(min), false, false, std::move(max), false, true, nullAllowed);
 }
 
 // static

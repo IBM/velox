@@ -173,6 +173,21 @@ class NimbleIndexProjector {
       BlockCache* blockCache,
       const velox::dwio::common::ReaderOptions& options);
 
+  /// Creates a projector that reads the stripe data of `file` through
+  /// `dataInput`, for a caller that already holds `tablet`, the open tablet of
+  /// `file`, such as an index reader that reads its lookups through a
+  /// projector. The projection must have been built from the schema of
+  /// `tablet`. ReaderOptions::coLoadKeyStreams() selects the co-load, and
+  /// `readFlatMapFieldAsStruct` the struct output, as create() above
+  /// describes.
+  static std::unique_ptr<NimbleIndexProjector> create(
+      std::shared_ptr<const TabletReader> tablet,
+      std::shared_ptr<velox::ReadFile> file,
+      std::unique_ptr<DataInput> dataInput,
+      std::shared_ptr<const NimbleTypeProjection> projection,
+      folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
+      const velox::dwio::common::ReaderOptions& options);
+
   /// Options for controlling projection behavior.
   ///
   /// The three limits below (maxRows, maxBytes, maxRowsPerRequest) only bound
@@ -244,6 +259,14 @@ class NimbleIndexProjector {
     /// lookup does in a chunk of more than four rows. Both settings return the
     /// same rows.
     bool zeroCopyStrings{false};
+    /// Caps the projected stream bytes that co_projectRows() holds loaded at
+    /// once. It loads the planned stripes in batches that stay within the cap,
+    /// at least one stripe each, and decodes each batch and releases its
+    /// streams before it loads the next. 0 loads every planned stripe at once.
+    /// projectStreams() and co-loads load every stripe at once, because their
+    /// output or their planning holds all of them. With zeroCopyStrings, the
+    /// result still keeps the loaded bytes that its strings point into.
+    uint64_t maxLoadBytes{0};
   };
 
   /// Serialized output for a single request.
@@ -364,7 +387,7 @@ class NimbleIndexProjector {
   }
 
   /// Returns the projected nimble schema. Preserves encoding-specific types
-  /// (ArrayWithOffsets, SlidingWindowMap, FlatMap) from the file schema.
+  /// (ArrayWithOffsets, MapWithOffsets, FlatMap) from the file schema.
   /// Clients need this to build a Deserializer for the output data.
   const std::shared_ptr<const Type>& projectedNimbleType() const {
     return projection_->nimbleType;
@@ -398,6 +421,10 @@ class NimbleIndexProjector {
     /// from, such as the stripe of a missing key, or a stripe past where the
     /// limits or a request's Options::maxRowsPerRequest stop the projection.
     uint32_t numLoadedStripes{0};
+    /// Number of loads that read the streams of planned stripes, other than
+    /// co-loads, which numKeyStreamCoLoads counts. A co_projectRows() call
+    /// makes several when Options::maxLoadBytes splits its stripes.
+    uint32_t numStreamLoads{0};
     /// Number of read stripes serialized through stream slicing.
     uint32_t numSlicedStripes{0};
     /// Total rows read from storage (entire stripe row counts). Includes
@@ -429,7 +456,8 @@ class NimbleIndexProjector {
     velox::CpuWallTiming prepareTiming;
     /// Time spent loading stripe stream data from tablet.
     velox::CpuWallTiming scanTiming;
-    /// Time spent serializing projected streams into kTablet format.
+    /// Time spent producing projection output, excluding stripe stream loads.
+    /// Each projection call contributes one sample when timing is enabled.
     velox::CpuWallTiming projectionTiming;
 
     /// Returns a readable summary of counters and timings.
@@ -463,7 +491,7 @@ class NimbleIndexProjector {
       const velox::CpuWallTiming& timing);
 
   NimbleIndexProjector(
-      std::shared_ptr<TabletReader> tablet,
+      std::shared_ptr<const TabletReader> tablet,
       std::shared_ptr<velox::ReadFile> file,
       std::unique_ptr<DataInput> dataInput,
       std::shared_ptr<const NimbleTypeProjection> projection,
@@ -478,6 +506,15 @@ class NimbleIndexProjector {
     uint32_t requestIndex{};
     // Stripe-relative row range, already intersected with stripe boundaries.
     RowRange rowRange;
+  };
+
+  // The rows of one request in a stripe, which co_projectRows() reads together
+  // with the rows of the other requests in one scattered read.
+  struct RequestRange {
+    // Stripe-relative rows of the request.
+    RowRange rows;
+    // Output row of the first row of 'rows'.
+    velox::vector_size_t outputRow{};
   };
 
   // CSR (compressed sparse row) layout mapping stripes to request row ranges.
@@ -613,7 +650,7 @@ class NimbleIndexProjector {
 
   // Points ctx_.dataInputIndices of each planned stripe at the streams that
   // loadCoLoadedStreams() loaded for it, which must have loaded every planned
-  // stripe, in place of loadStripeStreams(). Drops the key streams and the
+  // stripe, in place of loadStripeBatch(). Drops the key streams and the
   // streams of the loaded stripes that prepareStripes() trimmed, then clears
   // what the co-load recorded.
   void assignCoLoadedStreams();
@@ -723,9 +760,20 @@ class NimbleIndexProjector {
   // stripe-group metadata.
   void prepareStripes();
 
-  // Enqueues all projected streams from ctx_.plan into DataInput and issues a
-  // single coalesced load() call.
-  void loadStripeStreams();
+  // Enqueues the projected streams of the planned stripes at offsets
+  // [beginOffset, endOffset) of ctx_.plan into DataInput and issues a single
+  // coalesced load() call.
+  void loadStripeBatch(size_t beginOffset, size_t endOffset);
+
+  // Releases the streams that loadStripeBatch() loaded for the planned stripes
+  // at offsets [beginOffset, endOffset), so the next batch loads into new
+  // buffers instead of adding to them.
+  void releaseStripeBatch(size_t beginOffset, size_t endOffset);
+
+  // Returns the end offset of the batch of planned stripes that starts at
+  // 'beginOffset' and whose projected stream bytes stay within 'maxLoadBytes',
+  // at least one stripe. 0 takes every remaining stripe.
+  size_t stripeBatchEnd(size_t beginOffset, uint64_t maxLoadBytes) const;
 
   // Starts a load group for the stripe at 'stripeOffset' in the file, which
   // spans 'stripeSize' bytes when DataInput is cached, and enqueues each of
@@ -769,6 +817,13 @@ class NimbleIndexProjector {
   // same way. A co-load of key streams loads the stripes before the lookup
   // instead of after the plan.
   void loadStripes(
+      const index::IndexLookup::LookupRequest& request,
+      const Options& options);
+
+  // Resolves the request's stripes and plans them, as loadStripes() does,
+  // without loading the streams of the planned stripes. Returns true when a
+  // co-load has loaded them while planning.
+  bool planStripes(
       const index::IndexLookup::LookupRequest& request,
       const Options& options);
 
@@ -864,7 +919,7 @@ class NimbleIndexProjector {
 
   // Keeps the source file alive throughout projected stripe loads.
   const std::shared_ptr<velox::ReadFile> file_;
-  const std::shared_ptr<TabletReader> tablet_;
+  const std::shared_ptr<const TabletReader> tablet_;
   const std::shared_ptr<velox::io::IoStatistics> ioStats_;
   // Owned by the caller throughout reads and asynchronous cleanup.
   velox::memory::MemoryPool* const pool_;
@@ -943,7 +998,7 @@ class NimbleIndexProjector {
     std::vector<std::optional<std::string>> resumeKeys;
     // Flat array of enqueue indices, logically
     // [stripeOffset * numProjectedStreams + streamIndex]. nullopt for absent
-    // streams. Populated by loadStripeStreams(). loadCoLoadedStreams()
+    // streams. Populated by loadStripeBatch(). loadCoLoadedStreams()
     // populates it by stripe positions in coLoadedStripes instead, in the
     // layout of coLoadedStreams, with the key stream of each stripe after its
     // projected streams. assignCoLoadedStreams() then turns it into the offsets
@@ -1027,6 +1082,15 @@ class NimbleIndexProjector {
     PackScratch packScratch;
     // Reusable loaded-stream views filled while packing one stripe.
     StripeStreamViews streamViewsScratch;
+    // Reusable ranges of the scattered reads of one stripe in co_projectRows().
+    // 'requestRanges' holds the ranges left to read, sorted by start row. A
+    // read takes each range that does not overlap the one before it, and
+    // moves the others to 'deferredRanges' for the next read. 'sourceRanges'
+    // and 'outputRanges' hold the ranges of the current read.
+    std::vector<RequestRange> requestRanges;
+    std::vector<RequestRange> deferredRanges;
+    std::vector<RowRange> sourceRanges;
+    std::vector<velox::BaseVector::CopyRange> outputRanges;
   };
   ProjectionContext ctx_;
 

@@ -101,6 +101,9 @@ class TabletWriter {
     // Maximum string or binary value length retained in per-chunk bounds.
     uint32_t maxChunkStringStatSize{
         ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize};
+    // Records the order of each stream's chunk bounds in each stripe. Only V2
+    // chunk stats record it.
+    bool recordChunkBoundaryOrder{false};
     // Selects how per-stripe-group stream offsets/sizes are serialized (default
     // kRaw); see StripeGroup::EncodingLayout.
     StripeGroup::EncodingLayout stripeGroupEncodingLayout{

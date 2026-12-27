@@ -537,6 +537,74 @@ TEST_F(ExprToSubfieldFilterTest, like) {
   ASSERT_FALSE(filter);
 }
 
+TEST_F(ExprToSubfieldFilterTest, startsWith) {
+  const auto rowType = ROW({"a", "b"}, VARCHAR());
+  const auto verify = [&](const std::string& expression,
+                          bool negated,
+                          std::unique_ptr<common::Filter> expected) {
+    SCOPED_TRACE(fmt::format("{} negated: {}", expression, negated));
+    auto [subfield, filter] =
+        toSubfieldFilter(parseCallExpr(expression, rowType), negated);
+    ASSERT_TRUE(filter);
+    validateSubfield(subfield, {"a"});
+    VELOX_ASSERT_FILTER(expected, filter);
+  };
+  const auto notBetweenUpperExclusive = [](std::string lower,
+                                           std::string upper) {
+    return std::make_unique<common::NegatedBytesRange>(
+        std::move(lower),
+        /*lowerUnbounded=*/false,
+        /*lowerExclusive=*/false,
+        std::move(upper),
+        /*upperUnbounded=*/false,
+        /*upperExclusive=*/true,
+        /*nullAllowed=*/false);
+  };
+
+  verify(
+      "starts_with(a, 'foo')",
+      false,
+      common::Filter::betweenUpperExclusive("foo", "fop"));
+  verify("starts_with(a, 'foo')", true, notBetweenUpperExclusive("foo", "fop"));
+
+  // The strings that start with 'a\xFF\xFF' are below 'b'.
+  const std::string highBytes = "cast(from_hex('61FFFF') as varchar)";
+  verify(
+      fmt::format("starts_with(a, {})", highBytes),
+      false,
+      common::Filter::betweenUpperExclusive("a\xFF\xFF", "b"));
+  verify(
+      fmt::format("starts_with(a, {})", highBytes),
+      true,
+      notBetweenUpperExclusive("a\xFF\xFF", "b"));
+
+  // The strings that start with '\xFF' have no upper bound.
+  const std::string allHighBytes = "cast(from_hex('FF') as varchar)";
+  verify(
+      fmt::format("starts_with(a, {})", allHighBytes),
+      false,
+      common::Filter::greaterThanOrEqual("\xFF"));
+  verify(
+      fmt::format("starts_with(a, {})", allHighBytes),
+      true,
+      common::Filter::lessThan("\xFF"));
+
+  // Every string starts with the empty string.
+  verify("starts_with(a, '')", false, common::Filter::isNotNull());
+  verify("starts_with(a, '')", true, std::make_unique<common::AlwaysFalse>());
+
+  // No string starts with NULL.
+  verify(
+      "starts_with(a, cast(null as varchar))",
+      false,
+      std::make_unique<common::AlwaysFalse>());
+
+  // A prefix that is not a constant gives no filter.
+  ASSERT_FALSE(
+      toSubfieldFilter(parseCallExpr("starts_with(a, b)", rowType), false)
+          .second);
+}
+
 TEST_F(ExprToSubfieldFilterTest, nonConstant) {
   auto call = parseCallExpr("a = b + 1", ROW({"a", "b"}, BIGINT()));
   auto [subfield, filter] = toSubfieldFilter(call, /*negated=*/false);
@@ -943,6 +1011,24 @@ TEST_F(ExprToSubfieldFilterTest, extractFiltersDisjuncts) {
     ASSERT_EQ(filters.begin()->first, Subfield("c0"));
     VELOX_ASSERT_FILTER(
         common::Filter::between(1, 12), filters.begin()->second);
+  }
+
+  {
+    auto expr = parseExpr(
+        "c3 = 'x' or starts_with(c3, 'x__')",
+        ROW({"c0", "c1", "c2", "c3"},
+            {BIGINT(), BIGINT(), DECIMAL(20, 0), VARCHAR()}));
+    common::SubfieldFilters filters;
+    double sampleRate = 1;
+    auto remaining = extractFilters(expr, filters, sampleRate);
+    ASSERT_TRUE(remaining == nullptr);
+    ASSERT_EQ(filters.size(), 1);
+    ASSERT_EQ(filters.begin()->first, Subfield("c3"));
+    VELOX_ASSERT_FILTER(
+        common::Filter::orFilter<common::Filter>(
+            common::Filter::betweenUpperExclusive("x__", "x_`"),
+            common::Filter::equal("x")),
+        filters.begin()->second);
   }
 
   {

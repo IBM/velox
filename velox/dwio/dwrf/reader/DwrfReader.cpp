@@ -16,6 +16,7 @@
 
 #include "velox/dwio/dwrf/reader/DwrfReader.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 
@@ -456,6 +457,7 @@ uint64_t DwrfRowReader::seekToRow(uint64_t rowNumber) {
     return 0;
   }
   nextRowNumber_.reset();
+  recomputeStridesToSkip_ = true;
 
   // If we are reading only a portion of the file (bounded by firstStripe_ and
   // stripeCeiling_), seeking before or after the portion of interest should
@@ -653,8 +655,9 @@ void DwrfRowReader::readNext(
 }
 
 uint64_t DwrfRowReader::skip(uint64_t numValues) {
-  if (getSelectiveColumnReader()) {
-    return getSelectiveColumnReader()->skip(numValues);
+  if (auto& reader = getSelectiveColumnReader()) {
+    reader->seekTo(reader->readOffset() + numValues, false);
+    return numValues;
   } else {
     return getColumnReader()->skip(numValues);
   }
@@ -1009,22 +1012,25 @@ void DwrfReader::updateColumnNamesFromTableSchema() {
 
 namespace {
 
+// Key of the field-ID attributes Iceberg writes, which Iceberg reads without
+// setting ReaderOptions::fieldIdAttributeKey().
 constexpr std::string_view kIcebergFieldIdKey{"iceberg.id"};
 
 using AttributesByNode = std::
     unordered_map<uint32_t, std::vector<std::pair<std::string, std::string>>>;
 
-// Returns the Iceberg field id ("iceberg.id") attribute on the schema node with
-// the given pre-order id, if present and parseable.
-std::optional<int32_t> icebergFieldId(
+// Returns the field ID in the attribute 'key' of the schema node with the given
+// pre-order ID, if present and parseable.
+std::optional<int32_t> fieldIdOf(
     const AttributesByNode& attributesByNode,
-    uint32_t nodeId) {
+    uint32_t nodeId,
+    std::string_view key) {
   auto it = attributesByNode.find(nodeId);
   if (it == attributesByNode.end()) {
     return std::nullopt;
   }
-  for (const auto& [key, value] : it->second) {
-    if (key == kIcebergFieldIdKey) {
+  for (const auto& [attributeKey, value] : it->second) {
+    if (attributeKey == key) {
       int32_t parsed = 0;
       const auto* begin = value.data();
       const auto* end = begin + value.size();
@@ -1037,92 +1043,6 @@ std::optional<int32_t> icebergFieldId(
   return std::nullopt;
 }
 
-// Recursively rebuilds the file node's type, renaming file columns to the
-// requested (table) names that share their Iceberg field id. 'tableType' is the
-// matched requested node and 'tableChildFieldIds' holds its children's field id
-// trees. File columns without a matching requested field id are renamed to a
-// non-colliding sentinel so a downstream name match cannot bind them (this is
-// what makes drop + re-add of a column with the same name resolve correctly).
-TypePtr renameByFieldId(
-    const dwio::common::TypeWithId& fileNode,
-    const AttributesByNode& attributesByNode,
-    const TypePtr& tableType,
-    const std::vector<dwio::common::ParquetFieldId>& tableChildFieldIds) {
-  const auto& fileType = fileNode.type();
-  if (fileType->kind() != tableType->kind()) {
-    return fileType;
-  }
-
-  if (fileType->isRow()) {
-    const auto& tableRow = tableType->asRow();
-    const auto numTableChildren =
-        std::min<size_t>(tableRow.size(), tableChildFieldIds.size());
-    std::unordered_map<int32_t, size_t> tableChildByFieldId;
-    tableChildByFieldId.reserve(numTableChildren);
-    for (size_t j = 0; j < numTableChildren; ++j) {
-      tableChildByFieldId.emplace(tableChildFieldIds[j].fieldId, j);
-    }
-
-    std::vector<std::string> names;
-    std::vector<TypePtr> types;
-    names.reserve(fileNode.size());
-    types.reserve(fileNode.size());
-    for (size_t i = 0; i < fileNode.size(); ++i) {
-      const auto& fileChild = *fileNode.childAt(static_cast<uint32_t>(i));
-      const auto fieldId = icebergFieldId(attributesByNode, fileChild.id());
-      std::optional<size_t> tableChildIdx;
-      if (fieldId.has_value()) {
-        auto match = tableChildByFieldId.find(*fieldId);
-        if (match != tableChildByFieldId.end()) {
-          tableChildIdx = match->second;
-        }
-      }
-      if (tableChildIdx.has_value()) {
-        names.push_back(tableRow.nameOf(static_cast<uint32_t>(*tableChildIdx)));
-        types.push_back(renameByFieldId(
-            fileChild,
-            attributesByNode,
-            tableRow.childAt(static_cast<uint32_t>(*tableChildIdx)),
-            tableChildFieldIds[*tableChildIdx].children));
-      } else {
-        names.push_back(fmt::format("$dwrf_unmatched_{}", fileChild.id()));
-        types.push_back(fileChild.type());
-      }
-    }
-    return ROW(std::move(names), std::move(types));
-  }
-
-  if (fileType->isArray()) {
-    if (tableChildFieldIds.empty() || fileNode.size() == 0) {
-      return fileType;
-    }
-    return ARRAY(renameByFieldId(
-        *fileNode.childAt(0),
-        attributesByNode,
-        tableType->asArray().elementType(),
-        tableChildFieldIds[0].children));
-  }
-
-  if (fileType->isMap()) {
-    if (tableChildFieldIds.size() < 2 || fileNode.size() < 2) {
-      return fileType;
-    }
-    auto keyType = renameByFieldId(
-        *fileNode.childAt(0),
-        attributesByNode,
-        tableType->asMap().keyType(),
-        tableChildFieldIds[0].children);
-    auto valueType = renameByFieldId(
-        *fileNode.childAt(1),
-        attributesByNode,
-        tableType->asMap().valueType(),
-        tableChildFieldIds[1].children);
-    return MAP(std::move(keyType), std::move(valueType));
-  }
-
-  return fileType;
-}
-
 } // namespace
 
 void DwrfReader::updateColumnNamesFromFieldIds() {
@@ -1130,15 +1050,25 @@ void DwrfReader::updateColumnNamesFromFieldIds() {
   const auto& tableSchema = options.fileSchema();
   const auto& fieldIds = options.fieldIds();
   const auto& footer = readerBase_->footer();
-  // Field ids are carried as "iceberg.id" attributes on the footer types, in
-  // either the DWRF or ORC proto variant (Iceberg manifest-tags DWRF as ORC).
+  // Field ids are carried as attributes on the footer types, in either the
+  // DWRF or ORC proto variant (Iceberg manifest-tags DWRF as ORC).
   const auto attributesByNode = ProtoUtils::readAttributes(footer);
-  if (attributesByNode.empty()) {
-    // The file carries no Iceberg field-id attributes (written before field-id
-    // support, by a non-Iceberg writer, or a Hive-migrated table). Field-id
-    // resolution is impossible, so fall back to position-based name mapping
-    // (rename file columns to the requested table names by position), matching
-    // the behavior used for non-field-id column mapping. This keeps
+  const std::string_view key = options.fieldIdAttributeKey().empty()
+      ? kIcebergFieldIdKey
+      : std::string_view(options.fieldIdAttributeKey());
+  // With required field IDs, the file fails below on its first column.
+  if (std::none_of(
+          attributesByNode.begin(),
+          attributesByNode.end(),
+          [&](const auto& node) {
+            return fieldIdOf(attributesByNode, node.first, key).has_value();
+          }) &&
+      !options.requireFieldIds()) {
+    // The file carries no field ids under 'key' (written before field-id
+    // support, by a writer without field ids, or a Hive-migrated table).
+    // Field-id resolution is impossible, so fall back to position-based name
+    // mapping (rename file columns to the requested table names by position),
+    // matching the behavior used for non-field-id column mapping. This keeps
     // physically-present columns bound to the file instead of being treated as
     // missing and wrongly filled with defaults/nulls.
     updateColumnNamesFromTableSchema();
@@ -1147,8 +1077,13 @@ void DwrfReader::updateColumnNamesFromFieldIds() {
 
   const auto fileWithId =
       dwio::common::TypeWithId::create(readerBase_->schema());
-  auto renamed =
-      renameByFieldId(*fileWithId, attributesByNode, tableSchema, fieldIds);
+  auto renamed = dwio::common::Reader::renameColumnsByFieldId(
+      *fileWithId,
+      [&](uint32_t nodeId) { return fieldIdOf(attributesByNode, nodeId, key); },
+      tableSchema,
+      fieldIds,
+      options.requireFieldIds(),
+      readerBase_->bufferedInput().getName());
   readerBase_->setSchema(std::dynamic_pointer_cast<const RowType>(renamed));
 }
 

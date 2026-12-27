@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -99,13 +100,21 @@ class PythonWorker {
     uint64_t functionWallNanos{0};
   };
 
-  /// CPU time and peak resident memory of the worker process.
+  /// CPU time, busy time and resident memory of the worker process.
   struct ProcessStats {
     /// User and system CPU time.
     uint64_t cpuNanos{0};
 
+    /// Wall time the worker was busy: from when it is sent SETUP until it is
+    /// ready, and while a batch it was sent has no result yet. Stops growing
+    /// at END and at stop().
+    uint64_t busyWallNanos{0};
+
     /// Peak resident memory.
     uint64_t peakMemoryBytes{0};
+
+    /// Current resident memory. Zero when no worker process is running.
+    uint64_t residentMemoryBytes{0};
   };
 
   /// Starts the worker in the background and returns without waiting.
@@ -141,10 +150,10 @@ class PythonWorker {
   /// modules they import, once it is ready.
   std::optional<uint64_t> unpickleNanos() const;
 
-  /// Returns the worker process's CPU time and peak resident memory. Once the
-  /// worker answered END, these are the final values it reported. Otherwise
-  /// they are read from /proc while the process is this worker's; after stop()
-  /// they are the last values read.
+  /// Returns the worker process's CPU time, busy time and resident memory.
+  /// Once the worker answered END, CPU time and peak memory are the final
+  /// values it reported. Otherwise they are read from /proc while the process
+  /// is this worker's; after stop() they are the last values read.
   ProcessStats processStats();
 
   /// Returns the bytes of the results received and not yet returned by
@@ -176,6 +185,12 @@ class PythonWorker {
   // Fulfills the promises receive() handed out. Unlocks 'lock'.
   void fulfillPromises(std::unique_lock<std::mutex>& lock);
 
+  // Starts a busy period unless one is running. Requires 'mutex_'.
+  void startBusy();
+
+  // Ends the busy period if one is running. Requires 'mutex_'.
+  void endBusy();
+
   // The pool the conversions to and from Arrow allocate in.
   memory::MemoryPool* const pool_;
   // The environment to start the worker in, and its resolvers.
@@ -201,7 +216,7 @@ class PythonWorker {
   // The promises receive() handed out, fulfilled when a RESULT arrives or the
   // worker fails or stops.
   std::vector<ContinuePromise> promises_;
-  // BATCH messages sent and RESULT messages received.
+  // BATCH messages sent or being sent, and RESULT messages received.
   uint64_t numBatchesSent_{0};
   uint64_t numResults_{0};
   // Set by finish(): send END after the queued batches.
@@ -215,6 +230,10 @@ class PythonWorker {
   std::optional<uint64_t> unpickleNanos_;
   // The final stats the worker reported in END.
   std::optional<ProcessStats> finalStats_;
+  // The start of the current busy period; unset while the worker is idle.
+  std::optional<std::chrono::steady_clock::time_point> busySince_;
+  // Wall time of the busy periods that ended.
+  uint64_t busyWallNanos_{0};
   // Set by the first stop().
   bool stopped_{false};
   // The executor's end of the socket pair; -1 until the process starts.

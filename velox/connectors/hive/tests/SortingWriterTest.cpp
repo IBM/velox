@@ -20,7 +20,7 @@
 #include <tuple>
 
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/sort/ExternalSorter.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -103,7 +103,7 @@ class SortingWriterTest : public testing::Test,
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
   }
 
-  std::unique_ptr<SortBuffer> createSortBuffer() {
+  std::unique_ptr<ExternalSorter> createExternalSorter() {
     const RowTypePtr inputType =
         ROW({{"c0", BIGINT()}, {"c1", INTEGER()}, {"c2", VARCHAR()}});
 
@@ -114,9 +114,10 @@ class SortingWriterTest : public testing::Test,
     const velox::common::PrefixSortConfig prefixSortConfig{
         std::numeric_limits<uint32_t>::max(),
         std::numeric_limits<uint32_t>::max(),
-        12};
+        12,
+        false};
 
-    return std::make_unique<SortBuffer>(
+    return std::make_unique<ExternalSorter>(
         inputType,
         sortColumnIndices,
         sortCompareFlags,
@@ -146,7 +147,7 @@ class SortingWriterTest : public testing::Test,
   }
 
   // Keys ascending, then timestamp descending, then value ascending.
-  std::unique_ptr<SortBuffer> createKeyedSortBuffer() {
+  std::unique_ptr<ExternalSorter> createKeyedExternalSorter() {
     const std::vector<column_index_t> sortColumnIndices{0, 1, 2, 3, 4};
     const CompareFlags ascending{
         true, true, false, CompareFlags::NullHandlingMode::kNullAsValue};
@@ -157,8 +158,9 @@ class SortingWriterTest : public testing::Test,
     const velox::common::PrefixSortConfig prefixSortConfig{
         std::numeric_limits<uint32_t>::max(),
         std::numeric_limits<uint32_t>::max(),
-        12};
-    return std::make_unique<SortBuffer>(
+        12,
+        false};
+    return std::make_unique<ExternalSorter>(
         keyedType(),
         sortColumnIndices,
         sortCompareFlags,
@@ -222,7 +224,7 @@ TEST_F(SortingWriterTest, largeRowSizeExceedsMaxOutputBytes) {
   auto mockWriter = std::make_unique<MockWriter>();
   auto mockWriterPtr = mockWriter.get();
 
-  auto sortBuffer = createSortBuffer();
+  auto sorter = createExternalSorter();
 
   const vector_size_t maxOutputRowsConfig = 1000;
   const uint64_t maxOutputBytesConfig = 1;
@@ -230,7 +232,7 @@ TEST_F(SortingWriterTest, largeRowSizeExceedsMaxOutputBytes) {
 
   SortingWriter sortingWriter(
       std::move(mockWriter),
-      std::move(sortBuffer),
+      std::move(sorter),
       {},
       maxOutputRowsConfig,
       maxOutputBytesConfig,
@@ -247,7 +249,7 @@ TEST_F(SortingWriterTest, dedupeKeepsWinnerPerKey) {
   auto* written = mockWriter.get();
   SortingWriter writer(
       std::move(mockWriter),
-      createKeyedSortBuffer(),
+      createKeyedExternalSorter(),
       {0, 1, 2},
       1'024,
       10 << 20,
@@ -271,7 +273,7 @@ TEST_F(SortingWriterTest, dedupeAcrossOutputBatches) {
   // One row per output batch puts every duplicate across a boundary.
   SortingWriter writer(
       std::move(mockWriter),
-      createKeyedSortBuffer(),
+      createKeyedExternalSorter(),
       {0, 1, 2},
       1,
       10 << 20,
@@ -294,7 +296,7 @@ TEST_F(SortingWriterTest, dedupeAcrossOutputBatchesWithLongKeys) {
   auto* written = mockWriter.get();
   SortingWriter writer(
       std::move(mockWriter),
-      createKeyedSortBuffer(),
+      createKeyedExternalSorter(),
       {0, 1, 2},
       1,
       10 << 20,
@@ -322,7 +324,7 @@ TEST_F(SortingWriterTest, dedupeKeyRunSpansManyOutputBatches) {
   // Two rows per output batch leave whole batches that repeat the last key.
   SortingWriter writer(
       std::move(mockWriter),
-      createKeyedSortBuffer(),
+      createKeyedExternalSorter(),
       {0, 1, 2},
       2,
       10 << 20,
@@ -350,7 +352,7 @@ TEST_F(SortingWriterTest, dedupeTreatsNullKeysAsEqual) {
   auto* written = mockWriter.get();
   SortingWriter writer(
       std::move(mockWriter),
-      createKeyedSortBuffer(),
+      createKeyedExternalSorter(),
       {0, 1, 2},
       1'024,
       10 << 20,
@@ -383,7 +385,7 @@ TEST_F(SortingWriterTest, dedupeDisabledKeepsAllRows) {
   auto* written = mockWriter.get();
   SortingWriter writer(
       std::move(mockWriter),
-      createKeyedSortBuffer(),
+      createKeyedExternalSorter(),
       {},
       1'024,
       10 << 20,
@@ -401,7 +403,7 @@ TEST_F(SortingWriterTest, dedupeWithoutDuplicatesKeepsBatchUnchanged) {
   auto* written = mockWriter.get();
   SortingWriter writer(
       std::move(mockWriter),
-      createKeyedSortBuffer(),
+      createKeyedExternalSorter(),
       {0, 1, 2},
       1'024,
       10 << 20,

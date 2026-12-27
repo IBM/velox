@@ -128,11 +128,19 @@ TextWriter::TextWriter(
       bufferedWriterSink_(
           std::make_unique<BufferedWriterSink>(
               std::move(sink),
+              // Install the writer memory reclaimer so that a capacity growth
+              // from the driver thread suspends the driver during memory
+              // arbitration. A child pool may have a reclaimer only if its
+              // parent has one.
               options->memoryPool->addLeafChild(
                   fmt::format(
                       "{}.text_writer_node.{}",
                       options->memoryPool->name(),
-                      folly::to<std::string>(folly::Random::rand64()))),
+                      folly::to<std::string>(folly::Random::rand64())),
+                  /*threadSafe=*/true,
+                  options->memoryPool->reclaimer() != nullptr
+                      ? options->memoryReclaimerFactory()
+                      : nullptr),
               options->defaultFlushCount)),
       headerLineCount_(options->headerLineCount),
       serDeOptions_(serDeOptions) {

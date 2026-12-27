@@ -20,9 +20,11 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TempFilePath.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/PythonCallStatNames.h"
 #include "velox/exec/python/PythonEnvironmentResolver.h"
+#include "velox/exec/python/PythonWorker.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -89,6 +91,7 @@ class PythonCallTest : public HiveConnectorTestBase {
  protected:
   static void SetUpTestCase() {
     HiveConnectorTestBase::SetUpTestCase();
+    common::testutil::TestValue::enable();
     pythonVersion_ = interpreterVersion();
   }
 
@@ -102,12 +105,17 @@ class PythonCallTest : public HiveConnectorTestBase {
   // Returns an AssertQueryBuilder for 'plan' whose query resolves file://
   // environments.
   AssertQueryBuilder makeQuery(const core::PlanNodePtr& plan) {
+    AssertQueryBuilder builder(plan);
+    builder.queryCtx(makeQueryCtx());
+    return builder;
+  }
+
+  // Returns a QueryCtx that resolves file:// environments.
+  std::shared_ptr<core::QueryCtx> makeQueryCtx() {
     auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
     queryCtx->setRegistry(
         PythonEnvironmentResolvers::kRegistryKey, fileResolvers());
-    AssertQueryBuilder builder(plan);
-    builder.queryCtx(queryCtx);
-    return builder;
+    return queryCtx;
   }
 
   // Returns resolvers that resolve file:// environments.
@@ -139,7 +147,8 @@ TEST_F(PythonCallTest, basic) {
   const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
   EXPECT_EQ(stats.customCount(PythonCallStatNames::kFunctionWallNanos), 2);
   EXPECT_GT(stats.customSum(PythonCallStatNames::kUnpickleWallNanos), 0);
-  EXPECT_GT(stats.customSum(PythonCallStatNames::kWorkerCpuNanos), 0);
+  EXPECT_GT(stats.backgroundTiming.cpuNanos, 0);
+  EXPECT_GT(stats.backgroundTiming.wallNanos, 0);
   EXPECT_GT(stats.customSum(PythonCallStatNames::kWorkerPeakMemoryBytes), 0);
 }
 
@@ -228,7 +237,7 @@ TEST_F(PythonCallTest, lazyInput) {
 
   makeQuery(plan)
       .config(core::QueryConfig::kTableScanOutputBatchRowsOverride, "2")
-      .config(core::QueryConfig::kPythonCallMaxPendingBatches, "4")
+      .config(core::QueryConfig::kPythonCallMaxPendingBatches, 4)
       .split(scanId, makeHiveConnectorSplit(file))
       .assertResults(makeRowVector({
           input->childAt(0),
@@ -571,15 +580,95 @@ TEST_F(PythonCallTest, workerMemoryLimit) {
   queryCtx->setRegistry(
       PythonEnvironmentResolvers::kRegistryKey, fileResolvers());
 
+  // The worker's memory is sampled after each batch is sent and each result is
+  // received. With two batches and at most one pending, the worker is running
+  // when the first result arrives. With one batch, it may have exited by then.
+  const auto input = makeRowVector({makeFlatVector<std::string>({"a"})});
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(
           startPlan()
-              .values(makeRowVector({makeFlatVector<std::string>({"a"})}))
+              .values({input, input})
               .pythonCall(registry(), {"len(c0)"})
               .planNode())
           .queryCtx(queryCtx)
+          .config(core::QueryConfig::kPythonCallMaxPendingBatches, 1)
           .countResults(),
-      "Python worker memory exceeds what the query may use");
+      "Exceeded memory pool capacity");
+}
+
+DEBUG_ONLY_TEST_F(PythonCallTest, fluctuatingWorkerMemory) {
+  const auto queryCtx = makeQueryCtx();
+
+  // The worker reports 64MB of resident memory in its first sample and 16MB
+  // after that, with a 64MB peak. Before each sample, records the query's
+  // memory, which includes the charge for the previous sample.
+  constexpr uint64_t kMB{1 << 20};
+  std::vector<int64_t> usedBytes;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::PythonCall::accountForWorker",
+      std::function<void(PythonWorker::ProcessStats*)>([&](auto* stats) {
+        usedBytes.push_back(queryCtx->pool()->usedBytes());
+        stats->peakMemoryBytes = 64 * kMB;
+        stats->residentMemoryBytes =
+            usedBytes.size() == 1 ? 64 * kMB : 16 * kMB;
+      }));
+
+  AssertQueryBuilder(
+      startPlan()
+          .values(
+              {makeRowVector({makeFlatVector<std::string>({"a"})}),
+               makeRowVector({makeFlatVector<std::string>({"bb"})})})
+          .pythonCall(registry(), {"len(c0) AS n"})
+          .planNode())
+      .queryCtx(queryCtx)
+      .config(core::QueryConfig::kPythonCallMaxPendingBatches, 1)
+      .countResults();
+
+  // Samples follow each batch sent and each result received.
+  ASSERT_EQ(usedBytes.size(), 4);
+  EXPECT_GE(usedBytes[1], 64 * kMB);
+  // Charging the peak would keep the query at 64MB or more.
+  EXPECT_LT(usedBytes[3], 32 * kMB);
+}
+
+DEBUG_ONLY_TEST_F(PythonCallTest, workerTime) {
+  // The worker reports 1000s of CPU and 2000s of busy time more in each
+  // sample. Samples follow each batch sent and each result received. The real
+  // stats read at close are far lower than the last sample and add nothing.
+  constexpr uint64_t kStep{1'000'000'000'000};
+  int numSamples{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::PythonCall::accountForWorker",
+      std::function<void(PythonWorker::ProcessStats*)>([&](auto* stats) {
+        ++numSamples;
+        stats->cpuNanos = numSamples * kStep;
+        stats->busyWallNanos = numSamples * 2 * kStep;
+      }));
+
+  const auto plan =
+      startPlan()
+          .values(
+              {makeRowVector({makeFlatVector<std::string>({"a"})}),
+               makeRowVector({makeFlatVector<std::string>({"bb"})})})
+          .pythonCall(registry(), {"len(c0) AS n"})
+          .planNode();
+  const auto task =
+      makeQuery(plan)
+          .config(core::QueryConfig::kPythonCallMaxPendingBatches, 1)
+          .assertResults(makeRowVector({
+              makeFlatVector<std::string>({"a", "bb"}),
+              makeFlatVector<int64_t>({1, 2}),
+          }));
+
+  ASSERT_EQ(numSamples, 4);
+  const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  EXPECT_EQ(
+      stats.backgroundTiming,
+      (CpuWallTiming{
+          .count = 4,
+          .wallNanos = 8 * kStep,
+          .cpuNanos = 4 * kStep,
+      }));
 }
 
 TEST_F(PythonCallTest, queryResolvers) {

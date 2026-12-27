@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Type.h"
@@ -159,6 +160,9 @@ TEST_F(StringTest, chr) {
   EXPECT_EQ(chr(0x100), std::string("\0", 1));
   EXPECT_EQ(chr(0x1100), std::string("\0", 1));
   EXPECT_EQ(chr(0x20), "\x20");
+  EXPECT_EQ(
+      evaluateOnce<std::string>("\"char\"(c0)", std::optional<int64_t>(0x20)),
+      "\x20");
   EXPECT_EQ(chr(0x100 + 0x20), "\x20");
   EXPECT_EQ(chr(0x80), "\xC2\x80");
   EXPECT_EQ(chr(0x100 + 0x80), "\xC2\x80");
@@ -366,6 +370,17 @@ TEST_F(StringTest, levenshtein) {
 
   EXPECT_EQ(levenshtein("", "", 0), 0);
 
+  // Verify that levenshtein returns -1 for any negative threshold.
+  EXPECT_EQ(levenshtein("", "", -1), -1);
+  EXPECT_EQ(levenshtein("abc", "", -1), -1);
+  EXPECT_EQ(levenshtein("", "ab", -2), -1);
+  EXPECT_EQ(levenshtein("千世", "", -1), -1);
+  EXPECT_EQ(levenshtein("abc", "abc", -1), -1);
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_EQ(levenshtein("", "", kMin), -1);
+  EXPECT_EQ(levenshtein("abc", "", kMin), -1);
+  EXPECT_EQ(levenshtein("abc", "abc", kMin), -1);
+
   EXPECT_EQ(levenshtein("aaapppp", "", 8), 7);
   EXPECT_EQ(levenshtein("aaapppp", "", 7), 7);
   EXPECT_EQ(levenshtein("aaapppp", "", 6), -1);
@@ -455,18 +470,25 @@ TEST_F(StringTest, elt) {
   // Out-of-range index throws with ANSI mode enabled.
   queryCtx_->testingOverrideConfigUnsafe(
       {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
-  VELOX_ASSERT_THROW(
-      elt(0, "a", "b", "c"), "Index is out of bounds: 0. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      elt(0, "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
+      "Index is out of bounds: 0. Number of inputs: 3");
+  VELOX_ASSERT_USER_THROW_CODE(
       elt(-1, "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
       "Index is out of bounds: -1. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
-      elt(4, "a", "b", "c"), "Index is out of bounds: 4. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      elt(4, "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
+      "Index is out of bounds: 4. Number of inputs: 3");
+  VELOX_ASSERT_USER_THROW_CODE(
       elt(std::numeric_limits<int32_t>::min(), "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
       "Index is out of bounds: -2147483648. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       elt(std::numeric_limits<int32_t>::max(), "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
       "Index is out of bounds: 2147483647. Number of inputs: 3");
   EXPECT_EQ(elt(2, "hello", "world", "!"), "world");
   EXPECT_EQ(elt(std::nullopt, "a", "b", "c"), std::nullopt);
@@ -879,6 +901,16 @@ TEST_F(StringTest, lengthString) {
   EXPECT_EQ(length("1"), 1);
   EXPECT_EQ(length("😋"), 1);
   EXPECT_EQ(length("😋😋"), 2);
+  EXPECT_EQ(
+      evaluateOnce<int32_t>(
+          "char_length(c0)", std::optional<std::string>("😋😋")),
+      2);
+  EXPECT_EQ(
+      evaluateOnce<int32_t>(
+          "character_length(c0)", std::optional<std::string>("😋😋")),
+      2);
+  EXPECT_EQ(
+      evaluateOnce<int32_t>("len(c0)", std::optional<std::string>("😋😋")), 2);
   // Consists of five codepoints.
   EXPECT_EQ(length(kWomanFacepalmingLightSkinTone), 5);
   EXPECT_EQ(length("1234567890abdef"), 15);
@@ -1219,6 +1251,10 @@ TEST_F(StringTest, sha1) {
   EXPECT_EQ(sha1(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
   EXPECT_EQ(sha1("Spark"), "85f5955f4b27a9a4c2aab6ffe5d7189fc298b92c");
   EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "sha(c0)", VARBINARY(), std::optional<std::string>("Spark")),
+      "85f5955f4b27a9a4c2aab6ffe5d7189fc298b92c");
+  EXPECT_EQ(
       sha1("0123456789abcdefghijklmnopqrstuvwxyz"),
       "a26704c04fc5f10db5aab58468035531cc542485");
 }
@@ -1355,6 +1391,12 @@ TEST_F(StringTest, substring) {
   EXPECT_EQ(substring("example", 0), "example");
   EXPECT_EQ(substring("example", 1), "example");
   EXPECT_EQ(substring("example", 2), "xample");
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "substr(c0, c1)",
+          std::optional<std::string>("example"),
+          std::optional<int32_t>(2)),
+      "xample");
   EXPECT_EQ(substring("example", 8), "");
   EXPECT_EQ(substring("example", 2147483647), "");
   EXPECT_EQ(substring("example", -2), "le");
@@ -1396,6 +1438,13 @@ TEST_F(StringTest, locate) {
   EXPECT_EQ(locate("aa", "aaads", 1), 1);
   EXPECT_EQ(locate("aa", "aaads", 0), 0);
   EXPECT_EQ(locate("aa", "aaads", 2), 2);
+  EXPECT_EQ(
+      evaluateOnce<int32_t>(
+          "\"position\"(c0, c1, c2)",
+          std::optional<std::string>("aa"),
+          std::optional<std::string>("aaads"),
+          std::optional<int32_t>(2)),
+      2);
   EXPECT_EQ(locate("aa", "aaads", 3), 0);
   EXPECT_EQ(locate("aa", "aaads", -3), 0);
   EXPECT_EQ(locate("de", "aaads", 1), 0);
@@ -1461,6 +1510,14 @@ TEST_F(StringTest, substringIndex) {
   EXPECT_EQ(substringIndex("aaaaa", "aa", 0), "");
   EXPECT_EQ(substringIndex("aaaaa", "aa", 5), "aaaaa");
   EXPECT_EQ(substringIndex("aaaaa", "aa", -5), "aaaaa");
+
+  // The minimum count asks for 2^31 delimiters, more than these inputs have,
+  // so each call returns the input string.
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_EQ(substringIndex("www.apache.org", ".", kMin), "www.apache.org");
+  EXPECT_EQ(substringIndex("大千世界大千世界", "千", kMin), "大千世界大千世界");
+  EXPECT_EQ(substringIndex("||||||", "|||", kMin), "||||||");
+  EXPECT_EQ(substringIndex("", ".", kMin), "");
 }
 
 TEST_F(StringTest, translate) {

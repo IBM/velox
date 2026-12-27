@@ -94,6 +94,14 @@ void CudfIcebergDataSource::setFromDataSource(
 
 std::unique_ptr<CudfSplitReader>
 CudfIcebergDataSource::createCudfSplitReader() {
+  // No CudfSplitReader::setHostRowGroupPruning() here, on purpose: cuDF's
+  // statistics pass prunes the row groups of Iceberg splits
+  // (velox-foundation/velox#20173). The host test finds a filtered column in
+  // the file by its table name and tests the table's subfield filters as they
+  // are. An Iceberg column is identified by its field id, so after a rename
+  // the file column of that name can be another column. The split reader also
+  // folds or defers the filters on injected columns per split, so the filter
+  // it pushes can differ from the table's.
   return std::make_unique<CudfIcebergSplitReader>(
       split_,
       icebergSplit_,

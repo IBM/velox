@@ -42,7 +42,7 @@ TEST(WriterOptionsAdapterTest, icebergColumnHandleCarriesMetadata) {
       "u",
       HiveColumnHandle::ColumnType::kRegular,
       VARBINARY(),
-      parquet::ParquetFieldId{/*fieldId*/ 5, /*children*/ {}},
+      dwio::common::FieldId{/*fieldId*/ 5, /*children*/ {}},
       /*requiredSubfields*/ {},
       /*initialDefaultValue*/ std::nullopt,
       metadata);
@@ -57,7 +57,7 @@ TEST(WriterOptionsAdapterTest, icebergColumnHandleCarriesMetadata) {
       "a",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      parquet::ParquetFieldId{/*fieldId*/ 1, /*children*/ {}});
+      dwio::common::FieldId{/*fieldId*/ 1, /*children*/ {}});
   EXPECT_TRUE(legacyHandle.icebergMetadata().empty());
 }
 

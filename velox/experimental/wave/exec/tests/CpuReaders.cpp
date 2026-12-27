@@ -15,12 +15,14 @@
  */
 
 #include "velox/dwio/nimble/reader/NimbleReaderFactory.h"
+#include "velox/dwio/parquet/RegisterParquetReader.h"
 #include "velox/experimental/wave/exec/tests/TrainingDataGenerator.h"
 
 namespace facebook::velox::wave::test {
 
 void registerCpuReaders() {
   velox::nimble::registerNimbleReaderFactory();
+  parquet::registerParquetReaderFactory();
 }
 
 } // namespace facebook::velox::wave::test

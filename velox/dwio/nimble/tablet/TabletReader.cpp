@@ -87,9 +87,7 @@ TabletReader::Options TabletReader::configureOptions(
   tabletOptions.preloadOptionalSections = {
       std::string(kSchemaSection), std::string(kVectorizedStatsSection)};
   tabletOptions.loadClusterIndex = options.loadClusterIndex();
-  if (!options.clusterIndexName().empty()) {
-    tabletOptions.clusterIndexName = options.clusterIndexName();
-  }
+  tabletOptions.clusterIndexName = options.clusterIndexName();
   tabletOptions.preloadIndex = options.preloadIndex();
   tabletOptions.loadChunkStats = options.loadChunkStats();
   if (tabletOptions.loadChunkStats) {
@@ -737,7 +735,19 @@ void TabletReader::initStripes(
     return;
   }
 
+  const auto stripeBytes = stripes_->content();
+  flatbuffers::Verifier verifier{
+      reinterpret_cast<const uint8_t*>(stripeBytes.data()), stripeBytes.size()};
+  NIMBLE_CHECK_FILE(
+      verifier.VerifyBuffer<serialization::Stripes>(nullptr),
+      "Corrupt stripes section.");
   const auto* stripes = stripesRoot(*stripes_);
+  NIMBLE_CHECK_FILE_NOT_NULL(
+      stripes->row_counts(), "Stripe row counts is null.");
+  NIMBLE_CHECK_FILE_NOT_NULL(stripes->offsets(), "Stripe offsets is null.");
+  NIMBLE_CHECK_FILE_NOT_NULL(stripes->sizes(), "Stripe sizes is null.");
+  NIMBLE_CHECK_FILE_NOT_NULL(
+      stripes->group_indices(), "Stripe group indices is null.");
 
   stripeCount_ = stripes->row_counts()->size();
   NIMBLE_CHECK_GT(stripeCount_, 0, "Unexpected stripe count");
@@ -1416,14 +1426,15 @@ bool TabletReader::hasIndexSection() const {
   return hasOptionalSection(std::string{kIndexSection});
 }
 
-const index::IndexDescriptor* TabletReader::findIndexDescriptor(
-    index::IndexFamily family,
-    std::string_view indexName) const {
-  NIMBLE_CHECK(!indexName.empty(), "Index name cannot be empty");
+const index::IndexDescriptor* TabletReader::findClusterIndexDescriptor() const {
   for (const auto& descriptor : indexDescriptors_) {
-    if (descriptor.family == family && descriptor.name == indexName) {
-      return &descriptor;
+    if (descriptor.family != index::IndexFamily::Cluster) {
+      continue;
     }
+    if (!clusterIndexName_.empty() && descriptor.name != clusterIndexName_) {
+      return nullptr;
+    }
+    return &descriptor;
   }
   return nullptr;
 }
@@ -1447,6 +1458,7 @@ void TabletReader::initIndexDescriptors() {
   NIMBLE_CHECK_NOT_NULL(indexes);
   NIMBLE_CHECK_GT(indexes->size(), 0u, "Index section contains no descriptors");
 
+  bool hasClusterIndex{false};
   for (const auto* descriptor : *indexes) {
     NIMBLE_CHECK_NOT_NULL(descriptor);
     const auto* name = descriptor->name();
@@ -1458,13 +1470,11 @@ void TabletReader::initIndexDescriptors() {
         .name = name->str(),
         .root = toMetadataSection(indexRoot)};
     if (indexDescriptor.family == index::IndexFamily::Cluster) {
-      for (const auto& existing : indexDescriptors_) {
-        NIMBLE_CHECK(
-            existing.family != index::IndexFamily::Cluster ||
-                existing.name != indexDescriptor.name,
-            "Nimble file contains multiple cluster indexes named '{}'",
-            indexDescriptor.name);
-      }
+      NIMBLE_CHECK_FILE(
+          !hasClusterIndex,
+          "Nimble file must not contain more than one cluster index: {}",
+          indexDescriptor.name);
+      hasClusterIndex = true;
     }
     indexDescriptors_.emplace_back(std::move(indexDescriptor));
   }
@@ -1480,8 +1490,7 @@ void TabletReader::initClusterIndex() {
     return;
   }
 
-  const auto* clusterIndex =
-      findIndexDescriptor(index::IndexFamily::Cluster, clusterIndexName_);
+  const auto* clusterIndex = findClusterIndexDescriptor();
   if (clusterIndex == nullptr) {
     return;
   }

@@ -941,6 +941,38 @@ TEST_F(BitUtilTest, roundUp) {
   }
 }
 
+TEST_F(BitUtilTest, roundDown) {
+  struct {
+    uint64_t value;
+    uint64_t factor;
+    uint64_t expected;
+
+    std::string debugString() const {
+      return fmt::format(
+          "value: {}, factor: {}, expected: {}", value, factor, expected);
+    }
+  } testSettings[] = {
+      {0, 8, 0},
+      {7, 8, 0},
+      {8, 8, 8},
+      {10, 1, 10},
+      {10, 3, 9},
+      {10, 4, 8},
+      {10, 10, 10},
+      {10, 11, 0},
+      {15, 8, 8},
+      {16, 8, 16},
+      {56, 8, 56},
+      {63, 8, 56},
+  };
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    ASSERT_EQ(
+        bits::roundDown(testData.value, testData.factor), testData.expected);
+  }
+}
+
 TEST_F(BitUtilTest, divRoundUp) {
   struct {
     uint64_t value;

@@ -15,6 +15,7 @@
  */
 #include "velox/experimental/ucx-exchange/tests/SourceDriverMock.h"
 #include <cudf/utilities/default_stream.hpp>
+#include <chrono>
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 
@@ -67,6 +68,7 @@ SourceDriverMock::SourceDriverMock(
 }
 
 void SourceDriverMock::run() {
+  stopRequested_ = false;
   threads_.clear();
   for (uint32_t driver = 0; driver < numDrivers_; ++driver) {
     threads_.emplace_back(
@@ -86,19 +88,16 @@ void SourceDriverMock::sendAllData(UcxPartitionedOutput* partitionedOutput) {
   auto* pool = partitionedOutput->pool();
 
   for (uint32_t chunk = 0; chunk < numChunks_; ++chunk) {
+    if (stopRequested_) {
+      return;
+    }
     // 1. Create CudfVector with test data using makeCudfVector helper
     auto cudfVector = makeCudfVector(
         pool, numRowsPerChunk_, rowType, tableGenerator_, stream);
 
-    // 2. Check isBlocked() - if blocked, wait on future
-    while (true) {
-      ContinueFuture future;
-      auto blocked = partitionedOutput->isBlocked(&future);
-      if (blocked == exec::BlockingReason::kNotBlocked) {
-        break;
-      }
-      // Wait for the operator to become unblocked
-      future.wait();
+    // 2. Wait for output capacity, unless the sink has already finished.
+    if (!waitUntilUnblocked(partitionedOutput)) {
+      return;
     }
 
     // 3. Call addInput() now that we're not blocked
@@ -115,15 +114,31 @@ void SourceDriverMock::sendAllData(UcxPartitionedOutput* partitionedOutput) {
 
   // Continue calling getOutput() until finished
   while (!partitionedOutput->isFinished()) {
-    ContinueFuture future;
-    auto blocked = partitionedOutput->isBlocked(&future);
-    if (blocked != exec::BlockingReason::kNotBlocked) {
-      future.wait();
+    if (!waitUntilUnblocked(partitionedOutput)) {
+      return;
     }
     partitionedOutput->getOutput();
   }
 
   VLOG(3) << "SourceDriverMock: driver finished";
+}
+
+bool SourceDriverMock::waitUntilUnblocked(
+    UcxPartitionedOutput* partitionedOutput) {
+  while (!stopRequested_) {
+    ContinueFuture future;
+    if (partitionedOutput->isBlocked(&future) ==
+        exec::BlockingReason::kNotBlocked) {
+      return !stopRequested_;
+    }
+    while (!future.isReady()) {
+      if (stopRequested_) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  return false;
 }
 
 void SourceDriverMock::joinThreads() {

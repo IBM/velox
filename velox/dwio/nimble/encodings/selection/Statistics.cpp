@@ -17,6 +17,9 @@
 #include "velox/dwio/nimble/common/StatsUtil.h"
 #include "velox/dwio/nimble/common/Types.h"
 
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -25,6 +28,10 @@
 #include "velox/common/base/SimdUtil.h"
 
 namespace facebook::nimble {
+
+uint64_t detail::hashLongString(std::string_view value) {
+  return XXH3_64bits(value.data(), value.size());
+}
 
 namespace {
 
@@ -64,13 +71,31 @@ denseRangeSize(T minValue, T maxValue, size_t valueCount) {
   return static_cast<uint32_t>(rangeDistance) + 1;
 }
 
+// Returns how many unique values populateHashUniqueCounts() reserves room for.
+// NOTE: There is no science behind a third of the values. Just trying to
+// minimize internal allocations... A growing map hashes its keys again, which
+// costs the most for long strings, so those get room for every value. Long
+// strings fit few values in a chunk, which keeps that room small.
+template <typename T, typename InputType>
+size_t uniqueCountsReservation(std::span<const InputType> values) {
+  if constexpr (nimble::isStringType<T>()) {
+    uint64_t totalBytes{0};
+    for (const auto& value : values) {
+      totalBytes += value.size();
+    }
+    if (totalBytes >
+        values.size() * detail::StringValueHash::kMaxShortStringBytes) {
+      return values.size();
+    }
+  }
+  return values.size() / 3;
+}
+
 template <typename T, typename InputType>
 MapType<T, InputType> populateHashUniqueCounts(
     std::span<const InputType> values) {
   MapType<T, InputType> uniqueCounts;
-  // NOTE: There is no science behind the reservation size. Just trying to
-  // minimize internal allocations...
-  uniqueCounts.reserve(values.size() / 3);
+  uniqueCounts.reserve(uniqueCountsReservation<T>(values));
   for (auto i = 0; i < values.size(); ++i) {
     ++uniqueCounts[values[i]];
   }

@@ -17,8 +17,8 @@
 #pragma once
 
 #include "velox/exec/HashPartitionFunction.h"
-#include "velox/exec/PrefixSort.h"
 #include "velox/exec/Spiller.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/exec/window/SortWindowBuild.h"
 
 namespace facebook::velox::exec::window {

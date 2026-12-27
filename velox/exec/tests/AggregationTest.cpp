@@ -31,10 +31,10 @@
 #include "velox/exec/GroupingSet.h"
 #include "velox/exec/HashAggregation.h"
 #include "velox/exec/PlanNodeStats.h"
-#include "velox/exec/PrefixSort.h"
 #include "velox/exec/StreamingAggregation.h"
 #include "velox/exec/Values.h"
-#include "velox/exec/prefixsort/PrefixSortEncoder.h"
+#include "velox/exec/sort/KeyNormalizer.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/BackpressureTestNode.h"
@@ -2660,25 +2660,19 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
       {true, 0, 0, 0},
       {false, 0, 0, 0},
       {true,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() -
-           1,
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() - 1,
        0,
        0},
       {false,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() -
-           1,
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() - 1,
        0,
        0},
       {true,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-           .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value(),
        0,
        1},
       {false,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-           .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value(),
        0,
        0},
       {true, 1'000'000, 0, 4},
@@ -2686,97 +2680,57 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
       {true, 1'000'000, 1'000'000, 0},
       {false, 1'000'000, 1'000'000, 0},
       {true,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value(),
        0,
        2},
       {false,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value(),
        0,
        0},
       {true,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value(),
        1'000'000,
        0},
       {false,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value(),
        1'000'000,
        0},
       {true,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::BIGINT, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::BIGINT, 12, false).value(),
        0,
        2},
       {false,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::BIGINT, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::BIGINT, 12, false).value(),
        0,
        0},
       {true,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::BIGINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value() -
-           1,
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::BIGINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value() - 1,
        0,
        2},
       {false,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::BIGINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value() -
-           1,
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::BIGINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value() - 1,
        0,
        0},
       {true,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::BIGINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::BIGINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value(),
        0,
        3},
       {false,
-       prefixsort::PrefixSortEncoder::encodedSize(TypeKind::SMALLINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::BIGINT, 12, false)
-               .value() +
-           prefixsort::PrefixSortEncoder::encodedSize(
-               TypeKind::INTEGER, 12, false)
-               .value(),
+       KeyNormalizer::encodedSize(TypeKind::SMALLINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::BIGINT, 12, false).value() +
+           KeyNormalizer::encodedSize(TypeKind::INTEGER, 12, false).value(),
        0,
        0}};
 
@@ -2796,6 +2750,7 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
               .config(
                   QueryConfig::kSpillPrefixSortEnabled,
                   testData.prefixSortSpillEnabled)
+              .config(QueryConfig::kPrefixSortPackedPrefixEnabled, false)
               .config(QueryConfig::kPrefixSortMinRows, testData.minNumRows)
               .config(
                   QueryConfig::kPrefixSortNormalizedKeyMaxBytes,
@@ -2807,18 +2762,17 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
       checkSpillStats(stats, true);
       if (testData.expectedNumPrefixSortKeys > 0) {
         ASSERT_GE(
-            stats.customSum(PrefixSort::kNumPrefixSortKeys),
+            stats.customSum(RowSorter::kNumPrefixSortKeys),
             testData.expectedNumPrefixSortKeys);
         ASSERT_EQ(
-            stats.customStat(PrefixSort::kNumPrefixSortKeys).max,
+            stats.customStat(RowSorter::kNumPrefixSortKeys).max,
             testData.expectedNumPrefixSortKeys);
         ASSERT_EQ(
-            stats.customStat(PrefixSort::kNumPrefixSortKeys).min,
+            stats.customStat(RowSorter::kNumPrefixSortKeys).min,
             testData.expectedNumPrefixSortKeys);
       } else {
         ASSERT_EQ(
-            stats.customStats.count(
-                std::string(PrefixSort::kNumPrefixSortKeys)),
+            stats.customStats.count(std::string(RowSorter::kNumPrefixSortKeys)),
             0);
       }
       OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
@@ -2840,6 +2794,43 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
     testPlan(
         plan,
         "SELECT c8, c2, c1, c0, c4, c3, max(c8), max(c2), sum(c1), sum(c0), min(c4), max(c3) FROM tmp GROUP BY 1, 2, 3, 4, 5, 6");
+  }
+
+  // Verify default packed mode normalizes all 6 keys (including both VARCHAR
+  // columns and TINYINT) when spill prefix sort is enabled.
+  {
+    auto spillDirectory = TempDirectoryPath::create();
+    core::PlanNodeId aggrNodeId;
+    auto plan = PlanBuilder()
+                    .values(vectors)
+                    .singleAggregation(
+                        {"c8", "c2", "c1", "c0", "c4", "c3"},
+                        {"max(c8)",
+                         "max(c2)",
+                         "sum(c1)",
+                         "sum(c0)",
+                         "min(c4)",
+                         "max(c3)"},
+                        {})
+                    .capturePlanNodeId(aggrNodeId)
+                    .planNode();
+    TestScopedSpillInjection scopedSpillInjection(100);
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .spillDirectory(spillDirectory->getPath())
+            .config(QueryConfig::kSpillEnabled, true)
+            .config(QueryConfig::kAggregationSpillEnabled, true)
+            .config(QueryConfig::kSpillPrefixSortEnabled, true)
+            .config(QueryConfig::kPrefixSortMinRows, 0)
+            .config(QueryConfig::kPrefixSortNormalizedKeyMaxBytes, 1'000'000)
+            .plan(plan)
+            .assertResults(
+                "SELECT c8, c2, c1, c0, c4, c3, max(c8), max(c2), sum(c1), sum(c0), min(c4), max(c3) FROM tmp GROUP BY 1, 2, 3, 4, 5, 6");
+    auto stats = exec::PlanNodeStats::extract(task->taskStats(), aggrNodeId);
+    checkSpillStats(stats, true);
+    ASSERT_EQ(stats.customStat(RowSorter::kNumPrefixSortKeys).max, 6);
+    ASSERT_EQ(stats.customStat(RowSorter::kNumPrefixSortKeys).min, 6);
+    OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
   }
 }
 

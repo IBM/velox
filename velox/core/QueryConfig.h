@@ -131,11 +131,9 @@ class QueryConfig {
   /// If true, operations that render a TIMESTAMP WITH TIME ZONE ignore the
   /// stored time zone label and use the session time zone, so values that
   /// compare equal produce equal results. If false, they use each value's
-  /// stored time zone label. The timezone_hour and timezone_minute functions
-  /// always report the offset stored in the value. When
-  /// adjust_timestamp_to_session_timezone is false, casts to TIMESTAMP use the
-  /// session zone when this property is true and the stored zone when it is
-  /// false.
+  /// stored time zone label. When adjust_timestamp_to_session_timezone is
+  /// false, casts to TIMESTAMP use the session zone when this property is true
+  /// and the stored zone when it is false.
   VELOX_QUERY_CONFIG_PROPERTY(
       kIgnoreTimeZoneLabel,
       "ignore_time_zone_label",
@@ -826,6 +824,26 @@ class QueryConfig {
       false,
       "Enable prefix sort in spill instead of timsort.")
 
+  /// Maximum scratch memory in bytes per spill run for prefix-sort. 0 means no
+  /// byte limit.
+  VELOX_QUERY_CONFIG(
+      kSpillPrefixSortMaxBytes,
+      spillPrefixSortMaxBytes,
+      "spill_prefixsort_max_bytes",
+      uint64_t,
+      256ULL << 20,
+      "Maximum scratch bytes per spill run for prefix-sort. 0 means no limit.")
+
+  /// Enables parallel single-copy gatherCopy batches during ExternalSorter
+  /// spill merge when a spill executor is configured.
+  VELOX_QUERY_CONFIG(
+      kSpillParallelMergeEnabled,
+      spillParallelMergeEnabled,
+      "spill_parallel_merge_enabled",
+      bool,
+      false,
+      "Enable parallel gatherCopy batches during ExternalSorter spill merge.")
+
   /// Specifies spill write buffer size in bytes. 0 disables buffering.
   VELOX_QUERY_CONFIG(
       kSpillWriteBufferSize,
@@ -954,6 +972,16 @@ class QueryConfig {
       false,
       "Finish hash probe early on empty build table.")
 
+  /// If true, an inner nested loop join with no build rows finishes without
+  /// reading its probe side.
+  VELOX_QUERY_CONFIG(
+      kNestedLoopJoinFinishEarlyOnEmptyBuild,
+      nestedLoopJoinFinishEarlyOnEmptyBuild,
+      "nested_loop_join_finish_early_on_empty_build",
+      bool,
+      false,
+      "Finish an inner nested loop join early on an empty build side.")
+
   /// Whether hash probe can generate any dynamic filter and push down to
   /// upstream operators.
   VELOX_QUERY_CONFIG(
@@ -1005,6 +1033,33 @@ class QueryConfig {
       85,
       "Bypass the build-side Bloom filter if its acceptance percentage meets "
       "or exceeds this value. 0 bypasses the Bloom filter without sampling.")
+
+  /// Maximum number of build-side rows for which hash probe outputs the
+  /// build-side columns as dictionaries over vectors extracted once per hash
+  /// table, instead of copying the values into every output row.  The build
+  /// rows must also average at least
+  /// 'hash_probe_dictionary_build_min_row_bytes'.  Does not apply when
+  /// spilling is enabled.  0 disables.
+  VELOX_QUERY_CONFIG(
+      kHashProbeDictionaryBuildMaxRows,
+      hashProbeDictionaryBuildMaxRows,
+      "hash_probe_dictionary_build_max_rows",
+      uint32_t,
+      0,
+      "Maximum build-side rows for hash probe to output build-side columns as "
+      "dictionaries over vectors extracted once per hash table. 0 disables.")
+
+  /// Minimum average size in bytes of the build-side rows for hash probe to
+  /// output the build-side columns as dictionaries.  See
+  /// 'hash_probe_dictionary_build_max_rows'.
+  VELOX_QUERY_CONFIG(
+      kHashProbeDictionaryBuildMinRowBytes,
+      hashProbeDictionaryBuildMinRowBytes,
+      "hash_probe_dictionary_build_min_row_bytes",
+      uint64_t,
+      0,
+      "Minimum average bytes of build-side rows for hash probe to output "
+      "build-side columns as dictionaries.")
 
   /// The minimum number of table rows that can trigger the parallel hash join
   /// table build.
@@ -1099,6 +1154,19 @@ class QueryConfig {
       uint32_t,
       16,
       "Maximum bytes stored in prefix-sort buffer for a string key.")
+
+  /// Enables variable-length KeyEncoder prefix packing in prefix-sort instead
+  /// of fixed-width per-key slots. When enabled, keys following a string key
+  /// are also normalized and string keys are bounded by
+  /// prefixsort_normalized_key_max_bytes rather than
+  /// prefixsort_max_string_prefix_length.
+  VELOX_QUERY_CONFIG(
+      kPrefixSortPackedPrefixEnabled,
+      prefixSortPackedPrefixEnabled,
+      "prefixsort_packed_prefix_enabled",
+      bool,
+      true,
+      "Enable variable-length KeyEncoder packed prefix-sort mode (keys after strings also normalize; strings are bounded by prefixsort_normalized_key_max_bytes instead of prefixsort_max_string_prefix_length).")
 
   /// Enable query tracing flag.
   VELOX_QUERY_CONFIG(
@@ -1228,7 +1296,7 @@ class QueryConfig {
       "",
       "Regex to match memory pools for allocation callsite tracking.")
 
-  /// Warning threshold in bytes for debug memory pools. Uses toCapacity
+  /// Warning threshold in bytes for debug memory pools. Uses tryToCapacity
   /// for parsing.
   VELOX_QUERY_CONFIG_PROPERTY(
       kDebugMemoryPoolWarnThresholdBytes,
@@ -1786,9 +1854,8 @@ class QueryConfig {
   // Generated by VELOX_QUERY_CONFIG for simple properties above.
 
   uint64_t queryMaxMemoryPerNode() const {
-    return config::toCapacity(
-        get<std::string>(kQueryMaxMemoryPerNode, "0B"),
-        config::CapacityUnit::BYTE);
+    return config_->get<uint64_t>(
+        kQueryMaxMemoryPerNode, 0, config::toCapacityBytes);
   }
 
   uint8_t spillNumPartitionBits() const {
@@ -1809,9 +1876,8 @@ class QueryConfig {
   }
 
   uint64_t debugMemoryPoolWarnThresholdBytes() const {
-    return config::toCapacity(
-        get<std::string>(kDebugMemoryPoolWarnThresholdBytes, "0B"),
-        config::CapacityUnit::BYTE);
+    return config_->get<uint64_t>(
+        kDebugMemoryPoolWarnThresholdBytes, 0, config::toCapacityBytes);
   }
 
   /// Which table scans track the size of the rows they read.

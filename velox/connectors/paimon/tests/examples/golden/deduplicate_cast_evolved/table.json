@@ -1,0 +1,103 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "v",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "w",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 2
+    }
+  }, {
+    "name" : "dec",
+    "type" : "decimal(5,1)",
+    "paimonType" : "DECIMAL(5, 1)",
+    "fieldId" : {
+      "id" : 3
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "v",
+      "type" : "bigint",
+      "paimonType" : "BIGINT",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "w",
+      "type" : "double",
+      "paimonType" : "DOUBLE",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "dec",
+      "type" : "decimal(10,2)",
+      "paimonType" : "DECIMAL(10, 2)",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "v",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "w",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "dec",
+      "type" : "decimal(5,1)",
+      "paimonType" : "DECIMAL(5, 1)",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  } ]
+}

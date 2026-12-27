@@ -291,13 +291,51 @@ bool registerVectorFunction(
     VectorFunctionMetadata metadata,
     bool overwrite,
     std::string_view defaultOwner) {
+  return registerVectorFunction(
+             std::vector<std::string>{std::string(name)},
+             std::move(signatures),
+             std::move(func),
+             std::move(metadata),
+             overwrite,
+             defaultOwner)
+      .front();
+}
+
+std::vector<bool> registerStatefulVectorFunction(
+    const std::vector<std::string>& names,
+    std::vector<FunctionSignaturePtr> signatures,
+    VectorFunctionFactory factory,
+    VectorFunctionMetadata metadata,
+    bool overwrite,
+    std::string_view defaultOwner) {
+  std::vector<bool> inserted;
+  inserted.reserve(names.size());
+  for (const auto& name : names) {
+    inserted.push_back(registerStatefulVectorFunction(
+        name, signatures, factory, metadata, overwrite, defaultOwner));
+  }
+  return inserted;
+}
+
+std::vector<bool> registerVectorFunction(
+    const std::vector<std::string>& names,
+    std::vector<FunctionSignaturePtr> signatures,
+    std::unique_ptr<VectorFunction> func,
+    VectorFunctionMetadata metadata,
+    bool overwrite,
+    std::string_view defaultOwner) {
   std::shared_ptr<VectorFunction> sharedFunc = std::move(func);
   auto factory = [sharedFunc](
                      const auto& /*name*/,
                      const auto& /*vectorArg*/,
                      const auto& /*config*/) { return sharedFunc; };
   return registerStatefulVectorFunction(
-      name, signatures, factory, metadata, overwrite, defaultOwner);
+      names,
+      std::move(signatures),
+      std::move(factory),
+      std::move(metadata),
+      overwrite,
+      defaultOwner);
 }
 
 } // namespace facebook::velox::exec

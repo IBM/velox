@@ -310,6 +310,26 @@ __device__ void filterStructNulls(GpuDecode* op) {
   __syncthreads();
 }
 
+/// Writes the null flags of a struct, from the nulls of the struct and of
+/// the structs that enclose it, which are the levels of the column. The rows
+/// are laid out as writeResult() lays out values without a filter. See
+/// kStructNulls.
+template <int32_t kBlockSize, bool kSparse>
+__device__ void structNulls(GpuDecode* op) {
+  const auto& column = op->column();
+  int32_t nthLoop{0};
+  do {
+    bool valid;
+    const int32_t row = opRow<kBlockSize>(op, kSparse, nthLoop, valid);
+    int32_t structRow = row;
+    if (valid && op->resultNulls) {
+      op->resultNulls[nthLoop * kBlockSize + threadIdx.x] =
+          levelRow(column, structRow) ? kNotNull : kNull;
+    }
+  } while (++nthLoop < op->numRowsPerThread);
+  __syncthreads();
+}
+
 /// Sets bits [begin, end) of 'bits' to 'value'. Other threads may set bits in
 /// the same words.
 inline __device__ void
@@ -413,7 +433,9 @@ __device__ void nestedRows(GpuDecode* op) {
     int32_t start = 0;
     int32_t size = 0;
     if (column.isStruct) {
-      if (nonNull) {
+      // A struct without a nulls stream in the stripe has no aux data and no
+      // nulls of its own. Its vector has nulls if an enclosing struct has.
+      if (nonNull && column.aux != nullptr) {
         RankBitmap nonNulls(column.aux, column.streamRows);
         nonNull = nonNulls.isSet(columnRow);
       }

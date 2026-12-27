@@ -15,15 +15,14 @@
  */
 #include "velox/connectors/paimon/aggregate/SketchAggregators.h"
 
-#include <optional>
 #include <string_view>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/paimon/PaimonHllSketch.h"
 #include "velox/connectors/paimon/PaimonThetaSketch.h"
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/vector/FlatVector.h"
-#include "velox/vector/SimpleVector.h"
 
 namespace facebook::velox::connector::paimon::aggregate {
 namespace {
@@ -42,15 +41,34 @@ class SketchAggregator final : public PaimonFieldAggregator {
         merge_(merge) {}
 
   void reset() override {
-    value_.reset();
+    hasValue_ = false;
+    // Frees the result of the last merge, which can be large.
+    merged_.clear();
+    merged_.shrink_to_fit();
   }
 
   void add(const BaseVector& input, vector_size_t row) override {
-    value_ = merge(std::move(value_), read(input, row));
+    if (isNullAt(input, row)) {
+      return;
+    }
+    if (!hasValue_) {
+      take(input, row);
+      return;
+    }
+    const auto accumulator = bytes();
+    merge(accumulator, valueAt<StringView>(input, row));
   }
 
   void addReversed(const BaseVector& input, vector_size_t row) override {
-    value_ = merge(read(input, row), std::move(value_));
+    if (isNullAt(input, row)) {
+      return;
+    }
+    if (!hasValue_) {
+      take(input, row);
+      return;
+    }
+    const auto accumulator = bytes();
+    merge(valueAt<StringView>(input, row), accumulator);
   }
 
   void retract(const BaseVector& /*input*/, vector_size_t /*row*/) override {
@@ -58,44 +76,52 @@ class SketchAggregator final : public PaimonFieldAggregator {
   }
 
   void set(const BaseVector& input, vector_size_t row) override {
-    value_ = read(input, row);
+    if (isNullAt(input, row)) {
+      hasValue_ = false;
+      return;
+    }
+    take(input, row);
   }
 
   void write(vector_size_t row, BaseVector& output) const override {
-    auto* flatOutput = output.asChecked<FlatVector<StringView>>();
-    if (!value_.has_value()) {
+    auto* flatOutput = output.asUnchecked<FlatVector<StringView>>();
+    if (!hasValue_) {
       flatOutput->setNull(row, true);
       return;
     }
-    flatOutput->set(row, StringView(*value_));
+    flatOutput->set(row, bytes());
   }
 
  private:
-  static std::optional<std::string> read(
-      const BaseVector& input,
-      vector_size_t row) {
-    if (input.isNullAt(row)) {
-      return std::nullopt;
-    }
-    return std::string(
-        input.asUnchecked<SimpleVector<StringView>>()->valueAt(row));
+  // Makes the non-null value at row 'row' of 'input' the accumulator.
+  void take(const BaseVector& input, vector_size_t row) {
+    input_ = {&input, row};
+    hasValue_ = true;
   }
 
-  // FieldHllSketchAgg.agg and FieldThetaSketchAgg.agg.
-  std::optional<std::string> merge(
-      std::optional<std::string> accumulator,
-      std::optional<std::string> input) const {
-    if (!accumulator.has_value() || !input.has_value()) {
-      return accumulator.has_value() ? std::move(accumulator)
-                                     : std::move(input);
-    }
-    return merge_(*accumulator, *input);
+  // Returns the bytes of the non-null accumulator. A StringView of up to 12
+  // bytes holds them itself, so they live as long as the result.
+  StringView bytes() const {
+    return input_.vector != nullptr ? valueAt<StringView>(input_)
+                                    : StringView(merged_);
+  }
+
+  // FieldHllSketchAgg.agg and FieldThetaSketchAgg.agg: makes the union of
+  // 'accumulator' and 'input' the accumulator.
+  void merge(StringView accumulator, StringView input) {
+    merged_ = merge_(accumulator, input);
+    input_ = {};
   }
 
   const std::string function_;
   const std::string column_;
   const Merge merge_;
-  std::optional<std::string> value_;
+  // The accumulator, unless 'hasValue_' is false: the input value 'input_'
+  // refers to until a merge, which keeps the result in 'merged_'. Input
+  // vectors stay alive until write(), so the input value needs no copy.
+  ValueRef input_;
+  std::string merged_;
+  bool hasValue_{false};
 };
 
 } // namespace
@@ -111,7 +137,14 @@ std::unique_ptr<PaimonFieldAggregator> createSketchAggregator(
       function);
   // Java also rejects BINARY, which Velox types cannot tell apart from
   // VARBINARY.
-  checkType(type->kind() == TypeKind::VARBINARY, function, column, type);
+  VELOX_USER_CHECK_EQ(
+      type->kind(),
+      TypeKind::VARBINARY,
+      "Paimon aggregate function {} does not support the type of column "
+      "{}: {}",
+      function,
+      column,
+      type->toString());
   return std::make_unique<SketchAggregator>(
       function,
       column,

@@ -29,6 +29,43 @@
 /// be allocated dynamically at kernel invocation.
 namespace facebook::velox::wave {
 
+/// Device memory for accumulators that grow, e.g. array_agg. Kept apart from
+/// the hash table's row space because each runs out on its own. Allocation
+/// bumps 'fill'. An allocation that does not fit adds its size to
+/// 'bytesNeeded' and the host gives a new installment before the failed
+/// updates are retried.
+struct AccumulatorArena {
+  char* base{nullptr};
+  int64_t capacity{0};
+  unsigned long long fill{0};
+  unsigned long long bytesNeeded{0};
+};
+
+/// The accumulator of array_agg in a group by row. 'elements' describes the
+/// values collected so far and is the elements operand of the result row.
+/// For an input of ARRAY type, 'elements' is an ARRAY operand whose
+/// 'children' is 'values'.
+struct ArrayAggAccumulator {
+  int32_t lock;
+  // Number of elements in 'elements'.
+  int32_t size;
+  // Number of elements that fit in 'elements'.
+  int32_t capacity;
+  // Number of values in 'values', for an input of ARRAY type.
+  int32_t numValues;
+  // Number of values that fit in 'values'.
+  int32_t valuesCapacity;
+  int32_t pad;
+  Operand elements;
+  Operand values;
+};
+
+/// Grid level status of an update of accumulators that allocate.
+struct AccumulatorReturn {
+  /// Non-zero if a lane ran out of space in AccumulatorArena.
+  int64_t needSpace{0};
+};
+
 /// Device-side state for group by
 struct DeviceAggregation {
   /// hash table, nullptr if no grouping keys.
@@ -53,6 +90,9 @@ struct DeviceAggregation {
   /// Pointers to group by result row arrays. Subscripts is
   /// '[streamIdx][row + 1]'. Element 0 is the row count.
   uintptr_t** resultRowPointers{nullptr};
+
+  /// Space for accumulators that allocate.
+  AccumulatorArena accumulatorArena;
 };
 
 /// Parameters for creating/updating a group by.

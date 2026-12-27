@@ -37,7 +37,7 @@ namespace {
 
 // Recursively inserts 'field' and all of its descendant field ids.
 void addAllRecursive(
-    const parquet::ParquetFieldId& field,
+    const dwio::common::FieldId& field,
     const TypePtr& type,
     folly::F14FastSet<int32_t>& fieldIds) {
   fieldIds.insert(field.fieldId);
@@ -56,7 +56,7 @@ void addAllRecursive(
 // repeated types). Mirrors
 // IcebergParquetStatsCollector::collectSkipBoundsFieldIds.
 void collectSkipBoundsFieldIds(
-    const parquet::ParquetFieldId& field,
+    const dwio::common::FieldId& field,
     const TypePtr& type,
     folly::F14FastSet<int32_t>& fieldIds) {
   VELOX_CHECK_NOT_NULL(type, "Input column type cannot be null.");
@@ -319,7 +319,7 @@ void setBounds(
 // footer node ids). 'fieldId' is the field-id tree aligned to 'node'.
 void stampFieldIdAttributes(
     const dwio::common::TypeWithId& node,
-    const parquet::ParquetFieldId& fieldId,
+    const dwio::common::FieldId& fieldId,
     std::unordered_map<
         uint32_t,
         std::vector<std::pair<std::string, std::string>>>& attributes) {
@@ -381,7 +381,7 @@ IcebergDwrfStatsCollector::IcebergDwrfStatsCollector(
 
 void IcebergDwrfStatsCollector::buildNodeInfo(
     const dwio::common::TypeWithId& node,
-    const parquet::ParquetFieldId& field,
+    const dwio::common::FieldId& field,
     bool topLevel) {
   const auto& type = node.type();
   const bool flat =

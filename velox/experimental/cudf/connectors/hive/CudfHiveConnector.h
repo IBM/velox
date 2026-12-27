@@ -29,6 +29,8 @@ namespace facebook::velox::cudf_velox::connector::hive {
 using namespace facebook::velox::connector;
 using namespace facebook::velox::config;
 
+class ParquetFooterCache;
+
 class CudfHiveConnector final
     : public ::facebook::velox::connector::hive::HiveConnector {
  public:
@@ -56,6 +58,7 @@ class CudfHiveConnector final
  protected:
   // TODO (dm): rename parquetconfig
   const std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
+  const std::shared_ptr<ParquetFooterCache> footerCache_;
 };
 
 class CudfHiveConnectorFactory

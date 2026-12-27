@@ -172,12 +172,15 @@ std::string MapColumnStatistics::toString() const {
 void DecodingStats::merge(const DecodingStats& other) {
   decompressCPUTimeNanos.merge(other.decompressCPUTimeNanos);
   decodeCPUTimeNanos.merge(other.decodeCPUTimeNanos);
+  inputCopyBytes.merge(other.inputCopyBytes);
 }
 
 void DecodingStats::toRuntimeMetrics(
     std::string_view prefix,
     std::unordered_map<std::string, RuntimeMetric>& result) const {
-  const auto addCounter = [&](std::string_view name, const auto& counter) {
+  const auto addCounter = [&](std::string_view name,
+                              const auto& counter,
+                              RuntimeCounter::Unit unit) {
     if (counter.count() == 0) {
       return;
     }
@@ -188,11 +191,16 @@ void DecodingStats::toRuntimeMetrics(
             counter.count(),
             saturateCast(counter.min()),
             saturateCast(counter.max()),
-            RuntimeCounter::Unit::kNanos},
+            unit},
         result);
   };
-  addCounter("decompressCPUTimeNanos", decompressCPUTimeNanos);
-  addCounter("decodeCPUTimeNanos", decodeCPUTimeNanos);
+  addCounter(
+      "decompressCPUTimeNanos",
+      decompressCPUTimeNanos,
+      RuntimeCounter::Unit::kNanos);
+  addCounter(
+      "decodeCPUTimeNanos", decodeCPUTimeNanos, RuntimeCounter::Unit::kNanos);
+  addCounter("inputCopyBytes", inputCopyBytes, RuntimeCounter::Unit::kBytes);
 }
 
 void ColumnRuntimeStats::accumulateStat(

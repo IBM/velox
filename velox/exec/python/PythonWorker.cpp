@@ -331,6 +331,7 @@ void PythonWorker::stop(bool waitForEnd) {
       });
     }
     stopping_ = true;
+    endBusy();
     if (socket_ >= 0) {
       ::shutdown(socket_, SHUT_RDWR);
     }
@@ -462,12 +463,22 @@ std::optional<uint64_t> PythonWorker::unpickleNanos() const {
 }
 
 PythonWorker::ProcessStats PythonWorker::processStats() {
+  uint64_t busyWallNanos{0};
   {
     std::lock_guard<std::mutex> lock{mutex_};
     if (finalStats_.has_value()) {
       return finalStats_.value();
     }
+    busyWallNanos = busyWallNanos_;
+    if (busySince_.has_value()) {
+      busyWallNanos +=
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - busySince_.value())
+              .count();
+    }
   }
+  lastStats_.busyWallNanos = busyWallNanos;
+  lastStats_.residentMemoryBytes = 0;
   const auto pid = pid_.load();
   if (pid == 0) {
     return lastStats_;
@@ -480,6 +491,7 @@ PythonWorker::ProcessStats PythonWorker::processStats() {
   }
   std::string status;
   if (folly::readFile(fmt::format("/proc/{}/status", pid).c_str(), status)) {
+    lastStats_.residentMemoryBytes = statusBytes(status, "VmRSS:").value_or(0);
     if (const auto peak = statusBytes(status, "VmHWM:")) {
       lastStats_.peakMemoryBytes = peak.value();
     }
@@ -493,6 +505,21 @@ void PythonWorker::finish() {
     finishing_ = true;
   }
   stateChanged_.notify_all();
+}
+
+void PythonWorker::startBusy() {
+  if (!busySince_.has_value()) {
+    busySince_ = std::chrono::steady_clock::now();
+  }
+}
+
+void PythonWorker::endBusy() {
+  if (busySince_.has_value()) {
+    busyWallNanos_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - busySince_.value())
+                          .count();
+    busySince_.reset();
+  }
 }
 
 void PythonWorker::startProcess() {
@@ -664,6 +691,12 @@ void PythonWorker::write() {
   // From here on the reader reports a failed socket: a write fails when the
   // worker exited, and the reader then reads its ERROR or the end of the
   // stream. A batch Arrow fails to write is reported here.
+  {
+    std::lock_guard<std::mutex> lock{mutex_};
+    if (!stopping_) {
+      startBusy();
+    }
+  }
   const bool setupSent = writeMessage(socket_, kSetup, setupPayload_);
   std::unique_lock<std::mutex> lock{mutex_};
   while (setupSent) {
@@ -681,6 +714,8 @@ void PythonWorker::write() {
     }
     auto batch = std::move(outgoing_.front());
     outgoing_.pop_front();
+    ++numBatchesSent_;
+    startBusy();
     lock.unlock();
     const auto status = writeBatch(socket_, *batch.arguments, batch.bytes);
     if (!status.ok()) {
@@ -697,7 +732,6 @@ void PythonWorker::write() {
       break;
     }
     lock.lock();
-    ++numBatchesSent_;
   }
   stateChanged_.wait(lock, [&] { return stopping_; });
 }
@@ -741,6 +775,9 @@ void PythonWorker::readMessages() {
         folly::parseJson(message->second)["unpickleSeconds"].asDouble();
     std::lock_guard<std::mutex> lock{mutex_};
     unpickleNanos_ = static_cast<uint64_t>(seconds * 1e9);
+    if (numResults_ == numBatchesSent_) {
+      endBusy();
+    }
   } catch (const std::exception&) {
     fail(runtimeError(
         fmt::format(
@@ -761,9 +798,11 @@ void PythonWorker::readMessages() {
       try {
         const auto stats = folly::parseJson(message->second);
         std::lock_guard<std::mutex> lock{mutex_};
+        endBusy();
         finalStats_ = ProcessStats{
             .cpuNanos =
                 static_cast<uint64_t>(stats["cpuSeconds"].asDouble() * 1e9),
+            .busyWallNanos = busyWallNanos_,
             .peakMemoryBytes =
                 static_cast<uint64_t>(stats["peakMemoryBytes"].asInt()),
         };
@@ -790,6 +829,9 @@ void PythonWorker::readMessages() {
     std::unique_lock<std::mutex> lock{mutex_};
     incoming_.push_back(std::move(message->second));
     ++numResults_;
+    if (numResults_ == numBatchesSent_) {
+      endBusy();
+    }
     fulfillPromises(lock);
   }
   fail(runtimeError(

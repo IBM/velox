@@ -157,23 +157,41 @@ TEST_F(VectorWindowPartitionTest, extractsNullsAcrossBlocksAfterRemoval) {
 }
 
 TEST_F(VectorWindowPartitionTest, computesPeerBuffersAfterRemoval) {
-  auto firstBlock = makeRowVector({makeFlatVector<int32_t>({10, 10, 10})});
+  auto firstBlock = makeRowVector({makeFlatVector<int32_t>({10, 10, 10, 10})});
   auto secondBlock = makeRowVector({makeFlatVector<int32_t>({10, 20})});
 
   auto partition = makePartition({0}, {{0, core::SortOrder{true, true}}});
   partition.addRows(firstBlock, 0, firstBlock->size());
+  partition.removeProcessedRows(1);
+
+  std::vector<vector_size_t> peerStarts(1);
+  std::vector<vector_size_t> peerEnds(1);
+  auto peerBounds = partition.computePeerBuffers(
+      1, 2, 0, 1, peerStarts.data(), peerEnds.data());
+
+  EXPECT_THAT(peerStarts, ::testing::ElementsAre(0));
+  EXPECT_THAT(peerEnds, ::testing::ElementsAre(3));
+  EXPECT_EQ(peerBounds.first, 0);
+  EXPECT_EQ(peerBounds.second, 4);
+
+  // Continues from the cached peer end into newly appended rows.
   partition.addRows(secondBlock, 0, secondBlock->size());
-  partition.removeProcessedRows(2);
+  partition.removeProcessedRows(1);
 
-  std::vector<vector_size_t> peerStarts(3);
-  std::vector<vector_size_t> peerEnds(3);
-  const auto peerBounds = partition.computePeerBuffers(
-      2, 5, 0, 2, peerStarts.data(), peerEnds.data());
+  peerStarts.resize(4);
+  peerEnds.resize(4);
+  peerBounds = partition.computePeerBuffers(
+      2,
+      6,
+      peerBounds.first,
+      peerBounds.second,
+      peerStarts.data(),
+      peerEnds.data());
 
-  EXPECT_THAT(peerStarts, ::testing::ElementsAre(0, 0, 4));
-  EXPECT_THAT(peerEnds, ::testing::ElementsAre(3, 3, 4));
-  EXPECT_EQ(peerBounds.first, 4);
-  EXPECT_EQ(peerBounds.second, 5);
+  EXPECT_THAT(peerStarts, ::testing::ElementsAre(0, 0, 0, 5));
+  EXPECT_THAT(peerEnds, ::testing::ElementsAre(4, 4, 4, 5));
+  EXPECT_EQ(peerBounds.first, 5);
+  EXPECT_EQ(peerBounds.second, 6);
 }
 
 TEST_F(VectorWindowPartitionTest, previousRowDoesNotRetainProcessedInput) {

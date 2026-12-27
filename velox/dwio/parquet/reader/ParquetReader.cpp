@@ -23,7 +23,7 @@
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "velox/common/Casts.h"
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/StatisticsBuilder.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
 #include "velox/dwio/parquet/reader/ParquetColumnReader.h"
@@ -381,7 +381,7 @@ class ReaderBase {
       uint32_t& columnIdx,
       const TypePtr& requestedType,
       const TypePtr& parentRequestedType,
-      const ParquetFieldId* requestedFieldIds,
+      const dwio::common::FieldId* requestedFieldIds,
       std::vector<std::string>& columnNames) const;
 
   TypePtr convertType(
@@ -558,7 +558,18 @@ void ReaderBase::initializeSchema() {
   uint32_t maxSchemaElementIdx = fileMetaData_->schema()->size() - 1;
   std::vector<std::string> columnNames;
   const auto& fieldIds = options_.fieldIds();
-  ParquetFieldId rootFieldIds{-1, fieldIds};
+  if (options_.requireFieldIds() &&
+      options_.columnMappingMode() ==
+          dwio::common::ColumnMappingMode::kParquetFieldId &&
+      options_.fileSchema() != nullptr) {
+    VELOX_USER_CHECK_EQ(
+        fieldIds.size(),
+        options_.fileSchema()->size(),
+        "Field-ID column mapping must have a field ID per field of each "
+        "table ROW: {}",
+        input_->getName());
+  }
+  dwio::common::FieldId rootFieldIds{-1, fieldIds};
   // Setting the parent schema index of the root("hive_schema") to be 0, which
   // is the root itself. This is ok because it's never required to check the
   // parent of the root in getParquetColumnInfo().
@@ -594,7 +605,7 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
     uint32_t& columnIdx,
     const TypePtr& requestedType,
     const TypePtr& parentRequestedType,
-    const ParquetFieldId* requestedFieldIds,
+    const dwio::common::FieldId* requestedFieldIds,
     std::vector<std::string>& columnNames) const {
   VELOX_CHECK(fileMetaData_ != nullptr);
   VELOX_CHECK_LT(schemaIdx, fileMetaData_->schema()->size());
@@ -672,6 +683,14 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
     std::unordered_map<int32_t, uint32_t> requestedIndexByFieldId;
     if (mappingMode == dwio::common::ColumnMappingMode::kParquetFieldId &&
         requestedFieldIds != nullptr && requestedRowType != nullptr) {
+      if (options_.requireFieldIds()) {
+        VELOX_USER_CHECK_EQ(
+            requestedFieldIds->children.size(),
+            requestedRowType->size(),
+            "Field-ID column mapping must have a field ID per field of each "
+            "table ROW: {}",
+            input_->getName());
+      }
       const auto numFields = std::min(
           requestedRowType->size(),
           static_cast<uint32_t>(requestedFieldIds->children.size()));
@@ -691,7 +710,7 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
       }
 
       TypePtr childRequestedType = nullptr;
-      const ParquetFieldId* childRequestedFieldIds = nullptr;
+      const dwio::common::FieldId* childRequestedFieldIds = nullptr;
       bool followChild = true;
 
       if (shouldUnwrapArrayOfRow(
@@ -723,6 +742,14 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
             mappingMode == dwio::common::ColumnMappingMode::kParquetFieldId) {
           if (requestedFieldIds != nullptr) {
             const auto fieldId = fieldIdOrMissing(schema[schemaIdx]);
+            if (options_.requireFieldIds()) {
+              VELOX_USER_CHECK(
+                  schema[schemaIdx].field_id().has_value(),
+                  "File column must have a field ID in field-ID column "
+                  "mapping mode: {} in {}",
+                  *schema[schemaIdx].name(),
+                  input_->getName());
+            }
             const auto requestedIndex = requestedIndexByFieldId.find(fieldId);
             if (requestedIndex != requestedIndexByFieldId.end()) {
               columnNames.push_back(

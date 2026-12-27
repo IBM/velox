@@ -23,6 +23,7 @@
 #include <gmock/gmock.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 namespace facebook::velox::functions::sparksql::test {
@@ -96,11 +97,13 @@ TEST_F(LastWinTest, nullKeyIsAnError) {
       2,
       makeFlatVector<int64_t>({1}));
   for (const bool throwOnDuplicateKey : {true, false}) {
-    VELOX_ASSERT_THROW(
+    VELOX_ASSERT_USER_THROW_CODE(
         resolve(*keys, 0, 3, throwOnDuplicateKey),
+        spark_error_code::kNullMapKey,
         "Cannot use null as map key!");
-    VELOX_ASSERT_THROW(
+    VELOX_ASSERT_USER_THROW_CODE(
         resolve(*dictionaryKeys, 0, 2, throwOnDuplicateKey),
+        spark_error_code::kNullMapKey,
         "Cannot use null as map key!");
   }
 }

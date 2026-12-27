@@ -21,10 +21,8 @@
 
 namespace facebook::velox::connector::hive::iceberg {
 
-/// Connector-local representation of Iceberg field IDs, decoupled from
-/// dwio::common::ParquetFieldId to avoid exposing Parquet-specific types in
-/// public Iceberg connector APIs. Mirrors the hierarchical structure needed for
-/// nested schema support.
+/// Connector-local representation of Iceberg field IDs. Mirrors the
+/// hierarchical structure needed for nested schema support.
 struct IcebergFieldId {
   int32_t fieldId{0};
   std::vector<IcebergFieldId> children;

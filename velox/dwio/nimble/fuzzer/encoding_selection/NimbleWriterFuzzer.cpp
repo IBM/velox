@@ -44,11 +44,13 @@
 #include "velox/dwio/common/ReaderFactory.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/dwio/common/TypeWithId.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/ChunkedStream.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/tests/NimbleFileWriter.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -66,6 +68,8 @@
 #include "velox/dwio/nimble/writer/WriterOptions.h"
 #include "velox/type/Filter.h"
 #include "velox/type/FloatingPointUtil.h"
+#include "velox/vector/ComplexVector.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 namespace facebook::nimble::fuzzer {
@@ -525,12 +529,12 @@ void collectPhysicalStreamRoles(const Type& type, PhysicalStreamRoles& roles) {
       collectPhysicalStreamRoles(*map.values(), roles);
       return;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = type.asMapWithOffsets();
       roles.kinds.emplace(
-          map.offsetsDescriptor().offset(), "SlidingWindowMap.offsets");
+          map.offsetsDescriptor().offset(), "MapWithOffsets.offsets");
       roles.kinds.emplace(
-          map.lengthsDescriptor().offset(), "SlidingWindowMap.lengths");
+          map.lengthsDescriptor().offset(), "MapWithOffsets.lengths");
       collectPhysicalStreamRoles(*map.keys(), roles);
       collectPhysicalStreamRoles(*map.values(), roles);
       return;
@@ -546,9 +550,27 @@ void collectPhysicalStreamRoles(const Type& type, PhysicalStreamRoles& roles) {
       }
       return;
     }
-    case Kind::HybridFlatMap:
-      NIMBLE_UNSUPPORTED(
-          "Nimble writer fuzzer does not support hybrid FlatMap.");
+    case Kind::HybridFlatMap: {
+      // Key-presence and in-map streams are structural: their false bits mark
+      // absent keys, not nulls. A Default group that lists its keys stores
+      // them typed in its key-presence stream.
+      const auto& hybridFlatMap = type.asHybridFlatMap();
+      roles.nullStreams.insert(hybridFlatMap.nullsDescriptor().offset());
+      roles.kinds.emplace(
+          hybridFlatMap.nullsDescriptor().offset(), "HybridFlatMap.nulls");
+      for (size_t i = 0; i < hybridFlatMap.groupCount(); ++i) {
+        const auto& group = hybridFlatMap.groupAt(i);
+        roles.kinds.emplace(
+            group.keyPresenceDescriptor.offset(),
+            hybridFlatMap.useKeyPresentList(group.groupId)
+                ? "HybridFlatMap.keyList"
+                : "HybridFlatMap.keyPresence");
+        roles.kinds.emplace(
+            group.inMapDescriptor.offset(), "HybridFlatMap.inMap");
+        collectPhysicalStreamRoles(*group.valueType, roles);
+      }
+      return;
+    }
   }
   NIMBLE_UNREACHABLE("Unsupported schema kind: {}.", type.kind());
 }
@@ -1559,20 +1581,220 @@ void NimbleWriterFuzzer::reSeed() {
       randomizedSeed - randomizedSeed % kAllReaderPaths.size() + nextReaderPath;
 }
 
+namespace {
+
+bool containsRow(const velox::Type& type) {
+  if (type.kind() == velox::TypeKind::ROW) {
+    return true;
+  }
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    if (containsRow(*type.childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns whether the fuzzer may write 'type' as a Hybrid FlatMap column: a
+// MAP keyed by TINYINT, SMALLINT, INTEGER, BIGINT or VARCHAR with no ROW
+// anywhere in its value subtree. A ROW value whose leaves are all null across
+// a group in a stripe reads back as a null ROW, so fuzzed ROW values would
+// report that known limitation as a mismatch.
+bool isHybridFlatMapCandidate(const velox::Type& type) {
+  if (!type.isMap()) {
+    return false;
+  }
+  switch (type.asMap().keyType()->kind()) {
+    case velox::TypeKind::TINYINT:
+    case velox::TypeKind::SMALLINT:
+    case velox::TypeKind::INTEGER:
+    case velox::TypeKind::BIGINT:
+    case velox::TypeKind::VARCHAR:
+      return !containsRow(*type.asMap().valueType());
+    default:
+      return false;
+  }
+}
+
+// Returns the kind of the keys of 'mapType', a Hybrid FlatMap candidate.
+ScalarKind hybridFlatMapKeyKind(const velox::Type& mapType) {
+  switch (mapType.asMap().keyType()->kind()) {
+    case velox::TypeKind::TINYINT:
+      return ScalarKind::Int8;
+    case velox::TypeKind::SMALLINT:
+      return ScalarKind::Int16;
+    case velox::TypeKind::INTEGER:
+      return ScalarKind::Int32;
+    case velox::TypeKind::BIGINT:
+      return ScalarKind::Int64;
+    case velox::TypeKind::VARCHAR:
+      return ScalarKind::String;
+    default:
+      NIMBLE_UNREACHABLE(
+          "Not a Hybrid FlatMap candidate: {}.", mapType.toString());
+  }
+}
+
+// Returns the canonical Hybrid FlatMap key of entry 'index' of 'keys', the
+// string the writer stores in the schema.
+std::string canonicalHybridFlatMapKey(
+    const velox::DecodedVector& keys,
+    velox::vector_size_t index) {
+  const auto keyKind = keys.base()->typeKind();
+  if (keyKind == velox::TypeKind::TINYINT) {
+    return std::to_string(keys.valueAt<int8_t>(index));
+  }
+  if (keyKind == velox::TypeKind::SMALLINT) {
+    return std::to_string(keys.valueAt<int16_t>(index));
+  }
+  if (keyKind == velox::TypeKind::INTEGER) {
+    return std::to_string(keys.valueAt<int32_t>(index));
+  }
+  if (keyKind == velox::TypeKind::BIGINT) {
+    return std::to_string(keys.valueAt<int64_t>(index));
+  }
+  NIMBLE_CHECK_EQ(
+      keyKind, velox::TypeKind::VARCHAR, "Unexpected Hybrid FlatMap key type.");
+  return std::string{keys.valueAt<velox::StringView>(index)};
+}
+
+// The keys of one map column across the batches of one file and the map
+// shapes they hold.
+struct HybridFlatMapColumnKeys {
+  // Keys in the order the writer first sees them: batches in order, rows in
+  // order, then each row's entries by offset.
+  std::vector<std::string> orderedKeys;
+  folly::F14FastSet<std::string> seenKeys;
+  uint32_t numBatches{0};
+  // Whether a batch after the first holds a key no earlier batch holds.
+  bool defaultGrows{false};
+  // Whether some row holds a null map, a non-null map with no entries, or a
+  // map entry with a null value.
+  bool hasNullMap{false};
+  bool hasEmptyMap{false};
+  bool hasNullValue{false};
+};
+
+// Adds the keys and map shapes of 'mapColumn', the next batch of one MAP
+// column, to 'columnKeys'. Calling it for every batch in write order keeps
+// 'orderedKeys' in the order the writer appends keys to Default.
+void addHybridFlatMapColumnKeys(
+    const velox::VectorPtr& mapColumn,
+    HybridFlatMapColumnKeys& columnKeys) {
+  const velox::DecodedVector maps{*mapColumn};
+  const auto* base = maps.base()->as<velox::MapVector>();
+  NIMBLE_CHECK_NOT_NULL(base, "Hybrid FlatMap input must be a MapVector.");
+  const velox::DecodedVector keys{*base->mapKeys()};
+  for (velox::vector_size_t row = 0; row < mapColumn->size(); ++row) {
+    // Null maps may carry offsets past the end of the keys.
+    if (maps.isNullAt(row)) {
+      columnKeys.hasNullMap = true;
+      continue;
+    }
+    const auto index = maps.index(row);
+    const auto begin = base->offsetAt(index);
+    const auto end = begin + base->sizeAt(index);
+    columnKeys.hasEmptyMap |= begin == end;
+    for (auto entry = begin; entry < end; ++entry) {
+      columnKeys.hasNullValue |= base->mapValues()->isNullAt(entry);
+      auto key = canonicalHybridFlatMapKey(keys, entry);
+      if (columnKeys.seenKeys.insert(key).second) {
+        columnKeys.defaultGrows |= columnKeys.numBatches > 0;
+        columnKeys.orderedKeys.push_back(std::move(key));
+      }
+    }
+  }
+  ++columnKeys.numBatches;
+}
+
+// Writes each of 'candidates' as a Hybrid FlatMap on a fair coin. As in RexDB,
+// its only group is Default, which records the keys of each stripe as a bitmap
+// over the schema's keys or as a key list, drawn per column. Adds each drawn
+// column's shapes to 'coverage' and returns the schema each must produce.
+std::map<std::string, ExpectedHybridFlatMap> drawHybridFlatMapColumns(
+    const std::vector<VectorPtr>& batches,
+    const std::vector<std::string>& candidates,
+    FuzzerGenerator& rng,
+    HybridFlatMapCoverage& coverage) {
+  std::map<std::string, ExpectedHybridFlatMap> columns;
+  const auto& schema = batches[0]->type()->asRow();
+  for (const auto& name : candidates) {
+    if (!folly::Random::oneIn(2, rng)) {
+      continue;
+    }
+    const bool listsKeys = folly::Random::oneIn(2, rng);
+    const auto column = schema.getChildIdx(name);
+    const auto& mapType = *schema.childAt(column);
+    HybridFlatMapColumnKeys columnKeys;
+    for (const auto& batch : batches) {
+      addHybridFlatMapColumnKeys(
+          batch->asUnchecked<velox::RowVector>()->childAt(column), columnKeys);
+    }
+
+    const auto countIf = [](bool holdsShape, uint64_t& numColumns) {
+      if (holdsShape) {
+        ++numColumns;
+      }
+    };
+    ++coverage.numColumns;
+    countIf(
+        mapType.asMap().keyType()->kind() == velox::TypeKind::VARCHAR,
+        coverage.numVarcharKeyColumns);
+    countIf(listsKeys, coverage.numKeyListColumns);
+    countIf(columnKeys.defaultGrows, coverage.numDefaultGrowth);
+    countIf(columnKeys.hasNullMap, coverage.numNullMaps);
+    countIf(columnKeys.hasEmptyMap, coverage.numEmptyMaps);
+    countIf(columnKeys.hasNullValue, coverage.numNullValues);
+
+    columns.emplace(
+        name,
+        ExpectedHybridFlatMap{
+            .grouping =
+                HybridFlatMap{
+                    hybridFlatMapKeyKind(mapType),
+                    {{.groupId = HybridFlatMap::kDefaultGroupId,
+                      .groupKeys = {}}},
+                    listsKeys ? HybridFlatMap::KeyPresenceMode::kKeyList
+                              : HybridFlatMap::KeyPresenceMode::kBitmap},
+            .defaultKeys = listsKeys ? std::vector<std::string>{}
+                                     : std::move(columnKeys.orderedKeys),
+        });
+  }
+  return columns;
+}
+
+} // namespace
+
 std::string NimbleWriterFuzzer::writeFile(
     const std::vector<VectorPtr>& batches,
     std::optional<EncodingType> encodingType,
-    uint64_t iterationSeed) {
+    uint64_t iterationSeed,
+    const std::vector<std::string>& hybridFlatMapCandidates) {
   FuzzerGenerator rng(iterationSeed);
   WriterOptions writerOptions;
   DrawnWriterSettings drawnSettings;
   uint32_t numWritesPerBatch{1};
+  std::map<std::string, ExpectedHybridFlatMap> hybridFlatMapColumns;
   if (options_.randomizeWriterConfig) {
     drawnSettings = randomizeWriterOptions(writerOptions, rng);
     // The writer consults the flush policy once per write, so splitting each
     // batch into several writes is what lets a file have more stripes than
     // batches.
     numWritesPerBatch = uint32_t{1} << folly::Random::rand32(4, rng);
+    // Drawn last from the per-file rng, so the options above, and with them
+    // every file without a Hybrid FlatMap column, do not depend on which
+    // columns are candidates.
+    hybridFlatMapColumns = drawHybridFlatMapColumns(
+        batches, hybridFlatMapCandidates, rng, hybridFlatMapCoverage_);
+    for (const auto& [name, expected] : hybridFlatMapColumns) {
+      writerOptions.hybridFlatMapColumns.emplace(name, expected.grouping);
+    }
+    if (!hybridFlatMapColumns.empty()) {
+      ++hybridFlatMapCoverage_.numFiles;
+      // Such a file is flushed after every write below, whatever the drawn
+      // flush policy decides, so its stripe counts are keyed apart.
+      drawnSettings.flushRegime = "stripePerWrite";
+    }
   }
 
   // Build the policy through the config-string parser rather than constructing
@@ -1614,7 +1836,8 @@ std::string NimbleWriterFuzzer::writeFile(
 
   // flushAfterWrite=false leaves stripe boundaries to the flush policy; the
   // helper's default would cut a stripe after every batch and make every flush
-  // regime identical.
+  // regime identical. A stripe with a Hybrid FlatMap column must hold the rows
+  // of one write, so files with one flush after every write.
   const bool chunkStatsEnabled = writerOptions.enableChunkStats;
   const auto maxChunkStringStatSize = writerOptions.maxChunkStringStatSize;
   const VectorizedFileStats::Options statsOptions{
@@ -1623,7 +1846,7 @@ std::string NimbleWriterFuzzer::writeFile(
       rootPool_,
       splitBatches(batches, numWritesPerBatch),
       std::move(writerOptions),
-      /*flushAfterWrite=*/false);
+      /*flushAfterWrite=*/!hybridFlatMapColumns.empty());
   verifyChunkStatsMetadata(
       file,
       chunkStatsEnabled,
@@ -1637,8 +1860,9 @@ std::string NimbleWriterFuzzer::writeFile(
       schema,
       batches,
       statsOptions,
-      folly::hash::hash_combine(iterationSeed, std::string_view{"lazyStats"}));
-  verifySchemaAndStripeGroupConsistency(file, schema);
+      folly::hash::hash_combine(iterationSeed, std::string_view{"lazyStats"}),
+      hybridFlatMapColumns);
+  verifySchemaAndStripeGroupConsistency(file, schema, hybridFlatMapColumns);
   return file;
 }
 
@@ -1654,8 +1878,8 @@ void NimbleWriterFuzzer::verifyChunkStatsMetadata(
 
   auto schemaSection = tablet->loadOptionalSection(std::string(kSchemaSection));
   NIMBLE_CHECK(schemaSection.has_value(), "Schema not found.");
-  const auto nimbleSchema =
-      SchemaDeserializer::deserialize(schemaSection->content());
+  const auto nimbleSchema = SchemaDeserializer::deserialize(
+      schemaSection->content(), leafPool_.get());
   PhysicalStreamRoles roles;
   collectPhysicalStreamRoles(*nimbleSchema, roles);
 
@@ -2365,7 +2589,8 @@ void NimbleWriterFuzzer::verifyColumnStatistics(
     const RowTypePtr& schema,
     const std::vector<VectorPtr>& batches,
     const VectorizedFileStats::Options& statsOptions,
-    uint64_t lazyReadSeed) {
+    uint64_t lazyReadSeed,
+    const std::map<std::string, ExpectedHybridFlatMap>& hybridFlatMapColumns) {
   auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
   auto tablet = TabletReader::create(
       readFile, leafPool_.get(), test::makeTestTabletOptions(leafPool_.get()));
@@ -2381,7 +2606,8 @@ void NimbleWriterFuzzer::verifyColumnStatistics(
 
   auto schemaSection = tablet->loadOptionalSection(std::string(kSchemaSection));
   NIMBLE_CHECK(schemaSection.has_value(), "Schema not found.");
-  auto nimbleSchema = SchemaDeserializer::deserialize(schemaSection->content());
+  auto nimbleSchema = SchemaDeserializer::deserialize(
+      schemaSection->content(), leafPool_.get());
 
   auto columnStats = vectorizedStats->toColumnStatistics(schema, nimbleSchema);
 
@@ -2397,6 +2623,17 @@ void NimbleWriterFuzzer::verifyColumnStatistics(
     std::iota(allRows.begin(), allRows.end(), 0);
     uint32_t nodeId = 0;
     accumulateNodeStats(batch, allRows, expected, nodeId);
+  }
+
+  // Hybrid FlatMap keys live in the schema or in key lists rather than in a
+  // value stream, so their statistics carry counts but no bounds.
+  folly::F14FastSet<uint32_t> hybridFlatMapKeyNodes;
+  if (!hybridFlatMapColumns.empty()) {
+    const auto schemaWithId = velox::dwio::common::TypeWithId::create(schema);
+    for (const auto& [name, expectedColumn] : hybridFlatMapColumns) {
+      hybridFlatMapKeyNodes.insert(
+          schemaWithId->childByName(name)->childAt(0)->id());
+    }
   }
 
   for (uint32_t node = 0; node < columnStats.size(); ++node) {
@@ -2426,6 +2663,9 @@ void NimbleWriterFuzzer::verifyColumnStatistics(
         "Node {} hasNull mismatch (seed {}).",
         node,
         options_.seed);
+    if (hybridFlatMapKeyNodes.contains(node)) {
+      continue;
+    }
 
     auto* actualInt =
         dynamic_cast<velox::dwio::common::IntegerColumnStatistics*>(
@@ -2533,9 +2773,50 @@ void NimbleWriterFuzzer::verifyColumnStatistics(
       *leafPool_);
 }
 
+namespace {
+
+// Checks that 'actual' holds only the Default group, which records its keys
+// with the expected key presence mode and lists the expected keys: the keys
+// the writer saw, in first-seen order, with a bitmap, and none with a key list.
+void verifyHybridFlatMapSchema(
+    const HybridFlatMapType& actual,
+    const ExpectedHybridFlatMap& expected,
+    std::string_view column,
+    uint64_t seed) {
+  NIMBLE_CHECK_EQ(
+      actual.groupCount(),
+      1,
+      "Hybrid FlatMap group count mismatch (seed {}, column {}).",
+      seed,
+      column);
+  const auto& group = actual.groupAt(0);
+  NIMBLE_CHECK(
+      HybridFlatMap::isDefaultGroup(group.groupId),
+      "Hybrid FlatMap group {} is not Default (seed {}, column {}).",
+      group.groupId,
+      seed,
+      column);
+  NIMBLE_CHECK(
+      actual.defaultGroupKeyPresenceMode() ==
+          expected.grouping.defaultGroupKeyPresenceMode(),
+      "Hybrid FlatMap key presence mode mismatch (seed {}, column {}).",
+      seed,
+      column);
+  NIMBLE_CHECK(
+      group.groupKeys == expected.defaultKeys,
+      "Hybrid FlatMap Default keys mismatch (seed {}, column {}). Expected [{}], got [{}].",
+      seed,
+      column,
+      fmt::join(expected.defaultKeys, ", "),
+      fmt::join(group.groupKeys, ", "));
+}
+
+} // namespace
+
 void NimbleWriterFuzzer::verifySchemaAndStripeGroupConsistency(
     const std::string& file,
-    const RowTypePtr& schema) {
+    const RowTypePtr& schema,
+    const std::map<std::string, ExpectedHybridFlatMap>& hybridFlatMapColumns) {
   auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
   auto tablet = TabletReader::create(
       readFile, leafPool_.get(), test::makeTestTabletOptions(leafPool_.get()));
@@ -2550,6 +2831,18 @@ void NimbleWriterFuzzer::verifySchemaAndStripeGroupConsistency(
       options_.seed,
       schema->toString(),
       reader.type()->toString());
+
+  for (const auto& [name, expected] : hybridFlatMapColumns) {
+    const auto& column =
+        reader.schema()->asRow().childAt(schema->getChildIdx(name));
+    NIMBLE_CHECK(
+        column->isHybridFlatMap(),
+        "Column not written as Hybrid FlatMap (seed {}, column {}).",
+        options_.seed,
+        name);
+    verifyHybridFlatMapSchema(
+        column->asHybridFlatMap(), expected, name, options_.seed);
+  }
 
   // StripeGroup consistency: per-stream byte ranges must not overlap and must
   // end before the next stripe or the end of the file.
@@ -3804,7 +4097,8 @@ WriteOutcome NimbleWriterFuzzer::runFixed(
   NIMBLE_CHECK(!batches.empty(), "Expecting at least one input batch.");
   const auto schema = velox::asRowType(batches[0]->type());
 
-  const auto file = writeFile(batches, encodingType, options_.seed);
+  const auto file = writeFile(
+      batches, encodingType, options_.seed, /*hybridFlatMapCandidates=*/{});
 
   // Establish value correctness at the encoding level first, where a mismatch
   // is unambiguously the encoder's. The reader paths below then answer the
@@ -3897,6 +4191,17 @@ void NimbleWriterFuzzer::run() {
   const auto readerPath =
       kAllReaderPaths[options_.seed % kAllReaderPaths.size()];
   const std::array<ReaderPath, 1> readerPaths = {readerPath};
+
+  std::vector<std::string> hybridFlatMapCandidates;
+  for (uint32_t i = 0; i < schema->size(); ++i) {
+    if (isHybridFlatMapCandidate(*schema->childAt(i))) {
+      hybridFlatMapCandidates.push_back(schema->nameOf(i));
+    }
+  }
+  if (!hybridFlatMapCandidates.empty()) {
+    ++hybridFlatMapCoverage_.numCandidateIterations[readerPath];
+  }
+
   VLOG(1) << "Fuzzing " << schema->toString() << " with " << candidates.size()
           << " candidates across " << kNumUnfilteredRounds
           << " unfiltered rounds, followed by missing-encoding repair through "
@@ -3907,7 +4212,8 @@ void NimbleWriterFuzzer::run() {
   for (uint32_t round = 0; round < kNumUnfilteredRounds; ++round) {
     const auto roundSeed = folly::hash::hash_combine(
         options_.seed, std::string_view{"unfiltered"}, round);
-    const auto file = writeFile(batches, std::nullopt, roundSeed);
+    const auto file =
+        writeFile(batches, std::nullopt, roundSeed, hybridFlatMapCandidates);
     const auto observedInFile = recordUnfilteredCoverage(file);
     observedEncodings.insert(observedInFile.begin(), observedInFile.end());
     readAndVerify(
@@ -3948,7 +4254,8 @@ void NimbleWriterFuzzer::run() {
         options_.seed,
         std::string_view{"forced"},
         static_cast<std::underlying_type_t<EncodingType>>(encodingType));
-    const auto file = writeFile(batches, encodingType, roundSeed);
+    const auto file =
+        writeFile(batches, encodingType, roundSeed, hybridFlatMapCandidates);
     verifyReaderPaths(file, schema, batches, encodingType, readerPaths);
   }
 
@@ -4331,6 +4638,36 @@ void NimbleWriterFuzzer::logPointLookupCoverage() const {
           pointLookupCoverage_.lookupsByMatchedRows, kMaxMatchedRowsBucket),
       typeLines.empty() ? std::string{"    none"}
                         : fmt::format("{}", fmt::join(typeLines, "\n")));
+}
+
+void NimbleWriterFuzzer::logHybridFlatMapCoverage() const {
+  const auto& coverage = hybridFlatMapCoverage_;
+  std::vector<std::string> candidateIterations;
+  for (const auto readerPath : kAllReaderPaths) {
+    const auto entry = coverage.numCandidateIterations.find(readerPath);
+    candidateIterations.push_back(
+        fmt::format(
+            "{}={}",
+            toString(readerPath),
+            entry == coverage.numCandidateIterations.end() ? uint64_t{0}
+                                                           : entry->second));
+  }
+  LOG(WARNING) << fmt::format(
+      "\nHybrid FlatMap coverage (Default group only):\n"
+      "  candidateIterations: {}\n"
+      "  files: {}\n"
+      "  columns: total={} varcharKeys={} keyList={} bitmap={}\n"
+      "  shapes: defaultGrowth={} nullMaps={} emptyMaps={} nullValues={}",
+      fmt::join(candidateIterations, " "),
+      coverage.numFiles,
+      coverage.numColumns,
+      coverage.numVarcharKeyColumns,
+      coverage.numKeyListColumns,
+      coverage.numColumns - coverage.numKeyListColumns,
+      coverage.numDefaultGrowth,
+      coverage.numNullMaps,
+      coverage.numEmptyMaps,
+      coverage.numNullValues);
 }
 
 std::vector<std::string_view> NimbleWriterFuzzer::uncoveredChunkStatsShapes()

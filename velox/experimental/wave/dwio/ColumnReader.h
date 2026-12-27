@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/container/F14Map.h>
+
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/TypeWithId.h"
 #include "velox/experimental/wave/dwio/FormatData.h"
@@ -190,6 +192,14 @@ class StripeBinding {
   std::vector<WaveBufferPtr> griddizeBuffers_;
 };
 
+/// A field of a whole struct column: the field vector is reached from the
+/// vector of the operand of 'structReader' through the field indices in
+/// 'fieldPath'.
+struct StructField {
+  const ColumnReader* structReader{nullptr};
+  std::vector<int32_t> fieldPath;
+};
+
 class ReadStream : public Executable {
  public:
   /// Reads batches of the stripe of 'binding'. A split reader reuses the
@@ -280,6 +290,13 @@ class ReadStream : public Executable {
   /// binding, since the ops of all batches of the stripe read it.
   char* allocateAux(int32_t bytes);
 
+  /// Returns the programs of prepare stage 'stage' (>= 1) of the griddize of
+  /// the stripe. Stage 0 is the 'programs' argument of FormatData::griddize().
+  /// The stages are launched in order on one stream, so the ops of a stage
+  /// may read what the ops of earlier stages wrote, e.g. the TB totals of a
+  /// grid-wide scan (see exclusiveScanInPlace()).
+  DecodePrograms& prepareStage(int32_t stage);
+
  private:
   // Makes the memory of allocateTotals() free. Keeps one buffer of the size
   // that the last launch used.
@@ -297,16 +314,23 @@ class ReadStream : public Executable {
   // Returns true if it launched prepare ops on 'stream'.
   bool makeGrid(Stream* stream);
 
-  // Sets consistent blockStatus and temp across 'programs_'.
-  void setBlockStatusAndTemp();
+  // Sets consistent blockStatus and temp across 'programs'.
+  void setBlockStatusAndTemp(DecodePrograms& programs);
 
-  // Points the block statuses of the griddize ops in 'programs_' to
-  // 'gridStatus_', which has a status for each kBlockSize rows they cover.
-  // Clears 'gridStatus_' on 'stream'.
-  void setGridStatus(Stream& stream);
+  // Points the block statuses of the griddize ops in 'programs' to a new
+  // grid status buffer, which has a status for each kBlockSize rows they
+  // cover. Clears it on 'stream'.
+  void setGridStatus(DecodePrograms& programs, Stream& stream);
+
+  // Launches the prepare stages of the stripe on 'stream' in order.
+  void launchPrepareStages(Stream& stream);
 
   /// Makes column dependencies.
   void makeOps();
+
+  // Sets the vector of 'op' to the field vector that 'reader' fills if
+  // 'reader' is in a whole struct column.
+  void setStructField(const ColumnReader& reader, ColumnOp& op);
   // Sets the ops to 'offset_' and 'rows_'. Call before each batch.
   void prepareRead();
   void makeControl();
@@ -360,6 +384,9 @@ class ReadStream : public Executable {
   // The readers in 'allReaders_' that have no children.
   std::vector<ColumnReader*> leaves_;
 
+  // The leaves that fill a field of a whole struct column.
+  folly::F14FastMap<const ColumnReader*, StructField> structFields_;
+
   // Offset in top level rows from start of split.
   int32_t row_;
 
@@ -388,6 +415,9 @@ class ReadStream : public Executable {
   std::vector<LaunchParams> commands_;
   // Reusable control block for launching decode kernels.
   DecodePrograms programs_;
+
+  // Prepare stages after the first. See prepareStage().
+  std::vector<DecodePrograms> laterStages_;
   // If no filters, the starting RowSet directly initializes the BlockStatus'es
   // at the end of the ReadStream.
   bool hasFilters_{false};
@@ -426,5 +456,13 @@ class ReadStream : public Executable {
   char* auxFill_{nullptr};
   char* auxEnd_{nullptr};
 };
+
+/// Throws if a scalar column of 'fileType' is read as 'requestedType'. The
+/// readers decode the values of the file type. Strings and binaries have the
+/// same values.
+void checkScalarType(
+    const Type& requestedType,
+    const Type& fileType,
+    const common::ScanSpec& scanSpec);
 
 } // namespace facebook::velox::wave

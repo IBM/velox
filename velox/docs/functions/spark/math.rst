@@ -2,6 +2,16 @@
 Mathematical Functions
 ======================
 
+Floating-point functions call the C++ standard library, while Spark calls Java's ``Math``
+and ``StrictMath``. Results can differ from Spark in the last digit. For example,
+``exp(1)`` returns 2.718281828459045 in Velox and 2.7182818284590455 in Spark. Which
+inputs differ depends on the C library and the JDK version. Differences were seen in
+:spark:func:`acos`, :spark:func:`asin`, :spark:func:`atan`, :spark:func:`atan2`,
+:spark:func:`cbrt`, :spark:func:`cos`, :spark:func:`cosh`, :spark:func:`exp`,
+:spark:func:`expm1`, :spark:func:`hypot`, :spark:func:`ln`, :spark:func:`log`,
+:spark:func:`log10`, :spark:func:`log1p`, :spark:func:`power`, :spark:func:`sin`,
+:spark:func:`sinh`, :spark:func:`tan` and :spark:func:`tanh`.
+
 .. spark:function:: abs(x) -> [same as x] (ANSI compliant)
 
     Returns the absolute value of ``x``. When ``x`` is negative minimum
@@ -20,7 +30,10 @@ Mathematical Functions
 
 .. spark:function:: acosh(x) -> double
 
-    Returns inverse hyperbolic cosine of ``x``.
+    Returns inverse hyperbolic cosine of ``x``. Matches Spark 4.2 and later. Spark 3.4 to 4.1
+    compute ``log(x + sqrt(x * x - 1))``, which loses precision near 1 and returns Infinity
+    for large ``x``. For example, ``acosh(1.0E200)`` returns 461.2101657793691 in Velox and
+    Spark 4.2, and Infinity in Spark 4.1.
 
 .. spark:function:: asin(x) -> double
 
@@ -28,7 +41,10 @@ Mathematical Functions
 
 .. spark:function:: asinh(x) -> double
 
-    Returns inverse hyperbolic sine of ``x``.
+    Returns inverse hyperbolic sine of ``x``. Matches Spark 4.2 and later. Spark 3.4 to 4.1
+    compute ``log(x + sqrt(x * x + 1))``, which loses precision for small and large ``x``.
+    For example, ``asinh(-1.0E-20)`` returns -1.0E-20 in Velox and Spark 4.2, and 0.0 in
+    Spark 4.1.
 
 .. spark:function:: atan(x) -> double
 
@@ -46,6 +62,10 @@ Mathematical Functions
 .. spark:function:: atanh(x) -> double
 
     Returns inverse hyperbolic tangent of ``x``.
+
+    Spark computes ``0.5 * (log1p(x) - log1p(-x))``, while Velox calls ``std::atanh``.
+    Results can differ in the last digit. For example, ``atanh(0.3)`` returns
+    0.30951960420311175 in Velox and 0.3095196042031117 in Spark.
 
 .. spark:function:: add(x, y) -> [same as x]
 
@@ -85,6 +105,10 @@ Mathematical Functions
     ``SPARK:ARITHMETIC_OVERFLOW`` when Spark ANSI mode is enabled
     (``spark.ansi_enabled``).
     The error matches Spark 4.3 and later; Spark 3.5 to 4.2 saturate in both modes.
+
+.. spark:function:: ceiling(x) -> [same as x] (ANSI compliant)
+
+    This is an alias for :spark:func:`ceil`.
 
 .. spark:function:: checked_add(x, y) -> [same as x]
    :noindex:
@@ -341,9 +365,29 @@ Mathematical Functions
 
     Returns the logarithm of ``x`` with base 2. Return null for zero and non-positive input.
 
+    Spark computes ``log(x) / log(2)``, while Velox calls ``std::log2``. Spark can lose
+    precision even for powers of two. For example, ``log2(536870912)`` returns the
+    exact result 29.0 in Velox and 29.000000000000004 in Spark.
+
 .. spark:function:: log10(x) -> double
 
     Returns the logarithm of ``x`` with base 10. Return null for zero and non-positive input.
+
+.. spark:function:: mod(n, m) -> [same as n] (ANSI compliant)
+
+    This is an alias for :spark:func:`remainder`.
+
+.. spark:function:: negative(x) -> [same as x] (ANSI compliant)
+
+    This is an alias for :spark:func:`unaryminus`.
+
+.. spark:function:: pow(x, p) -> double
+
+    This is an alias for :spark:func:`power`.
+
+.. spark:function:: signum(x) -> double
+
+    This is an alias for :spark:func:`sign`.
 
 .. spark:function:: sqrt(x) -> double
 

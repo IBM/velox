@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <limits>
 #include <span>
@@ -23,6 +24,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "velox/common/base/SimdUtil.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
@@ -210,10 +212,9 @@ class RLEEncodingView final : public TypedEncodingView<T> {
 
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
-    const auto it = std::upper_bound(runEnds_.begin(), runEnds_.end(), index);
-    NIMBLE_CHECK(it != runEnds_.end());
     physicalType value;
-    values_->readAt(static_cast<uint32_t>(it - runEnds_.begin()), &value);
+    values_->readAt(
+        runIndexOf(index, /*firstCandidateRun=*/0, numRuns()), &value);
     return detail::castFromPhysicalType<T>(value);
   }
 
@@ -223,26 +224,122 @@ class RLEEncodingView final : public TypedEncodingView<T> {
     if (length == 0) {
       return;
     }
-    auto it = std::upper_bound(runEnds_.begin(), runEnds_.end(), offset);
-    NIMBLE_CHECK(it != runEnds_.end());
-    uint32_t outputOffset{0};
-    while (outputOffset < length) {
-      const auto runIndex = static_cast<uint32_t>(it - runEnds_.begin());
-      const auto runEnd = *it;
-      const auto count = std::min(length - outputOffset, runEnd - offset);
-      physicalType value;
-      values_->readAt(runIndex, &value);
-      std::fill(output + outputOffset, output + outputOffset + count, value);
-      outputOffset += count;
-      offset += count;
-      ++it;
+    const uint32_t end = offset + length;
+    auto run = runIndexOf(offset, /*firstCandidateRun=*/0, numRuns());
+    const uint32_t endRun =
+        runIndexOf(end - 1, run, std::min(numRuns(), run + length)) + 1;
+    // Reads the values of several runs with one call. read() fills them before
+    // they are used.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<physicalType, kMaxReadRuns> runValues;
+    while (run < endRun) {
+      const auto numReadRuns = std::min(kMaxReadRuns, endRun - run);
+      values_->read(run, numReadRuns, runValues.data());
+      for (uint32_t i = 0; i < numReadRuns; ++i) {
+        const auto runRows = std::min(runEnds_[run + i], end) - offset;
+        fillRun(runValues[i], runRows, /*rowsLeft=*/end - offset, output);
+        output += runRows;
+        offset += runRows;
+      }
+      run += numReadRuns;
     }
+  }
+
+  // Writes 'runRows' copies of 'value' to 'output', which has room for
+  // 'rowsLeft' >= 'runRows' values. May also write the positions after the run,
+  // up to 'rowsLeft', so the caller must write those next.
+  static void fillRun(
+      physicalType value,
+      uint32_t runRows,
+      uint32_t rowsLeft,
+      physicalType* output) {
+    if constexpr (std::is_arithmetic_v<physicalType>) {
+      using Batch = xsimd::batch<physicalType>;
+      // A short run takes one vector store instead of a fill loop.
+      if (runRows <= Batch::size && rowsLeft >= Batch::size) {
+        Batch::broadcast(value).store_unaligned(output);
+        return;
+      }
+    }
+    velox::simd::simdFill(output, value, runRows);
+  }
+
+  uint32_t numRuns() const {
+    return static_cast<uint32_t>(runEnds_.size());
+  }
+
+  // Returns the index of the run that holds 'row', which must be in
+  // ['firstCandidateRun', 'endCandidateRun').
+  uint32_t runIndexOf(
+      uint32_t row,
+      uint32_t firstCandidateRun,
+      uint32_t endCandidateRun) const {
+    const auto end = runEnds_.begin() + endCandidateRun;
+    const auto it =
+        std::upper_bound(runEnds_.begin() + firstCandidateRun, end, row);
+    NIMBLE_CHECK(it != end);
+    return static_cast<uint32_t>(it - runEnds_.begin());
+  }
+
+  // Finds the runs of the first and the last row of the range once, then
+  // searches the values of the runs between them, which are non-decreasing as
+  // the rows are, instead of finding the run of each probed row. A range in
+  // one run reads its value once.
+  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
+      const final {
+    const auto firstRun = runIndexOf(begin, /*firstCandidateRun=*/0, numRuns());
+    if (end <= runEnds_[firstRun]) {
+      physicalType physicalValue;
+      values_->readAt(firstRun, &physicalValue);
+      const auto runValue = detail::castFromPhysicalType<T>(physicalValue);
+      if (runValue < value) {
+        return end;
+      }
+      found = runValue;
+      return begin;
+    }
+    // Each run holds a row, so the last row is at most 'end' - 1 - 'begin' runs
+    // after the first one.
+    const auto endRun = runIndexOf(
+                            end - 1,
+                            firstRun + 1,
+                            std::min(numRuns(), firstRun + (end - begin))) +
+        1;
+    uint32_t run{firstRun};
+    // Delegate only when the run-values view uses the logical type T.
+    // In the unsigned physical type, negative values sort after non-negative
+    // values, even though the search range is sorted in signed order.
+    if constexpr (std::is_same_v<runValueType, T>) {
+      run = values_->lowerBound(firstRun, endRun, value, found);
+    } else {
+      // Cast each probe back to T before comparing it.
+      auto searchEnd = endRun;
+      while (run < searchEnd) {
+        const auto middle = run + (searchEnd - run) / 2;
+        physicalType physicalValue;
+        values_->readAt(middle, &physicalValue);
+        const auto middleValue = detail::castFromPhysicalType<T>(physicalValue);
+        if (middleValue < value) {
+          run = middle + 1;
+        } else {
+          found = middleValue;
+          searchEnd = middle;
+        }
+      }
+    }
+    if (run == endRun) {
+      return end;
+    }
+    return run == firstRun ? begin : runEnds_[run - 1];
   }
 
   // RLE serializes floating run values with their logical type and all other
   // run values with their physical type.
   using runValueType =
       std::conditional_t<isFloatingPointType<T>(), T, physicalType>;
+
+  // Runs whose values a range read reads at once.
+  static constexpr uint32_t kMaxReadRuns{64};
 
   Vector<uint32_t> runEnds_;
   std::unique_ptr<TypedEncodingView<runValueType>> values_;

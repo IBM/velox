@@ -15,8 +15,10 @@
  */
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 
-#include <cstring>
+#include <type_traits>
 
+#include "velox/functions/lib/HiveHash.h"
+#include "velox/functions/lib/Murmur3Hash32Base.h"
 #include "velox/functions/sparksql/JavaFloatingPoint.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -25,23 +27,16 @@ namespace {
 
 using functions::sparksql::JavaFloatingPoint;
 
-// MurmurHash3 as Paimon Java's MurmurHashUtils implements it.
-uint32_t mixK1(uint32_t k1) {
-  k1 *= 0xcc9e2d51;
-  k1 = (k1 << 15) | (k1 >> 17);
-  return k1 * 0x1b873593;
-}
+// Exposes the byte hash of Murmur3Hash32Base, which keeps it protected.
+// Paimon Java's MurmurHashUtils.hashBytes is the same as Spark's
+// hashUnsafeBytes.
+struct Murmur3Hash : functions::Murmur3Hash32Base {
+  using Murmur3Hash32Base::hashBytes;
+};
 
-uint32_t mixH1(uint32_t h1, uint32_t k1) {
-  h1 ^= k1;
-  h1 = (h1 << 13) | (h1 >> 19);
-  return h1 * 5 + 0xe6546b64;
-}
-
-// Java's Long.hashCode.
+// Java's Long.hashCode, which xors the high and low words as Hive does.
 int32_t longHashCode(int64_t value) {
-  return static_cast<int32_t>(
-      value ^ static_cast<int64_t>(static_cast<uint64_t>(value) >> 32));
+  return functions::HiveHash::hashInt64(value);
 }
 
 // Java's BigDecimal.hashCode, which Paimon Java's Decimal returns: 31 times
@@ -70,11 +65,9 @@ int32_t decimalHashCode(int128_t unscaled, uint8_t scale) {
 // Paimon Java's Timestamp.hashCode, of the epoch milliseconds and the
 // nanoseconds within the millisecond.
 int32_t timestampHashCode(const Timestamp& value) {
-  const auto nanos = static_cast<int64_t>(value.getNanos());
-  const int64_t millis = value.getSeconds() * 1'000 + nanos / 1'000'000;
-  const auto nanoOfMilli = static_cast<uint32_t>(nanos % 1'000'000);
-  const auto hash = static_cast<uint32_t>(
-      static_cast<int32_t>(millis) ^ static_cast<int32_t>(millis >> 32));
+  const int64_t millis = value.toMillisAllowOverflow();
+  const auto nanoOfMilli = static_cast<uint32_t>(value.getNanos() % 1'000'000);
+  const auto hash = static_cast<uint32_t>(longHashCode(millis));
   return static_cast<int32_t>(31 * hash + nanoOfMilli);
 }
 
@@ -136,6 +129,9 @@ std::vector<MapEntry> mapEntries(const ValueRef& map) {
 
 ValueRef rowField(const ValueRef& row, column_index_t field) {
   const auto* base = row.vector->wrappedVector()->asUnchecked<RowVector>();
+  if (field >= base->childrenSize()) {
+    return {};
+  }
   return {base->childAt(field).get(), row.vector->wrappedIndex(row.index)};
 }
 
@@ -143,10 +139,11 @@ std::vector<ValueRef> rowFields(const ValueRef& row) {
   const auto* base = row.vector->wrappedVector()->asUnchecked<RowVector>();
   const auto index = row.vector->wrappedIndex(row.index);
   std::vector<ValueRef> fields;
-  fields.reserve(base->childrenSize());
+  fields.reserve(base->type()->size());
   for (const auto& child : base->children()) {
     fields.push_back({child.get(), index});
   }
+  fields.resize(base->type()->size());
   return fields;
 }
 
@@ -155,21 +152,94 @@ void copyValue(const ValueRef& value, vector_size_t index, BaseVector& target) {
     target.setNull(index, true);
     return;
   }
-  target.copy(value.vector, index, value.index, 1);
+  const BaseVector::CopyRange range{value.index, index, 1};
+  target.copyRanges(value.vector, folly::Range(&range, 1));
+}
+
+namespace {
+
+template <typename T>
+void setValue(
+    const BaseVector& source,
+    vector_size_t sourceRow,
+    vector_size_t row,
+    BaseVector& output) {
+  output.asUnchecked<FlatVector<T>>()->set(row, valueAt<T>(source, sourceRow));
+}
+
+} // namespace
+
+void writeValue(
+    const BaseVector& source,
+    vector_size_t sourceRow,
+    vector_size_t row,
+    BaseVector& output) {
+  switch (output.typeKind()) {
+    case TypeKind::BOOLEAN:
+      setValue<bool>(source, sourceRow, row, output);
+      return;
+    case TypeKind::TINYINT:
+      setValue<int8_t>(source, sourceRow, row, output);
+      return;
+    case TypeKind::SMALLINT:
+      setValue<int16_t>(source, sourceRow, row, output);
+      return;
+    case TypeKind::INTEGER:
+      setValue<int32_t>(source, sourceRow, row, output);
+      return;
+    case TypeKind::BIGINT:
+      setValue<int64_t>(source, sourceRow, row, output);
+      return;
+    case TypeKind::HUGEINT:
+      setValue<int128_t>(source, sourceRow, row, output);
+      return;
+    case TypeKind::REAL:
+      setValue<float>(source, sourceRow, row, output);
+      return;
+    case TypeKind::DOUBLE:
+      setValue<double>(source, sourceRow, row, output);
+      return;
+    case TypeKind::TIMESTAMP:
+      setValue<Timestamp>(source, sourceRow, row, output);
+      return;
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY: {
+      const auto value = valueAt<StringView>(source, sourceRow);
+      if (value.isInline()) {
+        output.asUnchecked<FlatVector<StringView>>()->set(row, value);
+        return;
+      }
+      copyValue({&source, sourceRow}, row, output);
+      return;
+    }
+    case TypeKind::ARRAY:
+    case TypeKind::MAP:
+    case TypeKind::ROW:
+    case TypeKind::UNKNOWN:
+    case TypeKind::FUNCTION:
+    case TypeKind::OPAQUE:
+    case TypeKind::INVALID:
+      copyValue({&source, sourceRow}, row, output);
+      return;
+    default:
+      VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(output.typeKind()));
+  }
 }
 
 void writeArray(
     const std::vector<ValueRef>& elements,
     vector_size_t row,
     BaseVector& output) {
-  auto* array = output.asChecked<ArrayVector>();
+  auto* array = output.asUnchecked<ArrayVector>();
   const auto& outputElements = array->elements();
   const auto offset = outputElements->size();
   const auto size = static_cast<vector_size_t>(elements.size());
   outputElements->resize(offset + size);
-  for (vector_size_t i = 0; i < size; ++i) {
-    copyValue(elements[i], offset + i, *outputElements);
-  }
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return elements[i]; },
+      offset,
+      *outputElements);
   array->setOffsetAndSize(row, offset, size);
   array->setNull(row, false);
 }
@@ -178,53 +248,51 @@ void writeMap(
     const std::vector<MapEntry>& entries,
     vector_size_t row,
     BaseVector& output) {
-  auto* map = output.asChecked<MapVector>();
+  auto* map = output.asUnchecked<MapVector>();
   const auto& keys = map->mapKeys();
   const auto& values = map->mapValues();
   const auto offset = keys->size();
   const auto size = static_cast<vector_size_t>(entries.size());
   keys->resize(offset + size);
   values->resize(offset + size);
-  for (vector_size_t i = 0; i < size; ++i) {
-    copyValue(entries[i].key, offset + i, *keys);
-    copyValue(entries[i].value, offset + i, *values);
-  }
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return entries[i].key; },
+      offset,
+      *keys);
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return entries[i].value; },
+      offset,
+      *values);
   map->setOffsetAndSize(row, offset, size);
   map->setNull(row, false);
 }
 
 int32_t hashBytes(std::string_view bytes) {
-  uint32_t h1{42};
-  const auto aligned = bytes.size() - bytes.size() % 4;
-  for (size_t i = 0; i < aligned; i += 4) {
-    uint32_t word;
-    std::memcpy(&word, bytes.data() + i, sizeof(word));
-    h1 = mixH1(h1, mixK1(word));
-  }
-  for (size_t i = aligned; i < bytes.size(); ++i) {
-    h1 = mixH1(h1, mixK1(static_cast<uint32_t>(static_cast<int8_t>(bytes[i]))));
-  }
-  h1 ^= static_cast<uint32_t>(bytes.size());
-  h1 ^= h1 >> 16;
-  h1 *= 0x85ebca6b;
-  h1 ^= h1 >> 13;
-  h1 *= 0xc2b2ae35;
-  h1 ^= h1 >> 16;
-  return static_cast<int32_t>(h1);
+  return static_cast<int32_t>(
+      Murmur3Hash::hashBytes(bytes.data(), bytes.size(), /*seed=*/42));
 }
 
 bool comparesByIdentity(const Type& type) {
   return type.kind() == TypeKind::VARBINARY || type.kind() == TypeKind::ARRAY;
 }
 
-int32_t javaHashCode(const Type& type, const ValueRef& value) {
-  if (type.isDecimal()) {
-    const auto [_, scale] = getDecimalPrecisionScale(type);
-    const int128_t unscaled = type.isShortDecimal() ? valueAt<int64_t>(value)
-                                                    : valueAt<int128_t>(value);
-    return decimalHashCode(unscaled, scale);
+JavaValueType::JavaValueType(const Type& type)
+    : type_(type),
+      decimalScale_(
+          type.isDecimal()
+              ? std::optional<uint8_t>(getDecimalPrecisionScale(type).second)
+              : std::nullopt) {}
+
+int32_t JavaValueType::hashCode(const ValueRef& value) const {
+  if (decimalScale_.has_value()) {
+    const int128_t unscaled = type_.kind() == TypeKind::BIGINT
+        ? valueAt<int64_t>(value)
+        : valueAt<int128_t>(value);
+    return decimalHashCode(unscaled, *decimalScale_);
   }
-  switch (type.kind()) {
+  switch (type_.kind()) {
     case TypeKind::BOOLEAN:
       return valueAt<bool>(value) ? 1231 : 1237;
     case TypeKind::TINYINT:
@@ -260,31 +328,43 @@ int32_t javaHashCode(const Type& type, const ValueRef& value) {
       // Callers compare binaries and arrays by identity and never hash rows or
       // maps. HUGEINT holds only long decimals, which return above.
       VELOX_UNREACHABLE(
-          "Unexpected type of a hashed value: {}", type.toString());
+          "Unexpected type of a hashed value: {}", type_.toString());
     default:
-      VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type.kind()));
+      VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type_.kind()));
   }
 }
 
-bool javaEquals(const Type& type, const ValueRef& left, const ValueRef& right) {
+namespace {
+
+// Java's equals of the non-null values 'left' and 'right' of 'type'. Booleans,
+// integers, decimals, timestamps and strings are equal by value.
+bool javaEqualsOfType(
+    const Type& type,
+    const ValueRef& left,
+    const ValueRef& right) {
   switch (type.kind()) {
     case TypeKind::REAL:
-      return JavaFloatingPoint::bits(valueAt<float>(left)) ==
-          JavaFloatingPoint::bits(valueAt<float>(right));
+      return JavaFloatingPoint::Equals<float>{}(
+          valueAt<float>(left), valueAt<float>(right));
     case TypeKind::DOUBLE:
-      return JavaFloatingPoint::bits(valueAt<double>(left)) ==
-          JavaFloatingPoint::bits(valueAt<double>(right));
+      return JavaFloatingPoint::Equals<double>{}(
+          valueAt<double>(left), valueAt<double>(right));
     case TypeKind::BOOLEAN:
+      return valueAt<bool>(left) == valueAt<bool>(right);
     case TypeKind::TINYINT:
+      return valueAt<int8_t>(left) == valueAt<int8_t>(right);
     case TypeKind::SMALLINT:
+      return valueAt<int16_t>(left) == valueAt<int16_t>(right);
     case TypeKind::INTEGER:
+      return valueAt<int32_t>(left) == valueAt<int32_t>(right);
     case TypeKind::BIGINT:
+      return valueAt<int64_t>(left) == valueAt<int64_t>(right);
     case TypeKind::HUGEINT:
+      return valueAt<int128_t>(left) == valueAt<int128_t>(right);
     case TypeKind::TIMESTAMP:
+      return valueAt<Timestamp>(left) == valueAt<Timestamp>(right);
     case TypeKind::VARCHAR:
-      // Booleans, integers, decimals, timestamps and strings are equal by
-      // value.
-      return left.vector->equalValueAt(right.vector, left.index, right.index);
+      return valueAt<StringView>(left) == valueAt<StringView>(right);
     case TypeKind::VARBINARY:
     case TypeKind::ARRAY:
     case TypeKind::MAP:
@@ -293,12 +373,26 @@ bool javaEquals(const Type& type, const ValueRef& left, const ValueRef& right) {
     case TypeKind::FUNCTION:
     case TypeKind::OPAQUE:
     case TypeKind::INVALID:
-      // javaHashCode() does not take these types.
+      // JavaValueType does not take these types.
       VELOX_UNREACHABLE(
           "Unexpected type of compared values: {}", type.toString());
     default:
       VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type.kind()));
   }
+}
+
+} // namespace
+
+bool JavaValueType::equals(const ValueRef& left, const ValueRef& right) const {
+  return javaEqualsOfType(type_, left, right);
+}
+
+int32_t javaHashCode(const Type& type, const ValueRef& value) {
+  return JavaValueType(type).hashCode(value);
+}
+
+bool javaEquals(const Type& type, const ValueRef& left, const ValueRef& right) {
+  return javaEqualsOfType(type, left, right);
 }
 
 bool generatedRowEquals(
@@ -409,31 +503,66 @@ bool generatedEquals(
   }
 }
 
+template <typename T>
+int32_t compareValues(const T& left, const T& right) {
+  if constexpr (std::is_floating_point_v<T>) {
+    // Velox orders -0.0 and 0.0 as equal, and Java does not.
+    return JavaFloatingPoint::compare(left, right);
+  } else {
+    // Integers and decimals by value, timestamps by time, and strings and
+    // binaries by unsigned bytes, as Java compares them.
+    return SimpleVector<T>::comparePrimitiveAsc(left, right);
+  }
+}
+
+template int32_t compareValues(const int8_t&, const int8_t&);
+template int32_t compareValues(const int16_t&, const int16_t&);
+template int32_t compareValues(const int32_t&, const int32_t&);
+template int32_t compareValues(const int64_t&, const int64_t&);
+template int32_t compareValues(const int128_t&, const int128_t&);
+template int32_t compareValues(const float&, const float&);
+template int32_t compareValues(const double&, const double&);
+template int32_t compareValues(const Timestamp&, const Timestamp&);
+template int32_t compareValues(const StringView&, const StringView&);
+
+namespace {
+
+template <typename T>
+int32_t compareValuesAt(
+    const BaseVector& left,
+    vector_size_t leftRow,
+    const BaseVector& right,
+    vector_size_t rightRow) {
+  return compareValues(valueAt<T>(left, leftRow), valueAt<T>(right, rightRow));
+}
+
+} // namespace
+
 int32_t compareValues(
     const BaseVector& left,
     vector_size_t leftRow,
     const BaseVector& right,
     vector_size_t rightRow) {
   switch (left.typeKind()) {
-    case TypeKind::REAL:
-      return functions::sparksql::JavaFloatingPoint::compare(
-          left.asUnchecked<SimpleVector<float>>()->valueAt(leftRow),
-          right.asUnchecked<SimpleVector<float>>()->valueAt(rightRow));
-    case TypeKind::DOUBLE:
-      return functions::sparksql::JavaFloatingPoint::compare(
-          left.asUnchecked<SimpleVector<double>>()->valueAt(leftRow),
-          right.asUnchecked<SimpleVector<double>>()->valueAt(rightRow));
     case TypeKind::TINYINT:
+      return compareValuesAt<int8_t>(left, leftRow, right, rightRow);
     case TypeKind::SMALLINT:
+      return compareValuesAt<int16_t>(left, leftRow, right, rightRow);
     case TypeKind::INTEGER:
+      return compareValuesAt<int32_t>(left, leftRow, right, rightRow);
     case TypeKind::BIGINT:
+      return compareValuesAt<int64_t>(left, leftRow, right, rightRow);
     case TypeKind::HUGEINT:
+      return compareValuesAt<int128_t>(left, leftRow, right, rightRow);
+    case TypeKind::REAL:
+      return compareValuesAt<float>(left, leftRow, right, rightRow);
+    case TypeKind::DOUBLE:
+      return compareValuesAt<double>(left, leftRow, right, rightRow);
     case TypeKind::TIMESTAMP:
+      return compareValuesAt<Timestamp>(left, leftRow, right, rightRow);
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY:
-      // Integers and decimals compare by value, timestamps by time, and
-      // strings and binaries by unsigned bytes, as in Java.
-      return left.compare(&right, leftRow, rightRow, CompareFlags{}).value();
+      return compareValuesAt<StringView>(left, leftRow, right, rightRow);
     case TypeKind::BOOLEAN:
     case TypeKind::ARRAY:
     case TypeKind::MAP:

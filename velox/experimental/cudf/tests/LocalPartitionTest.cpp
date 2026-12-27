@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
@@ -29,6 +30,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <folly/ScopeGuard.h>
+#include <gmock/gmock.h>
 
 namespace facebook::velox::exec::test {
 using namespace facebook::velox::common::testutil;
@@ -262,6 +264,66 @@ TEST_F(LocalPartitionTest, hashAfterRemoteHashUsesAllLocalDrivers) {
   }
 }
 
+// The key's name contains the separator of the spec's printed form.
+TEST_F(LocalPartitionTest, hashKeyNameWithComma) {
+  auto data = makeRowVector({"net,usd"}, {makeFlatSequence<int32_t>(0, 100)});
+  auto plan =
+      PlanBuilder().values({data}).localPartition({"\"net,usd\""}).planNode();
+  AssertQueryBuilder(plan).maxDrivers(2).assertResults(data);
+}
+
+// cuDF cannot hash a constant key and does not implement a hash spec without
+// keys, so the LocalPartition stays on CPU.
+TEST_F(LocalPartitionTest, hashKeysNotOnGpu) {
+  auto testCpuPartition = [&](const RowVectorPtr& data,
+                              std::vector<column_index_t> keyChannels,
+                              std::vector<VectorPtr> constants) {
+    auto spec = std::make_shared<exec::HashPartitionFunctionSpec>(
+        asRowType(data->type()), std::move(keyChannels), std::move(constants));
+    core::PlanNodeId localPartitionId;
+    auto plan = PlanBuilder()
+                    .values({data})
+                    .addNode([&](const core::PlanNodeId& id,
+                                 const core::PlanNodePtr& source) {
+                      return std::make_shared<core::LocalPartitionNode>(
+                          id,
+                          core::LocalPartitionNode::Type::kRepartition,
+                          /*scaleWriter=*/false,
+                          spec,
+                          std::vector<core::PlanNodePtr>{source});
+                    })
+                    .capturePlanNodeId(localPartitionId)
+                    .planNode();
+    auto task = AssertQueryBuilder(plan)
+                    .maxDrivers(2)
+                    .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
+                    .assertResults(data);
+
+    std::vector<std::string> operatorTypes;
+    for (const auto& pipeline : task->taskStats().pipelineStats) {
+      for (const auto& op : pipeline.operatorStats) {
+        if (op.planNodeId == localPartitionId) {
+          operatorTypes.push_back(op.operatorType);
+        }
+      }
+    }
+    EXPECT_THAT(operatorTypes, testing::Contains("LocalPartition"));
+    EXPECT_THAT(
+        operatorTypes, testing::Not(testing::Contains("CudfLocalPartition")));
+  };
+
+  auto data = makeRowVector({makeFlatSequence<int32_t>(0, 100)});
+  {
+    SCOPED_TRACE("Constant key");
+    testCpuPartition(
+        data, {0, kConstantChannel}, {makeConstant<int32_t>(7, 1)});
+  }
+  {
+    SCOPED_TRACE("No keys");
+    testCpuPartition(data, {}, {});
+  }
+}
+
 // The hive partition function spec is not one that
 // CudfLocalPartition::shouldReplace accepts, so the LocalPartition stays on
 // CPU and enqueues host RowVectors. The consuming LocalExchange must report
@@ -369,6 +431,24 @@ TEST_F(LocalPartitionTest, roundRobinEmptyInput) {
 
   auto stats = task->taskStats();
   ASSERT_EQ(stats.numTotalDrivers, 2);
+}
+
+// A batch with rows but no columns keeps its rows.
+TEST_F(LocalPartitionTest, roundRobinRowZeroColumns) {
+  auto data = makeRowVector(ROW({}), 3);
+  auto plan = PlanBuilder()
+                  .values({data, data, data})
+                  .localPartitionRoundRobinRow()
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
+  // The batch size keeps the input vectors apart, so that the partition
+  // counter carries over from one batch to the next. Each of the two drivers
+  // counts the rows of its partition: without the carry-over the counts are 6
+  // and 3.
+  AssertQueryBuilder(plan)
+      .maxDrivers(2)
+      .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({5, 4})}));
 }
 
 TEST_F(LocalPartitionTest, roundRobinMultipleSources) {

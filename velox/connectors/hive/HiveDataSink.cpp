@@ -24,7 +24,7 @@
 #include "velox/connectors/hive/HivePartitionFunction.h"
 #include "velox/connectors/hive/SortingWriter.h"
 #include "velox/connectors/hive/TableHandle.h"
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/sort/ExternalSorter.h"
 
 namespace facebook::velox::connector::hive {
 namespace {
@@ -485,7 +485,7 @@ HiveDataSink::maybeCreateBucketSortWriter(
   }
   auto* sortPool = writerInfo_[writerIndex]->sortPool.get();
   VELOX_CHECK_NOT_NULL(sortPool);
-  auto sortBuffer = std::make_unique<exec::SortBuffer>(
+  auto sorter = std::make_unique<exec::ExternalSorter>(
       getNonPartitionTypes(dataChannels_, inputType_),
       sortColumnIndices_,
       sortCompareFlags_,
@@ -497,7 +497,7 @@ HiveDataSink::maybeCreateBucketSortWriter(
 
   return std::make_unique<SortingWriter>(
       std::move(writer),
-      std::move(sortBuffer),
+      std::move(sorter),
       dedupeKeyChannels_,
       hiveConfig_->sortWriterMaxOutputRows(
           connectorQueryCtx_->sessionProperties()),

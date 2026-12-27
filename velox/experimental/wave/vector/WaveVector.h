@@ -148,10 +148,12 @@ class WaveVector {
   /// written by expressions. See Operand::childOverride.
   void ensureOverrides();
 
-  /// Makes the field vectors of a ROW vector that is written by expressions,
-  /// with the size of 'this'. Fields that are arrays or maps get child
-  /// overrides, fields that are structs get their fields.
-  void ensureFields();
+  /// Makes the field vectors of a ROW vector with the size of 'this'. Fields
+  /// that are structs get their fields. If 'withOverrides', fields that are
+  /// arrays or maps get child overrides, for a struct that expressions write.
+  /// A struct that a scan fills has none, as its arrays and maps have their
+  /// elements.
+  void ensureFields(bool withOverrides);
 
   /// Prepares the allocators of a variable length result for a launch. If
   /// 'isRetry' is false, resets the allocation and outcome and makes sure

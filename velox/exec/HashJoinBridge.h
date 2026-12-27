@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/container/F14Map.h>
+
 #include "velox/exec/HashBitRange.h"
 #include "velox/exec/HashTable.h"
 #include "velox/exec/JoinBridge.h"
@@ -115,6 +117,32 @@ class HashJoinBridge : public JoinBridge {
   /// optional spilling related information will be returned in HashBuildResult.
   std::optional<HashBuildResult> tableOrFuture(ContinueFuture* future);
 
+  /// Columns of the current hash table extracted for all its rows.  HashProbe
+  /// wraps them in dictionaries instead of copying the values into every
+  /// output row.  See QueryConfig::kHashProbeDictionaryBuildMaxRows.
+  struct BuildVectors {
+    /// Vector of each table column.  Null for the columns that HashProbe
+    /// neither outputs nor filters on.
+    std::vector<VectorPtr> columns;
+
+    /// Position of each table row in 'columns'.  Keyed by 'const void*'
+    /// because folly hashes a 'const char*' key as a C string.
+    folly::F14FastMap<const void*, vector_size_t> rowIndices;
+  };
+
+  /// Invoked by HashProbe operator to get the build vectors of the current
+  /// hash table.  Returns null if no HashProbe has made them yet: sets 'future'
+  /// to wait if another HashProbe is making them, and otherwise leaves
+  /// 'future' unset to have the caller make them and pass them to
+  /// setBuildVectors().
+  std::shared_ptr<const BuildVectors> buildVectorsOrFuture(
+      ContinueFuture* future);
+
+  /// Invoked by the HashProbe operator that buildVectorsOrFuture() asked to
+  /// make the build vectors.  Wakes up the HashProbe operators waiting for
+  /// them.
+  void setBuildVectors(std::shared_ptr<const BuildVectors> buildVectors);
+
   /// Invoked by HashProbe operator after finishes probing the built table to
   /// set one of the previously spilled partition to restore. The HashBuild
   /// operators will then build the next hash table from the selected spilled
@@ -214,6 +242,13 @@ class HashJoinBridge : public JoinBridge {
   // Records whether any HashProbe closed before consuming all probe input. It
   // remains true across all spill restoration rounds once set.
   std::atomic_bool probeFinishedEarly_{false};
+
+  // Set once by the HashProbe that makes them for all.  HashProbe uses build
+  // vectors only without spilling, so the hash table does not change.
+  std::shared_ptr<const BuildVectors> buildVectors_;
+
+  // True after a HashProbe has been asked to make 'buildVectors_'.
+  bool makingBuildVectors_{false};
 
   friend test::HashJoinBridgeTestHelper;
 };

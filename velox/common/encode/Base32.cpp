@@ -16,6 +16,7 @@
 #include "velox/common/encode/Base32.h"
 
 #include <folly/Expected.h>
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 
@@ -72,32 +73,39 @@ constexpr int kBitsPerSymbol = 5;
 constexpr uint32_t kSymbolMask = (1U << kBitsPerSymbol) - 1;
 
 // static
-std::string Base32::encode(std::string_view input) {
-  std::string encoded;
+size_t Base32::calculateEncodedSize(size_t inputSize) {
   // Each binary block encodes to one encoded block; round up.
-  encoded.reserve(
-      (input.size() + kBinaryBlockByteSize - 1) / kBinaryBlockByteSize *
-      kEncodedBlockByteSize);
+  return (inputSize + kBinaryBlockByteSize - 1) / kBinaryBlockByteSize *
+      kEncodedBlockByteSize;
+}
+
+// static
+std::string Base32::encode(std::string_view input) {
+  std::string encoded(calculateEncodedSize(input.size()), '\0');
+  encode(input.data(), input.size(), encoded.data());
+  return encoded;
+}
+
+// static
+void Base32::encode(const char* input, size_t inputSize, char* outputBuffer) {
+  char* output = outputBuffer;
   uint32_t buffer{0};
   int bitsLeft{0};
-  for (unsigned char byte : input) {
+  for (unsigned char byte : std::string_view(input, inputSize)) {
     buffer = (buffer << kBitsPerByte) | byte;
     bitsLeft += kBitsPerByte;
     while (bitsLeft >= kBitsPerSymbol) {
       bitsLeft -= kBitsPerSymbol;
-      encoded.push_back(kBase32Charset[(buffer >> bitsLeft) & kSymbolMask]);
+      *output++ = kBase32Charset[(buffer >> bitsLeft) & kSymbolMask];
     }
   }
   // Encode the remaining bits, padding with zero bits on the right.
   if (bitsLeft > 0) {
-    encoded.push_back(
-        kBase32Charset[(buffer << (kBitsPerSymbol - bitsLeft)) & kSymbolMask]);
+    *output++ =
+        kBase32Charset[(buffer << (kBitsPerSymbol - bitsLeft)) & kSymbolMask];
   }
   // Pad to a multiple of the encoded block size.
-  while (encoded.size() % kEncodedBlockByteSize != 0) {
-    encoded.push_back(kPadding);
-  }
-  return encoded;
+  std::fill(output, outputBuffer + calculateEncodedSize(inputSize), kPadding);
 }
 
 // static

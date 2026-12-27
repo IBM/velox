@@ -32,6 +32,7 @@
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/writer/FlushPolicy.h"
 #include "velox/dwio/nimble/writer/Writer.h"
+#include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -730,6 +731,50 @@ facebook::nimble::ManualEncodingSelectionPolicyFactory encodingPolicyFactory(
       readFactors, std::move(compression));
 }
 
+// Writes file 'fileIndex' of 'config' as Parquet to 'path'. Returns its size.
+int64_t writeParquetFile(
+    const TrainingDataConfig& config,
+    const std::vector<std::vector<ColumnParams>>& params,
+    const RowTypePtr& type,
+    int32_t fileIndex,
+    const std::string& path,
+    memory::MemoryPool& rootPool) {
+  auto pool = rootPool.addLeafChild(fmt::format("file{}", fileIndex));
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.memoryPool = &rootPool;
+  writerOptions.compressionKind = config.parquetCompression;
+  // Row groups are flushed explicitly, one per stripe.
+  writerOptions.flushPolicyFactory = []() {
+    return std::make_unique<parquet::LambdaFlushPolicy>(
+        parquet::DefaultFlushPolicy::kDefaultRowsInGroup,
+        parquet::DefaultFlushPolicy::kDefaultBytesInRowGroup,
+        []() { return false; });
+  };
+  auto parquetOptions = std::make_shared<parquet::ParquetWriterOptions>();
+  parquetOptions->enableDictionary = config.encoding == LeafEncoding::kBest;
+  writerOptions.formatSpecificOptions = parquetOptions;
+  std::filesystem::remove(path);
+  parquet::Writer writer(
+      std::make_unique<dwio::common::LocalFileSink>(
+          path, dwio::common::FileSink::Options{.pool = pool.get()}),
+      writerOptions,
+      type);
+  for (auto stripe = 0; stripe < config.stripesPerFile; ++stripe) {
+    for (auto row = 0; row < config.rowsPerStripe; row += config.rowsPerChunk) {
+      const auto numRows =
+          std::min(config.rowsPerChunk, config.rowsPerStripe - row);
+      const uint64_t seed = mix64(
+          config.seed ^
+          (static_cast<uint64_t>(fileIndex) << 40 | uint64_t(stripe) << 24 |
+           row));
+      writer.write(makeChunk(config, params, type, numRows, seed, pool.get()));
+    }
+    writer.flush();
+  }
+  writer.close();
+  return static_cast<int64_t>(std::filesystem::file_size(path));
+}
+
 int64_t writeFile(
     const TrainingDataConfig& config,
     const std::vector<std::vector<ColumnParams>>& params,
@@ -853,13 +898,23 @@ int64_t writeTrainingData(
       try {
         for (auto file = nextFile++; file < config.numFiles;
              file = nextFile++) {
-          totalBytes += writeFile(
-              config,
-              params,
-              type,
-              file,
-              fmt::format("{}/part-{:05d}.nimble", directory, file),
-              rootPool);
+          if (config.format == dwio::common::FileFormat::PARQUET) {
+            totalBytes += writeParquetFile(
+                config,
+                params,
+                type,
+                file,
+                fmt::format("{}/part-{:05d}.parquet", directory, file),
+                rootPool);
+          } else {
+            totalBytes += writeFile(
+                config,
+                params,
+                type,
+                file,
+                fmt::format("{}/part-{:05d}.nimble", directory, file),
+                rootPool);
+          }
         }
       } catch (...) {
         errors[worker] = std::current_exception();

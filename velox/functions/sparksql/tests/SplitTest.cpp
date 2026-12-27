@@ -274,6 +274,119 @@ TEST_F(SplitTest, regexDelimiter) {
   testSplit(input, "🙂", -1, numRows, expected);
 }
 
+TEST_F(SplitTest, emptyMatch) {
+  auto input = std::vector<std::string>{
+      "aa0,",
+      "baaac",
+      "→a",
+      "",
+  };
+  auto numRows = 4;
+
+  // An empty match at the beginning of the input is skipped.
+  auto expected = std::vector<std::vector<std::string>>({
+      {"aa0,"},
+      {"baaac"},
+      {"→a"},
+      {""},
+  });
+  testSplit(input, "^", std::nullopt, numRows, expected);
+
+  // An empty match at the end of the input adds an empty tail string.
+  expected = {
+      {"aa0,", ""},
+      {"baaac", ""},
+      {"→a", ""},
+      {""},
+  };
+  testSplit(input, "$", std::nullopt, numRows, expected);
+
+  // An empty match right after a non-empty match adds an empty string.
+  expected = {
+      {"", "", "0", ",", ""},
+      {"b", "", "c", ""},
+      {"→", "", ""},
+      {""},
+  };
+  testSplit(input, "a*", std::nullopt, numRows, expected);
+  expected = {
+      {"", "0,"},
+      {"b", "c"},
+      {"→", ""},
+      {""},
+  };
+  testSplit(input, "a*", 2, numRows, expected);
+
+  // An empty match can follow a multi-byte character.
+  expected = {
+      {"aa0", ","},
+      {"baaac", ""},
+      {"→", "a", ""},
+      {""},
+  };
+  testSplit(input, "\\b", std::nullopt, numRows, expected);
+
+  // RE2 can match \B inside a multi-byte character, where Java cannot for a
+  // character in the Basic Multilingual Plane. Java can match between the two
+  // UTF-16 units of a character outside it, such as 😀, but Velox keeps the
+  // character whole. A stray continuation byte counts as one character.
+  input = {"a©©", "a→", "a😀", "a\x80\x80", "a→→", "a a a©"};
+  expected = {
+      {"a©", "©", ""},
+      {"a→", ""},
+      {"a😀", ""},
+      {"a\x80", "\x80", ""},
+      {"a→", "→", ""},
+      {"a a a©", ""},
+  };
+  testSplit(input, "\\B", std::nullopt, input.size(), expected);
+
+  // A skipped match does not count toward 'limit'.
+  expected = {
+      {"a©", "©"},
+      {"a→", ""},
+      {"a😀", ""},
+      {"a\x80", "\x80"},
+      {"a→", "→"},
+      {"a a a©", ""},
+  };
+  testSplit(input, "\\B", 2, input.size(), expected);
+
+  // RE2 counts only ASCII letters, digits and _ as word characters. Spark on
+  // Java 18 and earlier also counts é, so it matches \B before 'a' and
+  // returns ["é", "a"].
+  input = {"éa"};
+  expected = {{"éa"}};
+  testSplit(input, "\\B", std::nullopt, input.size(), expected);
+
+  // Invalid UTF-8 counts as one character for each U+FFFD that Spark decodes
+  // it to, e.g., two for the overlong \xC0\x80, four for \xF4\x90\x80\x80,
+  // which is above U+10FFFF, and one for the encoded surrogate \xED\xA0\x80.
+  input = {
+      "\xC0\x80",
+      "a\xC0\x80",
+      "\xF4\x90\x80\x80",
+      "a\xF4\x90\x80\x80",
+      "\xED\xA0\x80",
+      "a\xED\xA0\x80",
+  };
+  expected = {
+      {"\xC0", "\x80", ""},
+      {"a\xC0", "\x80", ""},
+      {"\xF4", "\x90", "\x80", "\x80", ""},
+      {"a\xF4", "\x90", "\x80", "\x80", ""},
+      {"\xED\xA0\x80", ""},
+      {"a\xED\xA0\x80", ""},
+  };
+  testSplit(input, "\\B", std::nullopt, input.size(), expected);
+
+  // An empty match at a stray continuation byte is kept, also when the walk
+  // to the match starts inside a character, here 日.
+  input = {"ab日\n\x80"};
+  expected = {{"ab日\n", "\x80"}};
+  testSplit(input, "(?m)^", std::nullopt, input.size(), expected);
+}
+
 TEST_F(SplitTest, fastPath) {
   auto input = std::vector<std::string>{
       {"I$he$she$they"}, // Simple

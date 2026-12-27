@@ -683,5 +683,13 @@ void registerVeloxMetrics() {
   // The number of times that storage IOs get throttled in a storage cluster.
   DEFINE_METRIC(
       kMetricStorageGlobalThrottled, facebook::velox::StatType::COUNT);
+
+  // Bytes that zero-copy reads kept in the IOBufs a file returned instead of
+  // copying them into pool memory.
+  DEFINE_METRIC(kMetricZeroCopySegmentBytes, facebook::velox::StatType::SUM);
+
+  // Bytes the Nimble reader copied to make a chunk contiguous because it
+  // spanned more than one input buffer.
+  DEFINE_METRIC(kMetricNimbleInputCopyBytes, facebook::velox::StatType::SUM);
 }
 } // namespace facebook::velox

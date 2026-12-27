@@ -87,6 +87,10 @@ class PythonCall : public Operator {
   // query's memory limit covers the worker.
   void accountForWorker();
 
+  // Adds to 'backgroundTiming' the part of the worker's CPU and busy time in
+  // 'stats' not added yet.
+  void recordWorkerTime(const python::PythonWorker::ProcessStats& stats);
+
   // The most input batches sent ahead of their results.
   const uint32_t maxPending_;
   // What the worker runs, built from the plan node; moved into the worker
@@ -107,11 +111,13 @@ class PythonCall : public Operator {
   RowVectorPtr workerResults_;
   // Whether the unpickling time is in the runtime stats yet.
   bool unpickleRecorded_{false};
-  // A pool that holds the worker's memory as a reservation, outside the
-  // operator's own allocations.
+  // The worker's CPU and busy time added to 'backgroundTiming' so far.
+  uint64_t recordedWorkerCpuNanos_{0};
+  uint64_t recordedWorkerWallNanos_{0};
+  // Tracks memory outside the operator's own allocations.
   std::shared_ptr<memory::MemoryPool> workerPool_;
-  // The bytes reserved in 'workerPool_'.
-  uint64_t reservedWorkerBytes_{0};
+  // The outstanding external-memory charge in 'workerPool_'.
+  int64_t workerMemoryBytes_{0};
 };
 
 } // namespace facebook::velox::exec

@@ -60,6 +60,14 @@ std::shared_ptr<exec::VectorFunction> makeRegexExtractEmptyNoMatch(
   return makeRe2Extract(name, inputArgs, config, /*emptyNoMatch=*/true);
 }
 
+std::shared_ptr<exec::VectorFunction> makeRegexExtractAll(
+    const std::string& name,
+    const std::vector<exec::VectorFunctionArg>& inputArgs,
+    const core::QueryConfig& config) {
+  return makeRe2ExtractAll(
+      name, inputArgs, config, /*emptyMatchAdvancesByCharacter=*/false);
+}
+
 class Re2FunctionsTest : public test::FunctionBaseTest {
  public:
   static void SetUpTestCase() {
@@ -75,7 +83,7 @@ class Re2FunctionsTest : public test::FunctionBaseTest {
         re2ExtractSignatures(),
         makeRegexExtractEmptyNoMatch);
     exec::registerStatefulVectorFunction(
-        "re2_extract_all", re2ExtractAllSignatures(), makeRe2ExtractAll);
+        "re2_extract_all", re2ExtractAllSignatures(), makeRegexExtractAll);
     exec::registerStatefulVectorFunction("like", likeSignatures(), makeLike);
   }
 
@@ -1046,6 +1054,23 @@ TEST_F(Re2FunctionsTest, likeRelaxedSuffixPattern) {
   testLike("世界_你好", "%_你好", true);
   testLike("你好", "%_你好", false);
   testLike("_你好", "%_你好", true);
+
+  // An input with at least the pattern's bytes but fewer characters does not
+  // match, and is not read before its start.
+  testLike("ééa", "%___a", false);
+  testLike("éc", "%a_c", false);
+  testLike("éééa", "%___a", true);
+  testLike("", "%___a", false);
+  testLike(
+      "\x80\x80"
+      "a",
+      "%___a",
+      false);
+  testLike(
+      "\x80\x80\x80"
+      "a",
+      "%___a",
+      false);
 
   // Test literal '_' & '%' in pattern.
   testLike("a_b", R"(%\__)", '\\', true);

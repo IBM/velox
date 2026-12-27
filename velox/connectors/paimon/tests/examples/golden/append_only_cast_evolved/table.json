@@ -1,0 +1,429 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "n",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "t",
+    "type" : "tinyint",
+    "paimonType" : "TINYINT",
+    "fieldId" : {
+      "id" : 2
+    }
+  }, {
+    "name" : "d",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 3
+    }
+  }, {
+    "name" : "f",
+    "type" : "float",
+    "paimonType" : "FLOAT",
+    "fieldId" : {
+      "id" : 4
+    }
+  }, {
+    "name" : "fl",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 5
+    }
+  }, {
+    "name" : "b",
+    "type" : "int",
+    "paimonType" : "INT",
+    "fieldId" : {
+      "id" : 6
+    }
+  }, {
+    "name" : "i",
+    "type" : "boolean",
+    "paimonType" : "BOOLEAN",
+    "fieldId" : {
+      "id" : 7
+    }
+  }, {
+    "name" : "dec",
+    "type" : "decimal(5,1)",
+    "paimonType" : "DECIMAL(5, 1)",
+    "fieldId" : {
+      "id" : 8
+    }
+  }, {
+    "name" : "wide",
+    "type" : "decimal(20,4)",
+    "paimonType" : "DECIMAL(20, 4)",
+    "fieldId" : {
+      "id" : 9
+    }
+  }, {
+    "name" : "dd",
+    "type" : "decimal(10,2)",
+    "paimonType" : "DECIMAL(10, 2)",
+    "fieldId" : {
+      "id" : 10
+    }
+  }, {
+    "name" : "dl",
+    "type" : "bigint",
+    "paimonType" : "BIGINT",
+    "fieldId" : {
+      "id" : 11
+    }
+  }, {
+    "name" : "dr",
+    "type" : "double",
+    "paimonType" : "DOUBLE",
+    "fieldId" : {
+      "id" : 12
+    }
+  }, {
+    "name" : "di",
+    "type" : "decimal(5,2)",
+    "paimonType" : "DECIMAL(5, 2)",
+    "fieldId" : {
+      "id" : 13
+    }
+  }, {
+    "name" : "bd",
+    "type" : "decimal(5,2)",
+    "paimonType" : "DECIMAL(5, 2)",
+    "fieldId" : {
+      "id" : 14
+    }
+  }, {
+    "name" : "s",
+    "type" : "struct<x:int>",
+    "paimonType" : "ROW<`x` INT>",
+    "fieldId" : {
+      "id" : 15,
+      "children" : [ {
+        "id" : 16
+      } ]
+    }
+  }, {
+    "name" : "a",
+    "type" : "array<int>",
+    "paimonType" : "ARRAY<INT>",
+    "fieldId" : {
+      "id" : 17,
+      "children" : [ {
+        "id" : -1
+      } ]
+    }
+  }, {
+    "name" : "m",
+    "type" : "map<string,double>",
+    "paimonType" : "MAP<STRING, DOUBLE>",
+    "fieldId" : {
+      "id" : 18,
+      "children" : [ {
+        "id" : -1
+      }, {
+        "id" : -1
+      } ]
+    }
+  } ],
+  "primaryKeys" : [ ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "-1",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "n",
+      "type" : "bigint",
+      "paimonType" : "BIGINT",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "t",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "d",
+      "type" : "double",
+      "paimonType" : "DOUBLE",
+      "fieldId" : {
+        "id" : 3
+      }
+    }, {
+      "name" : "f",
+      "type" : "double",
+      "paimonType" : "DOUBLE",
+      "fieldId" : {
+        "id" : 4
+      }
+    }, {
+      "name" : "fl",
+      "type" : "float",
+      "paimonType" : "FLOAT",
+      "fieldId" : {
+        "id" : 5
+      }
+    }, {
+      "name" : "b",
+      "type" : "boolean",
+      "paimonType" : "BOOLEAN",
+      "fieldId" : {
+        "id" : 6
+      }
+    }, {
+      "name" : "i",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 7
+      }
+    }, {
+      "name" : "dec",
+      "type" : "decimal(10,2)",
+      "paimonType" : "DECIMAL(10, 2)",
+      "fieldId" : {
+        "id" : 8
+      }
+    }, {
+      "name" : "wide",
+      "type" : "decimal(10,2)",
+      "paimonType" : "DECIMAL(10, 2)",
+      "fieldId" : {
+        "id" : 9
+      }
+    }, {
+      "name" : "dd",
+      "type" : "double",
+      "paimonType" : "DOUBLE",
+      "fieldId" : {
+        "id" : 10
+      }
+    }, {
+      "name" : "dl",
+      "type" : "decimal(10,2)",
+      "paimonType" : "DECIMAL(10, 2)",
+      "fieldId" : {
+        "id" : 11
+      }
+    }, {
+      "name" : "dr",
+      "type" : "decimal(10,2)",
+      "paimonType" : "DECIMAL(10, 2)",
+      "fieldId" : {
+        "id" : 12
+      }
+    }, {
+      "name" : "di",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 13
+      }
+    }, {
+      "name" : "bd",
+      "type" : "boolean",
+      "paimonType" : "BOOLEAN",
+      "fieldId" : {
+        "id" : 14
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:bigint>",
+      "paimonType" : "ROW<`x` BIGINT>",
+      "fieldId" : {
+        "id" : 15,
+        "children" : [ {
+          "id" : 16
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<double>",
+      "paimonType" : "ARRAY<DOUBLE>",
+      "fieldId" : {
+        "id" : 17,
+        "children" : [ {
+          "id" : -1
+        } ]
+      }
+    }, {
+      "name" : "m",
+      "type" : "map<string,int>",
+      "paimonType" : "MAP<STRING, INT>",
+      "fieldId" : {
+        "id" : 18,
+        "children" : [ {
+          "id" : -1
+        }, {
+          "id" : -1
+        } ]
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "n",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "t",
+      "type" : "tinyint",
+      "paimonType" : "TINYINT",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "d",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 3
+      }
+    }, {
+      "name" : "f",
+      "type" : "float",
+      "paimonType" : "FLOAT",
+      "fieldId" : {
+        "id" : 4
+      }
+    }, {
+      "name" : "fl",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 5
+      }
+    }, {
+      "name" : "b",
+      "type" : "int",
+      "paimonType" : "INT",
+      "fieldId" : {
+        "id" : 6
+      }
+    }, {
+      "name" : "i",
+      "type" : "boolean",
+      "paimonType" : "BOOLEAN",
+      "fieldId" : {
+        "id" : 7
+      }
+    }, {
+      "name" : "dec",
+      "type" : "decimal(5,1)",
+      "paimonType" : "DECIMAL(5, 1)",
+      "fieldId" : {
+        "id" : 8
+      }
+    }, {
+      "name" : "wide",
+      "type" : "decimal(20,4)",
+      "paimonType" : "DECIMAL(20, 4)",
+      "fieldId" : {
+        "id" : 9
+      }
+    }, {
+      "name" : "dd",
+      "type" : "decimal(10,2)",
+      "paimonType" : "DECIMAL(10, 2)",
+      "fieldId" : {
+        "id" : 10
+      }
+    }, {
+      "name" : "dl",
+      "type" : "bigint",
+      "paimonType" : "BIGINT",
+      "fieldId" : {
+        "id" : 11
+      }
+    }, {
+      "name" : "dr",
+      "type" : "double",
+      "paimonType" : "DOUBLE",
+      "fieldId" : {
+        "id" : 12
+      }
+    }, {
+      "name" : "di",
+      "type" : "decimal(5,2)",
+      "paimonType" : "DECIMAL(5, 2)",
+      "fieldId" : {
+        "id" : 13
+      }
+    }, {
+      "name" : "bd",
+      "type" : "decimal(5,2)",
+      "paimonType" : "DECIMAL(5, 2)",
+      "fieldId" : {
+        "id" : 14
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:int>",
+      "paimonType" : "ROW<`x` INT>",
+      "fieldId" : {
+        "id" : 15,
+        "children" : [ {
+          "id" : 16
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<int>",
+      "paimonType" : "ARRAY<INT>",
+      "fieldId" : {
+        "id" : 17,
+        "children" : [ {
+          "id" : -1
+        } ]
+      }
+    }, {
+      "name" : "m",
+      "type" : "map<string,double>",
+      "paimonType" : "MAP<STRING, DOUBLE>",
+      "fieldId" : {
+        "id" : 18,
+        "children" : [ {
+          "id" : -1
+        }, {
+          "id" : -1
+        } ]
+      }
+    } ]
+  } ]
+}

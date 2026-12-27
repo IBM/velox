@@ -20,8 +20,8 @@
 #include "velox/common/testutil/TestValue.h"
 #include "velox/exec/HashAggregationStatNames.h"
 #include "velox/exec/OperatorType.h"
-#include "velox/exec/PrefixSort.h"
 #include "velox/exec/Task.h"
+#include "velox/exec/sort/NormalizedKeyLayout.h"
 #include "velox/expression/Expr.h"
 
 using facebook::velox::common::testutil::TestValue;
@@ -170,7 +170,8 @@ void HashAggregation::setupGroupingKeyChannelProjections(
   // triggered. The reorder stores the grouping key with smaller prefix sort
   // encoded size first.
   if (reorderGroupingKeys) {
-    PrefixSortLayout::optimizeSortKeysOrder(inputType, groupingKeyProjections);
+    NormalizedKeyLayout::optimizeSortKeysOrder(
+        inputType, groupingKeyProjections);
   }
 
   groupingKeyInputChannels.reserve(groupingKeys.size());

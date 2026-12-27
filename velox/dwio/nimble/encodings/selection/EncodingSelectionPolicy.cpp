@@ -42,28 +42,28 @@ bool hasAlpLikeEncoding(const EncodingLayout& layout) {
 }
 
 bool hasUnspecifiedValueEncoding(const EncodingLayout& layout) {
-  NestedEncodingIdentifier valueChild{0};
-  switch (layout.encodingType()) {
-    case EncodingType::Dictionary:
-      valueChild = EncodingIdentifiers::Dictionary::Alphabet;
-      break;
-    case EncodingType::RLE:
-      valueChild = EncodingIdentifiers::RunLength::RunValues;
-      break;
-    case EncodingType::MainlyConstant:
-      valueChild = EncodingIdentifiers::MainlyConstant::OtherValues;
-      break;
-    case EncodingType::Nullable:
-      valueChild = EncodingIdentifiers::Nullable::Data;
-      break;
-    default:
-      return false;
-  }
-  if (valueChild >= layout.childrenCount()) {
+  const auto valueChild = valueChildIdentifier(layout.encodingType());
+  if (!valueChild.has_value() || *valueChild >= layout.childrenCount()) {
     return false;
   }
-  const auto& child = layout.child(valueChild);
+  const auto& child = layout.child(*valueChild);
   return !child || hasUnspecifiedValueEncoding(*child);
+}
+
+std::optional<NestedEncodingIdentifier> valueChildIdentifier(
+    EncodingType encodingType) {
+  switch (encodingType) {
+    case EncodingType::Dictionary:
+      return EncodingIdentifiers::Dictionary::Alphabet;
+    case EncodingType::RLE:
+      return EncodingIdentifiers::RunLength::RunValues;
+    case EncodingType::MainlyConstant:
+      return EncodingIdentifiers::MainlyConstant::OtherValues;
+    case EncodingType::Nullable:
+      return EncodingIdentifiers::Nullable::Data;
+    default:
+      return std::nullopt;
+  }
 }
 
 } // namespace detail

@@ -3,39 +3,66 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
-    "id" : 0
+    "paimonType" : "BIGINT NOT NULL",
+    "fieldId" : {
+      "id" : 0
+    }
   }, {
     "name" : "a",
     "type" : "string",
-    "id" : 1
+    "paimonType" : "STRING",
+    "fieldId" : {
+      "id" : 1
+    }
   }, {
     "name" : "b",
     "type" : "bigint",
-    "id" : 2
+    "paimonType" : "BIGINT",
+    "fieldId" : {
+      "id" : 2
+    }
   }, {
     "name" : "g1",
     "type" : "bigint",
-    "id" : 3
+    "paimonType" : "BIGINT",
+    "fieldId" : {
+      "id" : 3
+    }
   }, {
     "name" : "c",
     "type" : "string",
-    "id" : 4
+    "paimonType" : "STRING",
+    "fieldId" : {
+      "id" : 4
+    }
   }, {
     "name" : "d",
     "type" : "string",
-    "id" : 5
+    "paimonType" : "STRING",
+    "fieldId" : {
+      "id" : 5
+    }
   }, {
     "name" : "g2",
     "type" : "bigint",
-    "id" : 6
+    "paimonType" : "BIGINT",
+    "fieldId" : {
+      "id" : 6
+    }
   }, {
     "name" : "g3",
     "type" : "bigint",
-    "id" : 7
+    "paimonType" : "BIGINT",
+    "fieldId" : {
+      "id" : 7
+    }
   }, {
     "name" : "e",
     "type" : "string",
-    "id" : 8
+    "paimonType" : "STRING",
+    "fieldId" : {
+      "id" : 8
+    }
   } ],
   "primaryKeys" : [ "id" ],
   "partitionKeys" : [ ],

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <folly/container/F14Set.h>
+#include <array>
 
 #include <re2/re2.h>
 #include "velox/common/base/SpillConfig.h"
@@ -55,7 +56,7 @@ class VectorHasher;
 /// A source of sorted spilled RowVectors coming either from a file or memory.
 class SpillMergeStream : public MergeStream {
  public:
-  SpillMergeStream() = default;
+  explicit SpillMergeStream(bool enablePrefixKey = true);
   virtual ~SpillMergeStream() = default;
 
   /// Returns the id of a spill merge stream which is unique in the merge set.
@@ -66,12 +67,16 @@ class SpillMergeStream : public MergeStream {
   }
 
   bool operator<(const MergeStream& other) const final {
-    return compare(other) < 0;
+    return compareWithPrefix(static_cast<const SpillMergeStream&>(other)) < 0;
   }
 
   int32_t compare(const MergeStream& other) const override;
 
-  void pop();
+  /// Advances the stream to the next row. When 'detachBatch' is true and the
+  /// current batch is exhausted, drops this stream's reference to 'rowVector_'
+  /// before loading the next batch so callers pinning 'current()' on background
+  /// threads do not race 'nextBatch()' buffer reuse.
+  void pop(bool detachBatch = false);
 
   const RowVectorPtr& current() const {
     VELOX_CHECK(!closed_);
@@ -97,6 +102,17 @@ class SpillMergeStream : public MergeStream {
     return decoded_[index];
   }
 
+  /// Returns the 'index'th child of 'rowVector_' in a reusable single-element
+  /// vector for APIs (such as Aggregate) that take column vectors as
+  /// 'const std::vector<VectorPtr>&'.
+  const std::vector<VectorPtr>& childAsArgs(column_index_t index) {
+    VELOX_CHECK(!closed_, "SpillMergeStream is closed");
+    if (index < childArgs_.size() && !childArgs_[index].empty()) {
+      return childArgs_[index];
+    }
+    return initChildArgs(index);
+  }
+
   /// Returns the estimated row size based on the vector received from the
   /// merge source.
   std::optional<int64_t> estimateRowSize() const {
@@ -109,20 +125,26 @@ class SpillMergeStream : public MergeStream {
  protected:
   virtual const std::vector<SpillSortKey>& sortingKeys() const = 0;
 
-  virtual void nextBatch() = 0;
-
   virtual void close();
 
   // loads the next 'rowVector' and sets 'decoded_' if this is initialized.
   void setNextBatch() {
+    for (auto& args : childArgs_) {
+      args.clear();
+    }
     nextBatch();
-    if (!decoded_.empty()) {
+    if (!closed_ && !decoded_.empty()) {
       ensureRows();
       for (auto i = 0; i < decoded_.size(); ++i) {
         decoded_[i].decode(*rowVector_->childAt(i), rows_);
       }
     }
+    initBatchPrefixKey();
   }
+
+  // Initializes per-column key accessors for the current 'rowVector_' batch and
+  // encodes the normalized prefix for the initial row.
+  void initBatchPrefixKey();
 
   void ensureDecodedValid(int32_t index) {
     int32_t oldSize = decoded_.size();
@@ -158,26 +180,86 @@ class SpillMergeStream : public MergeStream {
   // use and maintained when updating 'rowVector_'.
   std::vector<DecodedVector> decoded_;
 
-  // Covers all rows inn 'rowVector_' Set if 'decoded_' is non-empty.
+  // Covers all rows [0, size_) in 'rowVector_' when initialized.
   SelectivityVector rows_;
+
+ private:
+  // Populates and returns 'childArgs_[index]' for the current batch.
+  const std::vector<VectorPtr>& initChildArgs(column_index_t index);
+
+  // Caches single-element argument vectors for children of 'rowVector_' in the
+  // current batch. Cleared before loading the next batch so children keep a
+  // single owner for buffer reuse.
+  std::vector<std::vector<VectorPtr>> childArgs_;
+
+  // Caches a 64-byte big-endian normalized key prefix and decoded key columns
+  // for fast word-level merge comparisons.
+  struct PrefixKey {
+    static constexpr uint32_t kNumWords{8};
+    static constexpr uint32_t kMaxBytes{kNumWords * sizeof(uint64_t)};
+
+    // Decoded state and sort flags for a single prefix-encodable key column.
+    struct KeyColumn {
+      KeyColumn() : typeKind{TypeKind::INVALID} {}
+
+      // Decoded view of this sort key column for the current batch.
+      DecodedVector decoded;
+      // Scalar type kind of this sort key column.
+      TypeKind typeKind;
+      // Sort order and null placement flags for this key column.
+      CompareFlags flags;
+    };
+
+    PrefixKey() : words{}, numCompleteKeys{0} {}
+
+    // Releases decoded columns and resets key count.
+    void clear();
+
+    // Decoded leading prefix-encodable sort key columns (empty when inactive).
+    std::vector<KeyColumn> keys;
+    // Word-swapped 64-byte normalized key prefix for 'index_'.
+    std::array<uint64_t, kNumWords> words;
+    // Number of leading sort keys fully encoded in 'words'.
+    uint16_t numCompleteKeys;
+  };
+
+  // Loads the next batch into 'rowVector_' and updates 'size_'.
+  virtual void nextBatch() = 0;
+
+  // Compares this stream's current row against 'otherStream' using the cached
+  // normalized prefix words first and falling back to 'compareKeysFrom' on tie.
+  int32_t compareWithPrefix(const SpillMergeStream& otherStream) const;
+
+  // Encodes the normalized prefix words for the current 'index_' row.
+  void encodeRowKeyPrefix();
+
+  // Compares sort key columns starting from 'startKey' via BaseVector::compare.
+  int32_t compareKeysFrom(const SpillMergeStream& otherStream, size_t startKey)
+      const;
+
+  // Populated when prefix caching is enabled on this stream.
+  std::optional<PrefixKey> prefixKey_;
 };
 
 /// A source of spilled RowVectors coming from a file.
 class FileSpillMergeStream : public SpillMergeStream {
  public:
   static std::unique_ptr<SpillMergeStream> create(
-      std::unique_ptr<SpillReadFile> spillFile) {
+      std::unique_ptr<SpillReadFile> spillFile,
+      bool enablePrefixKey) {
     auto spillStream = std::unique_ptr<SpillMergeStream>(
-        new FileSpillMergeStream(std::move(spillFile)));
-    static_cast<FileSpillMergeStream*>(spillStream.get())->nextBatch();
+        new FileSpillMergeStream(std::move(spillFile), enablePrefixKey));
+    static_cast<FileSpillMergeStream*>(spillStream.get())->setNextBatch();
     return spillStream;
   }
 
   uint32_t id() const override;
 
  private:
-  explicit FileSpillMergeStream(std::unique_ptr<SpillReadFile> spillFile)
-      : spillFile_(std::move(spillFile)) {
+  FileSpillMergeStream(
+      std::unique_ptr<SpillReadFile> spillFile,
+      bool enablePrefixKey)
+      : SpillMergeStream(enablePrefixKey), spillFile_(std::move(spillFile)) {
     VELOX_CHECK_NOT_NULL(spillFile_);
   }
 
@@ -277,7 +359,7 @@ class ConcatFilesSpillMergeStream final : public SpillMergeStream {
 class SpillPartitionId {
  public:
   /// Maximum spill level supported by 'SpillPartitionId'.
-  static constexpr uint32_t kMaxSpillLevel{3};
+  static constexpr uint32_t kMaxSpillLevel{7};
 
   /// Maximum number of partition bits per spill level supported by
   /// 'SpillPartitionId'.
@@ -355,7 +437,10 @@ class SpillPartitionId {
   //   (3 ~ 5 bits): Represents the partition number at the 2nd level.
   //   (6 ~ 8 bits): Represents the partition number at the 3rd level.
   //   (9 ~ 11 bits): Represents the partition number at the 4th level.
-  //   (12 ~ 28 bits): Unused
+  //   (12 ~ 14 bits): Represents the partition number at the 5th level.
+  //   (15 ~ 17 bits): Represents the partition number at the 6th level.
+  //   (18 ~ 20 bits): Represents the partition number at the 7th level.
+  //   (21 ~ 28 bits): Unused
   //   (29 ~ 31 bits): Represents the current spill level.
   //   <MSB>
   uint32_t encodedId_{kInvalidEncodedId};

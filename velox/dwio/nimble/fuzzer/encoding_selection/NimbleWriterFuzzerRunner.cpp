@@ -107,6 +107,7 @@ void runNimbleWriterFuzzer() {
     fuzzer.logPairCoverage();
     fuzzer.logChunkStatsCoverage();
     fuzzer.logPointLookupCoverage();
+    fuzzer.logHybridFlatMapCoverage();
   };
 
   // Catch and rethrow rather than a scope guard: an exception that escapes

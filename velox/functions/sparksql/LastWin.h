@@ -21,6 +21,7 @@
 #include <folly/container/F14Map.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -101,7 +102,9 @@ class LastWin {
     entryByKey_.reserve(numKeys);
 
     for (vector_size_t index = 0; index < numKeys; ++index) {
-      VELOX_USER_CHECK(!rule_.isNull(index), "Cannot use null as map key!");
+      if (UNLIKELY(rule_.isNull(index))) {
+        SPARK_USER_FAIL(kNullMapKey, "Cannot use null as map key!");
+      }
       const auto [it, inserted] = entryByKey_.try_emplace(
           Key{index, rule_.hash(index)}, entries_.size());
       if (!inserted) {

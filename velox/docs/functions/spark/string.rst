@@ -34,6 +34,14 @@ String Functions
 
     Alias for ``trim(trimCharacters, string) -> varchar``.
 
+.. spark:function:: char(n) -> varchar
+
+    This is an alias for :spark:func:`chr`.
+
+.. spark:function:: char_length(string) -> integer
+
+    This is an alias for :spark:func:`length`.
+
 .. spark:function:: char_type_write_side_check(string, limit) -> varchar
 
     Ensures that input ``string`` fits within the specified length ``limit`` in characters by padding or trimming spaces as needed.
@@ -52,6 +60,10 @@ String Functions
         char_type_write_side_check("世", 3) -- "世  "
         char_type_write_side_check("世界人", 2) -- VeloxUserError: "Exceeds allowed length limitation: '2'"
         char_type_write_side_check("abc", 0) -- VeloxUserError: "The length limit must be greater than 0."
+
+.. spark:function:: character_length(string) -> integer
+
+    This is an alias for :spark:func:`length`.
 
 .. spark:function:: chr(n) -> varchar
 
@@ -118,7 +130,7 @@ String Functions
     before calling this function. Returns NULL if ``n`` is NULL or the selected input is NULL.
     If ``n`` is out of range (zero, negative, or greater than the number of inputs),
     returns NULL when Spark ANSI mode is disabled and throws an exception when Spark ANSI mode
-    is enabled. ::
+    is enabled. The exception has the error code ``SPARK:INVALID_ARRAY_INDEX``. ::
 
         SELECT elt(1, 'hello', 'world'); -- 'hello'
         SELECT elt(2, 'hello', 'world'); -- 'world'
@@ -253,9 +265,11 @@ String Functions
 
 .. spark:function:: initcap(string) -> varchar
 
-   The ``initcap`` function converts the first character of each word to uppercase
+   The ``initcap`` function converts the first character of each word to titlecase
    and all other characters in the word to lowercase. It supports UTF-8 multibyte
-   characters, up to four bytes per character.
+   characters, up to four bytes per character. The titlecase conversion uses Unicode
+   full case mapping, where one character can become several, as Spark does with
+   ``spark.sql.icu.caseMappings.enabled`` set to true, its default since Spark 4.0.
 
    A *word* is defined as a sequence of characters separated by whitespace. ::
 
@@ -270,10 +284,18 @@ String Functions
     Returns the starting position of the first instance of ``substring`` in
     ``string``. Positions start with ``1``. Returns 0 if 'substring' is not found.
 
+.. spark:function:: lcase(string) -> string
+
+    This is an alias for :spark:func:`lower`.
+
 .. spark:function:: left(string, length) -> string
 
     Returns the leftmost length characters from the ``string``.
     If ``length`` is less or equal than 0 the result is an empty string.
+
+.. spark:function:: len(string) -> integer
+
+    This is an alias for :spark:func:`length`.
 
 .. spark:function:: length(string) -> integer
 
@@ -418,6 +440,10 @@ String Functions
         SELECT overlay('Spark SQL', 'tructured', 2, 4); -- "Structured SQL"
         SELECT overlay('Spark SQL', '_', -6, 3); -- "_Sql"
 
+.. spark:function:: position(substring, string, start) -> integer
+
+    This is an alias for :spark:func:`locate`.
+
 .. spark:function:: printf(format, arguments...) -> varchar
 
     Alias for :spark:func:`format_string`.
@@ -551,9 +577,20 @@ String Functions
     Note that ``delimiter`` is always interpreted as a regular expression if it contains regex metacharacters.
     An example pitfall is ``split(path, '.')`` splits on any character rather than literal dots.
 
+    Velox matches ``delimiter`` with RE2, while Spark uses Java regular expressions, so some results differ.
+    See :doc:`regexp`. For example, RE2 ends a line only at ``\n``, while Java also ends a line at ``\r``,
+    ``\r\n``, U+0085, U+2028 and U+2029, which changes the matches of ``(?m)^`` and ``(?m)$``. RE2's ``\b``
+    and ``\B`` count only ASCII letters, digits and ``_`` as word characters. Spark also counts some
+    non-spacing marks, e.g., U+0301 after ``a``, and on Java 18 and earlier also other Unicode letters and
+    digits.
+
     For ``delimiter`` without regex metacharacters, Velox uses literal-matching fast paths. In this case, regex
     compilation is skipped and these delimiters do not count toward the ``expression.max_compiled_regexes`` cache
     limit.
+
+    As in Spark, an empty match of ``delimiter`` at the start of ``string`` adds no empty leading element.
+    After an empty match, the search resumes at the next character. Spark works on UTF-16 code units
+    instead, so it can split a character outside the Basic Multilingual Plane, such as an emoji.
 
     ::
 
@@ -561,6 +598,11 @@ String Functions
         SELECT split('abcd', ''); -- ["a","b","c","d"]
         SELECT split('abcd', '', 3); -- ["a","b","c"]
         SELECT split('abcd', '', 5); -- ["a","b","c","d"]
+        SELECT split('aa0,', '^'); -- ["aa0,"]
+        SELECT split('aa0,', 'a*'); -- ["","","0",",",""]
+        SELECT split('😀', 'x*'); -- ["😀",""] (Spark returns ["?","?",""])
+        SELECT split('a\rb', '(?m)$'); -- ["a\rb",""] (Spark returns ["a","\rb",""])
+        SELECT split('éa', '\\B'); -- ["éa"] (Spark on Java 18 and earlier returns ["é","a"])
 
 .. spark:function:: startswith(left, right) -> boolean
 
@@ -586,6 +628,10 @@ String Functions
         SELECT str_to_map('', ',', ':'); -- {"":NULL}
         SELECT str_to_map('a:1,b:2,c:3', ',', ','); -- {"a:1":NULL,"b:2":NULL,"c:3":NULL}
         SELECT str_to_map('a:1,b:2,a:3', ',', ':'); -- {"a":"3","b":"2"} (throws if the property is true)
+
+.. spark:function:: substr(string, start) -> varchar
+
+    This is an alias for :spark:func:`substring`.
 
 .. spark:function:: substring(string, start) -> varchar
 
@@ -620,6 +666,7 @@ String Functions
     of the final delimiter (counting from the right). If ``count`` is 0 or ``delim`` is empty,
     returns empty string.
     If ``delim`` is not found or found fewer times than ``count``, returns the original input string.
+    Spark 3.5 to 4.2 throw ``NegativeArraySizeException`` instead when ``count`` is -2147483648.
     ``delim`` is case-sensitive. It also takes into account overlapping strings. ::
 
         SELECT substring_index('Spark.SQL', '.', 1); -- "Spark"
@@ -689,6 +736,10 @@ String Functions
 
         SELECT trim('sprk', 'spark'); -- "a"
 
+.. spark:function:: ucase(string) -> string
+
+    This is an alias for :spark:func:`upper`.
+
 .. spark:function:: unbase64(expr) -> varbinary
 
     Returns a decoded base64 string as binary. ::
@@ -697,9 +748,11 @@ String Functions
 
 .. spark:function:: upper(string) -> string
 
-    Returns string with all characters changed to uppercase. ::
+    Returns string with all characters changed to uppercase. Uses Unicode full
+    case mapping, where one character can become several. ::
 
         SELECT upper('SparkSql'); -- SPARKSQL
+        SELECT upper('straße'); -- STRASSE
 
 .. spark:function:: varchar_type_write_side_check(string, limit) -> varchar
 

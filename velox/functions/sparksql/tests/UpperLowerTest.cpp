@@ -32,6 +32,10 @@ class UpperLowerTest : public SparkFunctionBaseTest {
 
 TEST_F(UpperLowerTest, lowerAscii) {
   EXPECT_EQ("abcdefg", lower("ABCDEFG"));
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "lcase(c0)", std::optional<std::string>("ABCDEFG")),
+      "abcdefg");
   EXPECT_EQ("abcdefg", lower("abcdefg"));
   EXPECT_EQ("a b c d e f g", lower("a B c D e F g"));
 }
@@ -106,6 +110,10 @@ TEST_F(UpperLowerTest, lowerGreek) {
 
 TEST_F(UpperLowerTest, upperAscii) {
   EXPECT_EQ("ABCDEFG", upper("abcdefg"));
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "ucase(c0)", std::optional<std::string>("abcdefg")),
+      "ABCDEFG");
   EXPECT_EQ("ABCDEFG", upper("ABCDEFG"));
   EXPECT_EQ("A B C D E F G", upper("a B c D e F g"));
 }
@@ -142,6 +150,33 @@ TEST_F(UpperLowerTest, upperUnicode) {
   EXPECT_EQ("\u1E86", upper("\u1E87"));
   EXPECT_EQ("\u1E8A", upper("\u1E8B"));
   EXPECT_EQ("\u1E8E", upper("\u1E8F"));
+  EXPECT_EQ("SS", upper("\u00DF"));
+  EXPECT_EQ("STRASSE", upper("stra\u00DFe"));
+  EXPECT_EQ("FI", upper("\uFB01"));
+  EXPECT_EQ("FFI", upper("\uFB03"));
+  EXPECT_EQ("FF", upper("\uFB00"));
+  EXPECT_EQ("ST", upper("\uFB06"));
+  EXPECT_EQ("\u02BCN", upper("\u0149"));
+  EXPECT_EQ("J\u030C", upper("\u01F0"));
+  EXPECT_EQ("\u0399\u0308\u0301", upper("\u0390"));
+  EXPECT_EQ("\u0535\u0552", upper("\u0587"));
+  EXPECT_EQ("\u00C9A", upper("\u00E9a"));
+  EXPECT_EQ("\u0391\u0399", upper("\u1FB3"));
+  EXPECT_EQ("\u1C90", upper("\u10D0"));
+  // Inside the table's clusters but not in the table.
+  EXPECT_EQ("\u1F59", upper("\u1F51"));
+  EXPECT_EQ("\u1FEC", upper("\u1FE5"));
+  // Outside the clusters.
+  EXPECT_EQ("\u1F08", upper("\u1F00"));
+
+  // Every character expands to three, so the output is 3 times the input.
+  std::string input;
+  std::string expected;
+  for (int i = 0; i < 100; ++i) {
+    input += "\u0390";
+    expected += "\u0399\u0308\u0301";
+  }
+  EXPECT_EQ(expected, upper(input));
 }
 
 TEST_F(UpperLowerTest, upperGreek) {

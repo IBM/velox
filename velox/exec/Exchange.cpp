@@ -367,6 +367,7 @@ void Exchange::recordExchangeClientStats() {
   const auto iter =
       exchangeClientStats.find(std::string(Operator::kBackgroundCpuTimeNanos));
   if (iter != exchangeClientStats.end()) {
+    // TODO: Report the wall time of the exchange client's background work.
     const CpuWallTiming backgroundTiming{
         static_cast<uint64_t>(iter->second.count),
         0,

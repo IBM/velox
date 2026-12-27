@@ -45,7 +45,7 @@ namespace facebook::velox::connector::hive::iceberg {
 class IcebergDwrfStatsCollector : public IcebergStatsCollector {
  public:
   /// @param inputColumns The Iceberg input column handles. Each carries the
-  /// hierarchical Iceberg field-id tree (ParquetFieldId) for one top-level
+  /// hierarchical Iceberg field-id tree (FieldId) for one top-level
   /// column.
   /// @param schema The written row type. Walked together with the field-id
   /// trees to map pre-order DWRF footer node ids to Iceberg field ids.
@@ -106,7 +106,7 @@ class IcebergDwrfStatsCollector : public IcebergStatsCollector {
   // the Iceberg field-id tree aligned to 'node'.
   void buildNodeInfo(
       const dwio::common::TypeWithId& node,
-      const parquet::ParquetFieldId& field,
+      const dwio::common::FieldId& field,
       bool topLevel);
 
   // Maps pre-order DWRF footer node id to its Iceberg field id and type.

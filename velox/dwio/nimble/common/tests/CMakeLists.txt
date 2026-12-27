@@ -26,6 +26,7 @@ add_executable(
   ExceptionTests.cpp
   FeatureGateTest.cpp
   FixedBitArrayTests.cpp
+  MetricsLoggerTest.cpp
   OrderedIntegerTest.cpp
   StringPageArenaTest.cpp
   StripeRangeTest.cpp

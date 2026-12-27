@@ -16,18 +16,21 @@ velox_add_library(velox_is_null_functions IsNull.cpp HEADERS IsNull.h)
 
 velox_link_libraries(velox_is_null_functions velox_expression)
 
+velox_add_library(velox_murmur3_hash32_base INTERFACE HEADERS Murmur3Hash32Base.h)
+
+velox_link_libraries(velox_murmur3_hash32_base INTERFACE velox_common_base)
+
 velox_add_library(
   velox_functions_util
   LambdaFunctionUtil.cpp
   RowsTranslationUtil.cpp
   HEADERS
   LambdaFunctionUtil.h
-  Murmur3Hash32Base.h
   RowsTranslationUtil.h
   XORShiftRandom.h
 )
 
-velox_link_libraries(velox_functions_util velox_vector velox_common_base)
+velox_link_libraries(velox_functions_util velox_murmur3_hash32_base velox_vector velox_common_base)
 
 velox_add_library(
   velox_functions_lib_date_time_formatter
@@ -39,6 +42,10 @@ velox_add_library(
 )
 
 velox_link_libraries(velox_functions_lib_date_time_formatter velox_type_tz)
+
+velox_add_library(velox_functions_utf8_utils Utf8Utils.cpp HEADERS Utf8Utils.h)
+
+velox_link_libraries(velox_functions_utf8_utils velox_exception Folly::folly)
 
 velox_add_library(
   velox_functions_lib
@@ -59,7 +66,6 @@ velox_add_library(
   StringEncodingUtils.cpp
   SubscriptUtil.cpp
   TimeUtils.cpp
-  Utf8Utils.cpp
   HEADERS
   ApproxMostFrequentStreamSummary.h
   ArrayContains.h
@@ -95,7 +101,6 @@ velox_add_library(
   TimeUtilsCore.h
   ToHex.h
   UpperLower.h
-  Utf8Utils.h
   ZetaDistribution.h
 )
 
@@ -103,6 +108,7 @@ velox_link_libraries(
   velox_functions_lib
   velox_expression
   velox_functions_util
+  velox_functions_utf8_utils
   velox_vector
   velox_type_tz
   velox_common_hyperloglog

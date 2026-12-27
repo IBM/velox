@@ -79,16 +79,18 @@ const char* stepName(DecodeStep step) {
       return "kRowCountNoFilter";
     case DecodeStep::kCountBits:
       return "kCountBits";
-    case DecodeStep::kNimble:
-      return "kNimble";
-    case DecodeStep::kNimblePrepare:
-      return "kNimblePrepare";
+    case DecodeStep::kEncoded:
+      return "kEncoded";
+    case DecodeStep::kEncodedPrepare:
+      return "kEncodedPrepare";
     case DecodeStep::kNested:
       return "kNested";
     case DecodeStep::kExpandLengths:
       return "kExpandLengths";
     case DecodeStep::kStructNullFilter:
       return "kStructNullFilter";
+    case DecodeStep::kStructNulls:
+      return "kStructNulls";
     default:
       VELOX_FAIL(
           "DecodeStep has no compiled reader implementation: {}",
@@ -130,6 +132,10 @@ const char* filterName(WaveFilterKind kind) {
       return "kBytesValues";
     case WaveFilterKind::kNegatedBytesValues:
       return "kNegatedBytesValues";
+    case WaveFilterKind::kHugeintRange:
+      return "kHugeintRange";
+    case WaveFilterKind::kTimestampRange:
+      return "kTimestampRange";
     default:
       VELOX_FAIL(
           "Filter kind has no compiled reader implementation: {}",
@@ -169,6 +175,12 @@ const char* dictModeName(DictMode mode) {
 // so REAL decodes as INTEGER and DOUBLE as BIGINT.
 WaveTypeKind integerKind(WaveTypeKind kind) {
   switch (kind) { // NOLINT(clang-diagnostic-switch-enum)
+    case WaveTypeKind::BOOLEAN:
+      // A byte per row, 0 or 1.
+      return WaveTypeKind::TINYINT;
+    case WaveTypeKind::TIMESTAMP:
+    case WaveTypeKind::HUGEINT:
+      return kind;
     case WaveTypeKind::TINYINT:
     case WaveTypeKind::SMALLINT:
     case WaveTypeKind::INTEGER:
@@ -197,6 +209,10 @@ const char* typeName(WaveTypeKind kind, bool isSigned) {
       return isSigned ? "int64_t" : "uint64_t";
     case WaveTypeKind::VARCHAR:
       return "StringView";
+    case WaveTypeKind::TIMESTAMP:
+      return "WaveTimestamp";
+    case WaveTypeKind::HUGEINT:
+      return "WaveInt128";
     default:
       VELOX_UNREACHABLE();
   }
@@ -232,21 +248,21 @@ bool isStringFilter(WaveFilterKind kind) {
   }
 }
 
-void setNimbleSignature(const GpuDecode& op, DecodeSignature& signature) {
+void setEncodedSignature(const GpuDecode& op, DecodeSignature& signature) {
   VELOX_CHECK(
       op.nullMode == NullMode::kDenseNonNull ||
           op.nullMode == NullMode::kSparseNonNull,
-      "Nimble decode does not support nulls");
+      "Decode of encoding trees does not support the nulls of the op");
   VELOX_CHECK(
       op.filterKind != WaveFilterKind::kDictFilter,
-      "Filter kind has no compiled Nimble implementation: {}",
+      "Filter kind has no compiled implementation for encoding trees: {}",
       static_cast<int32_t>(op.filterKind));
   signature.encoding = op.encoding;
   if (op.dataType == WaveTypeKind::VARCHAR ||
       op.dataType == WaveTypeKind::VARBINARY) {
     VELOX_CHECK(
         isStringFilter(op.filterKind),
-        "Filter kind has no compiled Nimble implementation for strings: {}",
+        "Filter kind has no compiled implementation for strings in encoding trees: {}",
         static_cast<int32_t>(op.filterKind));
     signature.dataType = WaveTypeKind::VARCHAR;
   } else {
@@ -266,8 +282,8 @@ void setNimbleSignature(const GpuDecode& op, DecodeSignature& signature) {
 // changes the instantiation of a selective op beyond the filter and index
 // type.
 void setSelectiveSignature(const GpuDecode& op, DecodeSignature& signature) {
-  if (op.encoding == DecodeStep::kNimble) {
-    setNimbleSignature(op, signature);
+  if (op.encoding == DecodeStep::kEncoded) {
+    setEncodedSignature(op, signature);
     return;
   }
   VELOX_CHECK(
@@ -383,12 +399,12 @@ DecodeSignature decodeSignature(const GpuDecode& op) {
           ? WaveTypeKind::VARCHAR
           : integerKind(op.dataType);
       break;
-    case DecodeStep::kNimblePrepare:
+    case DecodeStep::kEncodedPrepare:
       // The prepare function and its template arguments are in the accessor
       // registry. Only a dictionary and an RLE have a filter, which they test
       // on the alphabet or the run values. The null filters test no values.
-      signature.encoding = DecodeStep::kNimble;
-      signature.variant = op.data.nimble.column.accessorsId;
+      signature.encoding = DecodeStep::kEncoded;
+      signature.variant = op.data.encoded.column.accessorsId;
       if (op.filterKind != WaveFilterKind::kNull &&
           op.filterKind != WaveFilterKind::kNotNull) {
         signature.filterKind = op.filterKind;
@@ -401,6 +417,12 @@ DecodeSignature decodeSignature(const GpuDecode& op) {
           "A struct filter must be IS NULL or IS NOT NULL: {}",
           filterName(op.filterKind));
       signature.filterKind = op.filterKind;
+      signature.nullMode = op.nullMode == NullMode::kSparseNonNull ||
+              op.nullMode == NullMode::kSparseNullable
+          ? NullMode::kSparseNonNull
+          : NullMode::kDenseNonNull;
+      break;
+    case DecodeStep::kStructNulls:
       signature.nullMode = op.nullMode == NullMode::kSparseNonNull ||
               op.nullMode == NullMode::kSparseNullable
           ? NullMode::kSparseNonNull
@@ -422,7 +444,7 @@ DecodeSignature decodeSignature(const GpuDecode& op) {
 }
 
 std::string DecodeSignature::toString() const {
-  if (encoding == DecodeStep::kNimble) {
+  if (encoding == DecodeStep::kEncoded) {
     // The accessor id is process local. The text identifies the kernel.
     DecodeSignature copy = *this;
     copy.variant = 0;
@@ -478,14 +500,26 @@ const char* filterDescription(WaveFilterKind kind) {
       return "string NOT IN, string hash set";
     case WaveFilterKind::kDictFilter:
       return "bitmap of passing dictionary indices";
+    case WaveFilterKind::kHugeintRange:
+      return "HUGEINT range";
+    case WaveFilterKind::kTimestampRange:
+      return "TIMESTAMP range";
   }
   return "unknown";
 }
 
-// Names of Nimble accessors and what they read.
+// Names of the accessors of encoding trees and what they read.
 constexpr std::pair<const char*, const char*> kAccessorLegend[] = {
     {"NNullable", "nulls, then the values of the non-null rows"},
     {"NDict", "dictionary: indices, then the alphabet"},
+    {"NRleBp", "Parquet RLE / bit-packed hybrid runs"},
+    {"NLevelBits", "Parquet definition levels as nulls"},
+    {"NPlainByteArray", "Parquet PLAIN strings, offsets from prepare"},
+    {"NOffsetStrings", "strings at offsets from prepare"},
+    {"NByteStreamSplit", "Parquet BYTE_STREAM_SPLIT values"},
+    {"NTimestamp", "Parquet TIMESTAMP from integers of a unit"},
+    {"NInt96", "Parquet INT96 TIMESTAMP"},
+    {"NFlba", "Parquet FIXED_LEN_BYTE_ARRAY decimals"},
     {"NRle", "run lengths and run values"},
     {"NMainlyConstantString", "common string with exceptions"},
     {"NMainlyConstant", "common value with exceptions"},
@@ -513,6 +547,12 @@ constexpr std::pair<const char*, const char*> kPrepareLegend[] = {
      "with offsets from the element starts of its distinct arrays."},
     {"prepareStructNulls",
      "Makes the rank bitmap of the non-null rows of a struct."},
+    {"prepareLevelLengths",
+     "Makes the element starts, ends and nulls of a Parquet array or map from "
+     "the levels of a leaf."},
+    {"prepareLevelStructNulls",
+     "Makes the rank bitmap of the non-null rows of a struct from Parquet "
+     "definition levels."},
     {"prepareStringOffsets",
      "Makes the offsets of the strings of a Trivial string node from their "
      "lengths."},
@@ -572,11 +612,12 @@ std::vector<std::string> DecodeSignature::describe() const {
   switch (step) { // NOLINT(clang-diagnostic-switch-enum)
     case DecodeStep::kSelective32:
     case DecodeStep::kSelective64:
-      if (encoding == DecodeStep::kNimble) {
+      if (encoding == DecodeStep::kEncoded) {
         const auto accessors = accessorList(variant);
         lines.push_back(
             fmt::format(
-                "Decodes a Nimble column of {}.", typeName(dataType, true)));
+                "Decodes a column of encoding trees of {}.",
+                typeName(dataType, true)));
         lines.push_back(
             fmt::format("Filter: {}.", filterDescription(filterKind)));
         if (filterKind != WaveFilterKind::kAlwaysTrue) {
@@ -602,7 +643,7 @@ std::vector<std::string> DecodeSignature::describe() const {
                 dictModeName(dictMode)));
       }
       break;
-    case DecodeStep::kNimblePrepare: {
+    case DecodeStep::kEncodedPrepare: {
       const auto [function, arguments] = prepareParts(variant);
       if (function == "prepareRankBitmap") {
         lines.emplace_back(
@@ -640,6 +681,15 @@ std::vector<std::string> DecodeSignature::describe() const {
               ? "Rows: the rows that passed the filters of earlier columns."
               : "Rows: all rows of the TB.");
       break;
+    case DecodeStep::kStructNulls:
+      lines.emplace_back(
+          "Writes the nulls of a whole struct column, from the nulls of the "
+          "struct and of the structs that enclose it.");
+      lines.emplace_back(
+          nullMode == NullMode::kSparseNonNull
+              ? "Rows: the rows that passed the filters of earlier columns."
+              : "Rows: all rows of the TB.");
+      break;
     case DecodeStep::kCompact64:
       lines.push_back(
           fmt::format(
@@ -660,10 +710,10 @@ std::string DecodeSignature::call(int32_t blockSize) const {
   switch (step) { // NOLINT(clang-diagnostic-switch-enum)
     case DecodeStep::kSelective32:
     case DecodeStep::kSelective64:
-      if (encoding == DecodeStep::kNimble) {
+      if (encoding == DecodeStep::kEncoded) {
         return fmt::format(
             "{{ using namespace detail; "
-            "decodeColumn<NimbleFormat, {}, {}, WaveFilterKind::{}, {}, {}, "
+            "decodeColumn<EncodedFormat, {}, {}, WaveFilterKind::{}, {}, {}, "
             "{}>(&op); }}",
             typeName(dataType, true),
             blockSize,
@@ -707,7 +757,7 @@ std::string DecodeSignature::call(int32_t blockSize) const {
           typeName(dataType, true));
     case DecodeStep::kSparseBool:
       return "detail::decodeSparseBool(op.data.sparseBool);";
-    case DecodeStep::kNimblePrepare: {
+    case DecodeStep::kEncodedPrepare: {
       const auto [function, arguments] = prepareParts(variant);
       auto templateArguments = fmt::format("{}", blockSize);
       if (filterKind != WaveFilterKind::kAlwaysTrue) {
@@ -729,6 +779,11 @@ std::string DecodeSignature::call(int32_t blockSize) const {
           "detail::filterStructNulls<{}, WaveFilterKind::{}, {}>(&op);",
           blockSize,
           filterName(filterKind),
+          nullMode == NullMode::kSparseNonNull ? "true" : "false");
+    case DecodeStep::kStructNulls:
+      return fmt::format(
+          "detail::structNulls<{}, {}>(&op);",
+          blockSize,
           nullMode == NullMode::kSparseNonNull ? "true" : "false");
     case DecodeStep::kExpandLengths:
       return fmt::format("detail::expandLengths<{}>(&op);", blockSize);
@@ -923,7 +978,7 @@ folly::Synchronized<folly::F14FastSet<std::string>>& requestedKeys() {
 KernelSpec readerKernelSpec(const ReaderKernelKey& key) {
   KernelSpec spec;
   spec.code =
-      "#include \"velox/experimental/wave/dwio/decode/NimbleOps.cuh\"\n"
+      "#include \"velox/experimental/wave/dwio/decode/ParquetOps.cuh\"\n"
       "\nnamespace facebook::velox::wave {\n\n" +
       readerOpText(key) + fmt::format(kReaderEntries, key.blockSize) +
       "\n} // namespace facebook::velox::wave\n";

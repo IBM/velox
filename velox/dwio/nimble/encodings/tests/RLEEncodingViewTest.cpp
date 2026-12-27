@@ -17,7 +17,9 @@
 #include "velox/dwio/nimble/encodings/tests/EncodingViewTestUtils.h"
 
 #include <bit>
+#include <cstdint>
 #include <limits>
+#include <random>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -162,6 +164,72 @@ TEST_P(RLEEncodingViewTest, readsPhysicalNestedDeltaBlockValues) {
 TEST_P(RLEEncodingViewTest, preservesFloatingPointRunValues) {
   expectReads<nimble::RLEEncoding<float>>(
       makeVector<float>({1.0F, 1.0F, -0.0F, -0.0F, 2.5F, 2.5F}), {5, 0, 2, 3});
+}
+
+TEST_P(RLEEncodingViewTest, readsRanges) {
+  // Runs of 1 to 20 rows are shorter and longer than a vector, and there are
+  // more of them than a range read reads at once. Every range that starts or
+  // ends near a run end or an end of the view checks that a read writes its
+  // rows only.
+  const auto test = [&]<typename T>(const std::vector<T>& runValues) {
+    std::mt19937 rng{31};
+    nimble::Vector<T> values{pool_.get()};
+    for (uint32_t run = 0; run < 200; ++run) {
+      const uint32_t numRows = run % 3 == 0 ? 1 : 1 + rng() % 20;
+      for (uint32_t row = 0; row < numRows; ++row) {
+        values.push_back(runValues[run % runValues.size()]);
+      }
+    }
+    const nimble::Encoding::Options options{
+        .cacheEncodingView = cacheEncodingView()};
+    const auto encoded = nimble::test::Encoder<nimble::RLEEncoding<T>>::encode(
+        *buffer_, values, nimble::CompressionType::Uncompressed, options);
+    const auto view = nimble::createEncodingView(encoded, pool_.get(), options);
+    const auto rowCount = static_cast<uint32_t>(values.size());
+    for (uint32_t offset = 0; offset < 40; ++offset) {
+      for (uint32_t length = 1; length <= 40; ++length) {
+        expectRangeRead(*view, values, offset, length);
+      }
+      expectRangeRead(*view, values, offset, rowCount - 2 * offset);
+      expectRangeRead(*view, values, rowCount - 1 - offset, offset + 1);
+    }
+  };
+  test(std::vector<int8_t>{-1, 0, 1});
+  test(std::vector<uint32_t>{7, 0, std::numeric_limits<uint32_t>::max()});
+  test(std::vector<int64_t>{-5, 0, std::numeric_limits<int64_t>::min()});
+  test(std::vector<double>{-1.5, 0.0, 2.25});
+  test(std::vector<std::string_view>{"", "a", "a string of 21 bytes."});
+}
+
+TEST_P(RLEEncodingViewTest, lowerBound) {
+  // Few distinct values per run of rows make RLE runs of equal values, so the
+  // ranges start, end and lie inside RLE runs.
+  {
+    std::vector<LowerBoundRange> ranges;
+    const auto values = sortedRuns<uint32_t>(
+        /*seed=*/21, /*numRuns=*/64, /*maxRunRows=*/40, 3, 9, ranges);
+    addSubRanges(/*numRanges=*/4, ranges);
+    expectLowerBounds<nimble::RLEEncoding<uint32_t>>(values, ranges);
+  }
+  // Signed values search the physical run values by the signed order.
+  {
+    std::vector<LowerBoundRange> ranges;
+    const auto values = sortedRuns<int32_t>(
+        /*seed=*/22, /*numRuns=*/64, /*maxRunRows=*/40, -4, 4, ranges);
+    addSubRanges(/*numRanges=*/4, ranges);
+    expectLowerBounds<nimble::RLEEncoding<int32_t>>(values, ranges);
+  }
+  {
+    std::vector<LowerBoundRange> ranges;
+    const auto values = sortedRuns<uint64_t>(
+        /*seed=*/23,
+        /*numRuns=*/64,
+        /*maxRunRows=*/40,
+        std::numeric_limits<uint64_t>::max() - 5,
+        std::numeric_limits<uint64_t>::max(),
+        ranges);
+    expectLowerBounds<nimble::RLEEncoding<uint64_t>>(values, ranges);
+  }
 }
 
 TEST_P(RLEEncodingViewTest, concurrent) {

@@ -18,6 +18,7 @@
 
 #include <folly/OperationCancelled.h>
 #include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <filesystem>
 #include <optional>
@@ -32,6 +33,9 @@ namespace {
 
 class TaskQueue {
  public:
+  // Identifies a sink across its output and close callbacks.
+  struct Producer {};
+
   struct TaskQueueEntry {
     RowVectorPtr vector;
     uint64_t bytes;
@@ -51,9 +55,13 @@ class TaskQueue {
   // Adds a batch of rows to the queue and returns kNotBlocked if the
   // producer may continue. Returns kWaitForConsumer if the queue is
   // full after the addition and sets 'future' to a future that is
-  // realized when the producer may continue.
-  exec::BlockingReason
-  enqueue(RowVectorPtr vector, bool drained, velox::ContinueFuture& future);
+  // realized when the producer may continue. May be null for producer
+  // completion.
+  exec::BlockingReason enqueue(
+      const std::shared_ptr<Producer>& producer,
+      RowVectorPtr vector,
+      bool drained,
+      velox::ContinueFuture* future);
 
   // Returns the next batch if one is available. Otherwise returns nullptr and,
   // if more output may still arrive, sets 'future' to a future realized when
@@ -74,6 +82,9 @@ class TaskQueue {
   }
 
  private:
+  using ProducerPromises =
+      folly::F14FastMap<std::shared_ptr<Producer>, ContinuePromise>;
+
   // Owns the vectors in 'queue_', hence must be declared first.
   std::shared_ptr<velox::memory::MemoryPool> pool_;
   std::deque<TaskQueueEntry> queue_;
@@ -87,7 +98,7 @@ class TaskQueue {
   // adding the result.
   uint64_t maxBytes_;
   std::mutex mutex_;
-  std::vector<ContinuePromise> producerUnblockPromises_;
+  ProducerPromises producerPromises_;
   bool consumerBlocked_{false};
   ContinuePromise consumerPromise_{ContinuePromise::makeEmpty()};
   bool closed_{false};
@@ -99,12 +110,14 @@ void TaskQueue::setNumProducers(int32_t numProducers) {
 }
 
 exec::BlockingReason TaskQueue::enqueue(
+    const std::shared_ptr<Producer>& producer,
     RowVectorPtr vector,
     bool drained,
-    velox::ContinueFuture& future) {
+    velox::ContinueFuture* future) {
   if (!vector) {
     // Fulfilled after releasing 'mutex_': setValue() may resume a coroutine
     // consumer inline, which would re-enter the queue and deadlock on 'mutex_'.
+    ContinuePromise unblockProducer{ContinuePromise::makeEmpty()};
     ContinuePromise wakeConsumer{ContinuePromise::makeEmpty()};
     {
       std::lock_guard<std::mutex> l(mutex_);
@@ -112,6 +125,12 @@ exec::BlockingReason TaskQueue::enqueue(
         ++numDrainedProducers_;
       } else {
         ++producersFinished_;
+        // Release the closed producer even if the consumer never reads again.
+        if (auto pending = producerPromises_.find(producer);
+            pending != producerPromises_.end()) {
+          unblockProducer = std::move(pending->second);
+          producerPromises_.erase(pending);
+        }
       }
       // Only wake a blocked consumer once all producers have finished or all
       // have drained. A producer-done signal from just one of several producers
@@ -127,6 +146,9 @@ exec::BlockingReason TaskQueue::enqueue(
         consumerBlocked_ = false;
         wakeConsumer = std::move(consumerPromise_);
       }
+    }
+    if (unblockProducer.valid()) {
+      unblockProducer.setValue();
     }
     if (wakeConsumer.valid()) {
       wakeConsumer.setValue();
@@ -155,8 +177,10 @@ exec::BlockingReason TaskQueue::enqueue(
     if (totalBytes_ > maxBytes_) {
       auto [unblockPromise, unblockFuture] =
           makeVeloxContinuePromiseContract("TaskQueue::enqueue");
-      producerUnblockPromises_.emplace_back(std::move(unblockPromise));
-      future = std::move(unblockFuture);
+      VELOX_CHECK(
+          producerPromises_.try_emplace(producer, std::move(unblockPromise))
+              .second);
+      *future = std::move(unblockFuture);
       reason = exec::BlockingReason::kWaitForConsumer;
     }
   }
@@ -168,7 +192,7 @@ exec::BlockingReason TaskQueue::enqueue(
 
 RowVectorPtr TaskQueue::dequeue(velox::ContinueFuture& future) {
   RowVectorPtr vector;
-  std::vector<ContinuePromise> mayContinue;
+  ProducerPromises mayContinue;
   {
     std::lock_guard<std::mutex> l(mutex_);
     if (closed_) {
@@ -181,7 +205,7 @@ RowVectorPtr TaskQueue::dequeue(velox::ContinueFuture& future) {
       totalBytes_ -= result.bytes;
       vector = std::move(result.vector);
       if (totalBytes_ < maxBytes_ / 2) {
-        mayContinue = std::move(producerUnblockPromises_);
+        mayContinue.swap(producerPromises_);
       }
     } else if (
         numProducers_.has_value() && producersFinished_ == numProducers_) {
@@ -203,7 +227,7 @@ RowVectorPtr TaskQueue::dequeue(velox::ContinueFuture& future) {
     }
   }
   // outside of 'mutex_'
-  for (auto& promise : mayContinue) {
+  for (auto& [producer, promise] : mayContinue) {
     promise.setValue();
   }
   return vector;
@@ -221,23 +245,21 @@ bool TaskQueue::finishDrain() {
 }
 
 void TaskQueue::close() {
-  // Fulfilled after releasing 'mutex_': setValue() may resume a coroutine
-  // consumer inline, which would re-enter the queue and deadlock on 'mutex_'.
+  ProducerPromises unblockProducers;
   ContinuePromise wakeConsumer{ContinuePromise::makeEmpty()};
   {
     std::lock_guard<std::mutex> l(mutex_);
     closed_ = true;
-    // Unblock producers.
-    for (auto& promise : producerUnblockPromises_) {
-      promise.setValue();
-    }
-    producerUnblockPromises_.clear();
+    // Detach promises without allocating during cursor destruction.
+    unblockProducers.swap(producerPromises_);
 
-    // Unblock the consumer.
     if (consumerBlocked_) {
       consumerBlocked_ = false;
       wakeConsumer = std::move(consumerPromise_);
     }
+  }
+  for (auto& [producer, promise] : unblockProducers) {
+    promise.setValue();
   }
   if (wakeConsumer.valid()) {
     wakeConsumer.setValue();
@@ -350,7 +372,6 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
     queue_ =
         std::make_shared<TaskQueue>(params.bufferedBytes, params.outputPool);
 
-    // Captured as a shared_ptr by the consumer callback of task_.
     auto queueHolder = std::weak_ptr(queue_);
     std::optional<common::SpillDiskOptions> spillDiskOpts;
     if (!taskSpillDirectory_.empty()) {
@@ -365,26 +386,31 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         params.destination,
         std::move(queryCtx_),
         Task::ExecutionMode::kParallel,
-        // consumer
-        [queueHolder, copyResult = params.copyResult, taskId = taskId_](
-            const RowVectorPtr& vector,
-            bool drained,
-            velox::ContinueFuture* future) {
-          auto queue = queueHolder.lock();
-          if (queue == nullptr) {
-            LOG(ERROR) << "TaskQueue has been destroyed, taskId: " << taskId;
-            return exec::BlockingReason::kNotBlocked;
-          }
+        [queueHolder, copyResult = params.copyResult, taskId = taskId_]() {
+          return [queueHolder,
+                  copyResult,
+                  taskId,
+                  producer = std::make_shared<TaskQueue::Producer>()](
+                     const RowVectorPtr& vector,
+                     bool drained,
+                     velox::ContinueFuture* future) {
+            auto queue = queueHolder.lock();
+            if (queue == nullptr) {
+              LOG(ERROR) << "TaskQueue has been destroyed, taskId: " << taskId;
+              return exec::BlockingReason::kNotBlocked;
+            }
 
-          if (!vector || !copyResult) {
-            return queue->enqueue(vector, drained, *future);
-          }
-          VectorPtr copy = encodedVectorCopy(
-              {.pool = queue->pool(), .reuseSource = false}, vector);
-          return queue->enqueue(
-              std::static_pointer_cast<RowVector>(std::move(copy)),
-              drained,
-              *future);
+            if (!vector || !copyResult) {
+              return queue->enqueue(producer, vector, drained, future);
+            }
+            VectorPtr copy = encodedVectorCopy(
+                {.pool = queue->pool(), .reuseSource = false}, vector);
+            return queue->enqueue(
+                producer,
+                std::static_pointer_cast<RowVector>(std::move(copy)),
+                drained,
+                future);
+          };
         },
         0,
         std::move(spillDiskOpts),

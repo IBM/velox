@@ -21,7 +21,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <fstream>
-#include <numeric>
+#include <limits>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/FileHandle.h"
@@ -46,13 +46,14 @@ class MergeTableHandle final : public connector::FileTableHandle {
       RowTypePtr mergeType)
       : connector::FileTableHandle(
             tableHandle.connectorId(),
-            tableHandle.tableName(),
+            tableHandle.name(),
+            tableHandle.dbName(),
             /*subfieldFilters=*/{},
             /*remainingFilter=*/nullptr,
             std::move(mergeType),
             tableHandle.tableParameters(),
             /*sampleRate=*/1.0,
-            tableHandle.dbName()) {}
+            /*requiredSubfieldsComplete=*/false) {}
 
   std::vector<connector::FileColumnHandlePtr> filterColumnHandles()
       const override {
@@ -91,8 +92,10 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
       const std::vector<std::string>& primaryKeys,
       const std::vector<std::string>& partitionKeys = {},
       std::unordered_map<std::string, std::string> options = {}) {
-    std::vector<int32_t> fieldIds(rowType->size());
-    std::iota(fieldIds.begin(), fieldIds.end(), 0);
+    std::vector<PaimonFieldId> fieldIds;
+    for (column_index_t i = 0; i < rowType->size(); ++i) {
+      fieldIds.push_back({.id = static_cast<int32_t>(i), .children = {}});
+    }
     return std::make_shared<PaimonTableHandle>(
         kConnectorId,
         "paimon_table",
@@ -115,19 +118,22 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
   static std::shared_ptr<const PaimonMergeLayout> makeLayout(
       const PaimonTableHandle& tableHandle,
       const RowTypePtr& valueColumns) {
-    return std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
-        tableHandle, valueColumns, /*lowerCaseSystemColumns=*/false));
+    return std::make_shared<const PaimonMergeLayout>(
+        PaimonMergeLayout::create(tableHandle, valueColumns));
   }
 
   // Writes 'rows' to a DWRF file in the layout of Paimon primary-key files,
   // [_KEY_<key> for each of 'keys', _SEQUENCE_NUMBER, _VALUE_KIND, table
   // columns], and returns its data file. Rows are inserts unless 'rowKinds'
-  // says otherwise.
+  // says otherwise. 'lowerCaseSystemColumns' names _SEQUENCE_NUMBER and
+  // _VALUE_KIND in lowercase, as readers that read file column names as
+  // lowercase return them.
   PaimonDataFile writeFile(
       const std::vector<std::string>& keys,
       const RowVectorPtr& rows,
       const std::vector<int64_t>& sequenceNumbers,
-      const std::vector<PaimonRowKind>& rowKinds = {}) {
+      const std::vector<PaimonRowKind>& rowKinds = {},
+      bool lowerCaseSystemColumns = false) {
     VELOX_CHECK_EQ(sequenceNumbers.size(), rows->size());
     std::vector<int8_t> valueKinds(
         rows->size(), static_cast<int8_t>(PaimonRowKind::kInsert));
@@ -144,9 +150,10 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
       names.push_back(fmt::format("_KEY_{}", key));
       columns.push_back(rows->childAt(key));
     }
-    names.emplace_back("_SEQUENCE_NUMBER");
+    names.emplace_back(
+        lowerCaseSystemColumns ? "_sequence_number" : "_SEQUENCE_NUMBER");
     columns.push_back(makeFlatVector<int64_t>(sequenceNumbers));
-    names.emplace_back("_VALUE_KIND");
+    names.emplace_back(lowerCaseSystemColumns ? "_value_kind" : "_VALUE_KIND");
     columns.push_back(makeFlatVector<int8_t>(valueKinds));
     const auto& rowType = rows->rowType();
     names.insert(names.end(), rowType->names().begin(), rowType->names().end());
@@ -203,24 +210,28 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
 
   // Opens the merge stream of 'dataFile', the file at 'fileIndex' of a split,
   // which reads the columns of 'layout' 'batchSize' rows at a time, as
-  // PaimonSplitReader::openMergeStreams() does. 'dataFile' must outlive the
-  // stream.
+  // PaimonSplitReader::openMergeStreams() does, but binds the columns of the
+  // file by name: the files written here have no field IDs. 'dataFile' must
+  // outlive the stream.
   std::unique_ptr<PaimonMergeStream> openStream(
       size_t fileIndex,
       const PaimonDataFile& dataFile,
       const PaimonTableHandle& tableHandle,
       const std::shared_ptr<const PaimonMergeLayout>& layout,
       uint64_t batchSize) {
-    const PaimonConnectorSplit split(
-        kConnectorId,
-        /*snapshotId=*/1,
-        PaimonTableType::kPrimaryKey,
-        {dataFile},
-        /*partitionKeys=*/{},
-        /*tableBucketNumber=*/std::nullopt,
-        /*rawConvertible=*/false);
     auto reader = connector::FileSplitReader::create(
-        PaimonSplitReader::makeFileConnectorSplit(split, dataFile),
+        std::make_shared<connector::FileConnectorSplit>(
+            kConnectorId,
+            dataFile.path,
+            dataFile.fileFormat,
+            /*_start=*/0,
+            /*_length=*/std::numeric_limits<uint64_t>::max(),
+            /*splitWeight=*/0,
+            /*cacheable=*/true,
+            /*_properties=*/std::nullopt,
+            /*_partitionKeys=*/
+            std::unordered_map<std::string, std::optional<std::string>>{},
+            dwio::common::ColumnMappingMode::kName),
         std::make_shared<MergeTableHandle>(tableHandle, layout->type),
         &partitionKeys_,
         connectorQueryCtx_.get(),
@@ -301,9 +312,7 @@ TEST_F(PaimonMergeStreamTest, layout) {
       {{"sequence.field", "ts"}, {"sequence.field.sort-order", "descending"}});
   {
     const auto layout = PaimonMergeLayout::create(
-        *tableHandle,
-        ROW({{"total", BIGINT()}, {"name", VARCHAR()}}),
-        /*lowerCaseSystemColumns=*/false);
+        *tableHandle, ROW({{"total", BIGINT()}, {"name", VARCHAR()}}));
     EXPECT_EQ(
         *layout.type,
         *ROW(
@@ -324,26 +333,13 @@ TEST_F(PaimonMergeStreamTest, layout) {
       EXPECT_TRUE(flags.nullsFirst);
     }
   }
-  {
-    const auto layout = PaimonMergeLayout::create(
-        *tableHandle, ROW({}, {}), /*lowerCaseSystemColumns=*/true);
-    EXPECT_THAT(
-        layout.type->names(),
-        testing::ElementsAre("id", "ts", "_sequence_number", "_value_kind"));
-  }
 
   // A key or a sequence field is already a merge column.
   VELOX_ASSERT_THROW(
-      PaimonMergeLayout::create(
-          *tableHandle,
-          ROW({{"id", BIGINT()}}),
-          /*lowerCaseSystemColumns=*/false),
+      PaimonMergeLayout::create(*tableHandle, ROW({{"id", BIGINT()}})),
       "Duplicate Paimon merge column: id");
   VELOX_ASSERT_THROW(
-      PaimonMergeLayout::create(
-          *tableHandle,
-          ROW({{"ts", BIGINT()}}),
-          /*lowerCaseSystemColumns=*/false),
+      PaimonMergeLayout::create(*tableHandle, ROW({{"ts", BIGINT()}})),
       "Duplicate Paimon merge column: ts");
 }
 
@@ -530,6 +526,38 @@ TEST_F(PaimonMergeStreamTest, compare) {
     EXPECT_GT(older->compare(*newer), 0);
     EXPECT_LT(newer->compare(*older), 0);
   }
+}
+
+// The files of a split can differ in format, and so can the names their
+// readers return for _SEQUENCE_NUMBER and _VALUE_KIND. Streams whose layouts
+// differ only in those names compare rows and match keys by column index.
+TEST_F(PaimonMergeStreamTest, systemColumnCasing) {
+  const auto rowType = ROW({{"id", BIGINT()}});
+  const auto tableHandle = makeTableHandle(rowType, {"id"});
+  const auto upperCaseLayout = makeLayout(*tableHandle, ROW({}, {}));
+  auto lowerCaseLayout = std::make_shared<PaimonMergeLayout>(*upperCaseLayout);
+  lowerCaseLayout->type = ROW(
+      {{"id", BIGINT()},
+       {"_sequence_number", BIGINT()},
+       {"_value_kind", TINYINT()}});
+  const auto rows = makeRowVector({"id"}, {makeFlatVector<int64_t>({1})});
+  const auto olderFile = writeFile({"id"}, rows, {1});
+  const auto newerFile = writeFile(
+      {"id"},
+      rows,
+      {2},
+      /*rowKinds=*/{},
+      /*lowerCaseSystemColumns=*/true);
+  // The newer file comes first in the split, so only the sequence numbers
+  // order the rows.
+  auto older =
+      openStream(1, olderFile, *tableHandle, upperCaseLayout, /*batchSize=*/10);
+  auto newer =
+      openStream(0, newerFile, *tableHandle, lowerCaseLayout, /*batchSize=*/10);
+
+  EXPECT_LT(older->compare(*newer), 0);
+  EXPECT_GT(newer->compare(*older), 0);
+  EXPECT_TRUE(newer->hasSameKey(*older->batch(), older->row()));
 }
 
 } // namespace

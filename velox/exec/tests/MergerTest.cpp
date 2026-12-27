@@ -21,8 +21,8 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/exec/Merge.h"
 #include "velox/exec/MergeSource.h"
-#include "velox/exec/SortBuffer.h"
 #include "velox/exec/Spill.h"
+#include "velox/exec/sort/ExternalSorter.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Type.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -50,7 +50,7 @@ class MergerTest : public OperatorTestBase {
       const size_t vectorSize) {
     const VectorFuzzer::Options fuzzerOpts{.vectorSize = vectorSize};
     const auto vectors = createVectors(numVectors, inputType_, fuzzerOpts);
-    const auto sortBuffer = std::make_unique<SortBuffer>(
+    const auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -60,13 +60,13 @@ class MergerTest : public OperatorTestBase {
         nullptr,
         nullptr);
     for (const auto& vector : vectors) {
-      sortBuffer->addInput(vector);
+      sorter->addInput(vector);
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     std::vector<RowVectorPtr> sortedVectors;
     sortedVectors.reserve(numVectors);
     for (auto i = 0; i < numVectors; ++i) {
-      sortedVectors.emplace_back(sortBuffer->getOutput(vectorSize));
+      sortedVectors.emplace_back(sorter->getOutput(vectorSize));
     }
     return sortedVectors;
   }
@@ -130,7 +130,7 @@ class MergerTest : public OperatorTestBase {
         flatInputs.emplace_back(vector);
       }
     }
-    const auto sortBuffer = std::make_unique<SortBuffer>(
+    const auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -140,13 +140,13 @@ class MergerTest : public OperatorTestBase {
         nullptr,
         nullptr);
     for (const auto& vector : flatInputs) {
-      sortBuffer->addInput(vector);
+      sorter->addInput(vector);
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     std::vector<RowVectorPtr> sortedVectors;
     sortedVectors.reserve(flatInputs.size());
     for (auto i = 0; i < flatInputs.size(); ++i) {
-      sortedVectors.emplace_back(sortBuffer->getOutput(vectorSize));
+      sortedVectors.emplace_back(sorter->getOutput(vectorSize));
     }
     return sortedVectors;
   }

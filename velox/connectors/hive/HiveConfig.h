@@ -115,16 +115,6 @@ class HiveConfig : public connector::FileConfig {
   // --- VELOX_FILE_CONFIG properties ---
 
   VELOX_FILE_CONFIG(
-      kMaxPartitionsPerWritersSession,
-      maxPartitionsPerWriters,
-      "max_partitions_per_writers",
-      uint32_t,
-      128,
-      "Maximum partitions per writer.")
-  static constexpr const char* kMaxPartitionsPerWriters =
-      "max-partitions-per-writers";
-
-  VELOX_FILE_CONFIG(
       kAllowNullPartitionKeysSession,
       allowNullPartitionKeys,
       "allow_null_partition_keys",

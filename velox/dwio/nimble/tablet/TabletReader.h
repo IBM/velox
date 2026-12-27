@@ -178,8 +178,11 @@ class TabletReader {
     /// Whether to load the cluster index during initialization. Default false.
     bool loadClusterIndex{false};
 
-    /// Cluster index implementation to load.
-    std::string clusterIndexName{index::kClusterIndexName};
+    /// Name of the cluster index to load. Empty loads the file's cluster index,
+    /// whatever its name, and a set name loads only the index of that name. A
+    /// file has at most one cluster index. Loading an index that this process
+    /// has no factory for throws.
+    std::string clusterIndexName;
 
     /// Whether to eagerly preload all per-partition metadata and decode all
     /// per-partition key streams during ClusterIndex construction. Only
@@ -648,11 +651,10 @@ class TabletReader {
   // Parses the shared index section and caches its runtime descriptors.
   void initIndexDescriptors();
 
-  // Finds the unique descriptor matching the family and name.
-  // Returns nullptr when no descriptor matches.
-  const index::IndexDescriptor* findIndexDescriptor(
-      index::IndexFamily family,
-      std::string_view indexName) const;
+  // Returns the descriptor of the cluster index to load: the file's cluster
+  // index, or null if the file has none or 'clusterIndexName_' is set and names
+  // another index.
+  const index::IndexDescriptor* findClusterIndexDescriptor() const;
 
   void initClusterIndex();
 

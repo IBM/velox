@@ -136,6 +136,11 @@ class HashProbe : public Operator {
   // the hash table.
   void asyncWaitForHashTable();
 
+  // Sets 'buildVectors_' if 'table' has few large rows and the output or the
+  // filter reads the build row of every match.  Returns false if another
+  // HashProbe is making them: sets 'future_' to wait for it.
+  bool setupBuildVectors(BaseHashTable& table);
+
   // Sets up 'filter_' and related members.
   void initializeFilter(
       const core::TypedExprPtr& filter,
@@ -450,6 +455,11 @@ class HashProbe : public Operator {
   // Current working hash table that is shared between other HashProbes in other
   // Drivers of the same pipeline.
   std::shared_ptr<BaseHashTable> table_;
+
+  // Columns of 'table_' extracted for all its rows if it has few large rows.
+  // The output and the filter input wrap them in dictionaries instead of
+  // copying the values out of 'table_'.  Shared by the HashProbes of 'table_'.
+  std::shared_ptr<const HashJoinBridge::BuildVectors> buildVectors_;
 
   // Indicates whether there was no input. Used for right semi join project.
   bool noInput_{true};

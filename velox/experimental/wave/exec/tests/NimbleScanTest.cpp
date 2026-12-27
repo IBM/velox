@@ -691,10 +691,51 @@ class NimbleScanTest : public HiveConnectorTestBase {
   // Trivial, FixedBitWidth, Dictionary, Constant and MainlyConstant encodings.
   // Nimble writes the values of floats below a Nullable with an unsigned
   // integer type, e.g. Nullable<Float>[Data: Constant<Uint32>].
+  // Writes a BOOLEAN column of each bool encoding: Trivial with nulls,
+  // SparseBool, RLE and Constant.
+  std::shared_ptr<connector::ConnectorSplit> makeBooleanFile() {
+    constexpr int32_t kVectorSize = 3'000;
+    int64_t row{0};
+    for (auto i = 0; i < 4; ++i) {
+      const int64_t first = row;
+      vectors_.push_back(makeRowVector(
+          {"trivial", "sparse", "runs", "constant", "rn"},
+          {
+              makeFlatVector<bool>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) * 7 % 3 == 0; },
+                  [&](auto j) { return (first + j) % 7 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize, [&](auto j) { return (first + j) % 97 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize,
+                  [&](auto j) { return (first + j) / (37 + i) % 2 == 0; }),
+              makeFlatVector<bool>(
+                  kVectorSize, [](auto /*j*/) { return true; }),
+              makeFlatVector<int64_t>(
+                  kVectorSize, [&](auto j) { return first + j; }),
+          }));
+      row += kVectorSize;
+    }
+    createDuckDbTable(vectors_);
+    return writeFile(
+        vectors_,
+        {leaf(EncodingType::Trivial),
+         leaf(EncodingType::SparseBool),
+         EncodingLayout{
+             EncodingType::RLE,
+             {},
+             CompressionType::Uncompressed,
+             {leaf(EncodingType::FixedBitWidth)}},
+         leaf(EncodingType::Constant),
+         leaf(EncodingType::Trivial)},
+        2);
+  }
+
   std::shared_ptr<connector::ConnectorSplit> makeNumericFile() {
     constexpr int32_t kVectorSize = 2'500;
     const auto nan = std::numeric_limits<double>::quiet_NaN();
-    int64_t row = 0;
+    int64_t row{0};
     for (auto i = 0; i < 8; ++i) {
       const int64_t first = row;
       vectors_.push_back(makeRowVector(
@@ -969,12 +1010,12 @@ class NimbleScanTest : public HiveConnectorTestBase {
 
   // Returns the parsed data streams of the top level scalar columns of each
   // stripe of the last written file.
-  std::vector<std::vector<wave::NimbleStream>> parseStripes() {
+  std::vector<std::vector<wave::EncodedStream>> parseStripes() {
     auto file = std::make_shared<LocalReadFile>(files_.back()->getPath());
     auto readerBase = openReader();
     const auto& tablet = readerBase->tablet();
     const auto& row = readerBase->nimbleSchema()->asRow();
-    std::vector<std::vector<wave::NimbleStream>> stripes;
+    std::vector<std::vector<wave::EncodedStream>> stripes;
     for (uint32_t stripe = 0; stripe < tablet.stripeCount(); ++stripe) {
       auto& columns = stripes.emplace_back();
       for (const auto& child : row.children()) {
@@ -2163,6 +2204,45 @@ TEST_F(NimbleScanTest, numericNullFilters) {
   }
 }
 
+TEST_F(NimbleScanTest, booleanLayout) {
+  makeBooleanFile();
+  const std::vector<std::string> expected = {
+      "NNullable<NBoolTrivial>",
+      "NSparseBool<NFbw<uint32_t>>",
+      "NBoolRle<NFbw<uint32_t>>",
+      "NBoolConstant",
+      "NFbw<uint64_t>",
+  };
+  for (const auto& columns : parseStripes()) {
+    std::vector<std::string> accessors;
+    accessors.reserve(columns.size());
+    for (const auto& column : columns) {
+      accessors.push_back(column.accessorList());
+    }
+    EXPECT_EQ(accessors, expected);
+  }
+}
+
+TEST_F(NimbleScanTest, booleans) {
+  auto split = makeBooleanFile();
+  auto type = asRowType(vectors_[0]->type());
+  assertQuery(
+      PlanBuilder(pool_.get()).tableScan(type).planNode(),
+      split,
+      "SELECT * FROM tmp");
+  for (const auto& filter :
+       {"trivial = false",
+        "sparse = true",
+        "runs = true",
+        "constant = false"}) {
+    SCOPED_TRACE(filter);
+    assertQuery(
+        PlanBuilder(pool_.get()).tableScan(type, {filter}).planNode(),
+        split,
+        fmt::format("SELECT * FROM tmp WHERE {}", filter));
+  }
+}
+
 TEST_F(NimbleScanTest, unsupportedFilters) {
   auto split = makeNumericFile();
   auto type = asRowType(vectors_[0]->type());
@@ -2477,6 +2557,55 @@ TEST_F(NimbleScanTest, arraysAndMaps) {
           std::static_pointer_cast<RowVector>(expected->slice(3001, 9000)));
 }
 
+// Reads arrays of structs that have a struct field, with nulls in the arrays,
+// in the structs and in the leaves. The inner struct may have no nulls, so
+// that it has no nulls stream.
+TEST_F(NimbleScanTest, arrayOfStructsOfStructs) {
+  for (const bool innerNulls : {true, false}) {
+    SCOPED_TRACE(fmt::format("innerNulls {}", innerNulls));
+    vectors_.clear();
+    constexpr int32_t kVectorSize = 4'000;
+    for (int64_t first = 0; first < 2 * kVectorSize; first += kVectorSize) {
+      const int32_t numElements = 2 * kVectorSize;
+      auto isNull = [first](int32_t every) {
+        return [first, every](auto k) { return (first + k) % every == 0; };
+      };
+      auto inner = makeRowVector(
+          {"x", "y"},
+          {makeFlatVector<int64_t>(
+               numElements, [first](auto k) { return first + k; }, isNull(5)),
+           makeFlatVector<std::string>(
+               numElements,
+               [](auto k) { return fmt::format("y{}", k % 30); },
+               isNull(7))},
+          innerNulls ? std::function<bool(vector_size_t)>(isNull(11))
+                     : nullptr);
+      auto elements = makeRowVector(
+          {"a", "t"},
+          {makeFlatVector<int64_t>(numElements, [](auto k) { return k * 3; }),
+           inner},
+          isNull(13));
+      std::vector<vector_size_t> offsets(kVectorSize);
+      for (auto j = 0; j < kVectorSize; ++j) {
+        offsets[j] = 2 * j;
+      }
+      vectors_.push_back(makeRowVector(
+          {"arr", "rn"},
+          {makeArrayVector(offsets, elements, {3, 17}),
+           makeFlatVector<int64_t>(
+               kVectorSize, [first](auto j) { return first + j; })}));
+    }
+    auto type = asRowType(vectors_[0]->type());
+    auto split = writeFile(
+        vectors_,
+        {openLayout(type->childAt(0)), openLayout(type->childAt(1))},
+        1);
+    AssertQueryBuilder(PlanBuilder(pool_.get()).tableScan(type).planNode())
+        .split(wave::test::copySplit(split))
+        .assertResults(vectors_);
+  }
+}
+
 // Expressions read the elements of scanned arrays. The scan makes the element
 // vectors after it filled the operands of the expressions' kernel.
 TEST_F(NimbleScanTest, arrayElementsInExpressions) {
@@ -2759,6 +2888,200 @@ TEST_F(NimbleScanTest, missingColumns) {
       .assertEmptyResults();
 }
 
+// Reads whole struct columns into struct results: a struct with a nested
+// struct, both with nulls, and a flat map with null maps read as a struct of
+// its keys, alone and after a filter that wraps them.
+TEST_F(NimbleScanTest, wholeStructs) {
+  {
+    auto split = makeStructFile();
+    auto type = asRowType(vectors_[0]->type());
+    assertQuery(
+        PlanBuilder(pool_.get()).tableScan(type).planNode(),
+        split,
+        "SELECT * FROM tmp");
+    assertQuery(
+        PlanBuilder(pool_.get())
+            .tableScan(type)
+            .filter("rn % 3 = 0")
+            .planNode(),
+        split,
+        "SELECT * FROM tmp WHERE rn % 3 = 0");
+  }
+  vectors_.clear();
+  {
+    // A struct with an array, a map and a struct in it, with nulls at all
+    // levels.
+    constexpr int32_t kVectorSize = 2'500;
+    for (int64_t first = 0; first < 3 * kVectorSize; first += kVectorSize) {
+      auto isNull = [first](int32_t every) {
+        return [first, every](auto j) { return (first + j) % every == 0; };
+      };
+      auto arrays = makeArrayVector<int64_t>(
+          kVectorSize,
+          [first](auto j) { return (first + j) % 4; },
+          [first](auto k) { return first + k; },
+          isNull(7),
+          [](auto k) { return k % 5 == 0; });
+      auto maps = makeMapVector<int32_t, int64_t>(
+          kVectorSize,
+          [first](auto j) { return (first + j) % 3; },
+          [](auto k) { return static_cast<int32_t>(k % 1'000); },
+          [](auto k) { return k * 3; },
+          isNull(6),
+          [](auto k) { return k % 4 == 0; });
+      auto inner = makeRowVector(
+          {"x"},
+          {makeFlatVector<int64_t>(
+              kVectorSize, [first](auto j) { return first + j; }, isNull(9))},
+          isNull(11));
+      vectors_.push_back(makeRowVector(
+          {"s", "rn"},
+          {makeRowVector({"arr", "m", "t"}, {arrays, maps, inner}, isNull(8)),
+           makeFlatVector<int64_t>(
+               kVectorSize, [first](auto j) { return first + j; })}));
+    }
+    auto type = asRowType(vectors_[0]->type());
+    auto split = writeFile(
+        vectors_,
+        {openLayout(type->childAt(0)), openLayout(type->childAt(1))},
+        2);
+    // DuckDB does not return maps in structs, so the expected rows are the
+    // written ones.
+    AssertQueryBuilder(PlanBuilder(pool_.get()).tableScan(type).planNode())
+        .split(wave::test::copySplit(split))
+        .assertResults(vectors_);
+    std::vector<RowVectorPtr> kept;
+    for (const auto& vector : vectors_) {
+      const auto first =
+          vector->childAt(1)->as<SimpleVector<int64_t>>()->valueAt(0);
+      const auto offset = static_cast<vector_size_t>((3 - first % 3) % 3);
+      auto indices = makeIndices(
+          bits::divRoundUp(vector->size() - offset, 3),
+          [&](auto row) { return offset + row * 3; });
+      kept.push_back(makeRowVector(
+          {wrapInDictionary(indices, vector->childAt(0)),
+           wrapInDictionary(indices, vector->childAt(1))}));
+    }
+    AssertQueryBuilder(PlanBuilder(pool_.get())
+                           .tableScan(type)
+                           .filter("rn % 3 = 0")
+                           .planNode())
+        .split(wave::test::copySplit(split))
+        .assertResults(kept);
+  }
+  vectors_.clear();
+  auto split = makeFlatMapFile();
+  const auto fileType = asRowType(vectors_[0]->type());
+  const auto structType = ROW({"1", "2", "3", "4", "5"}, BIGINT());
+  const auto outputType = ROW({{"m", structType}, {"rn", BIGINT()}});
+  std::vector<VectorPtr> fields;
+  for (int32_t key = 1; key <= 5; ++key) {
+    fields.push_back(expectedElements(key));
+  }
+  const auto numRows = static_cast<vector_size_t>(fields[0]->size());
+  auto expected = makeRowVector(
+      {makeRowVector(
+           structType->names(), fields, [](auto row) { return row % 7 == 3; }),
+       makeFlatVector<int64_t>(numRows, [](auto row) { return row; })});
+  AssertQueryBuilder(PlanBuilder(pool_.get())
+                         .tableScan(outputType, {}, "", fileType)
+                         .planNode())
+      .split(wave::test::copySplit(split))
+      .assertResults(expected);
+  auto kept = makeIndices(
+      bits::divRoundUp(numRows, 3), [](auto row) { return row * 3; });
+  AssertQueryBuilder(PlanBuilder(pool_.get())
+                         .tableScan(outputType, {}, "", fileType)
+                         .filter("rn % 3 = 0")
+                         .planNode())
+      .split(wave::test::copySplit(split))
+      .assertResults(makeRowVector(
+          {wrapInDictionary(kept, expected->childAt(0)),
+           wrapInDictionary(kept, expected->childAt(1))}));
+
+  // A flat map of strings read as a struct. A key that is not in a row is a
+  // null field. Key 9 is in no row.
+  vectors_.clear();
+  constexpr int32_t kNumRows = 3'000;
+  std::vector<vector_size_t> offsets;
+  std::vector<int32_t> keys;
+  std::vector<std::string> values;
+  std::vector<std::vector<std::optional<std::string>>> fieldValues(3);
+  for (auto row = 0; row < kNumRows; ++row) {
+    offsets.push_back(static_cast<int32_t>(keys.size()));
+    for (int32_t key = 1; key <= 3; ++key) {
+      const bool isMapNull = row % 7 == 3;
+      if (!isMapNull && row % (key + 1) != 0) {
+        keys.push_back(key);
+        values.push_back(fmt::format("v{}_{}", row, key));
+        fieldValues[key - 1].emplace_back(values.back());
+      } else {
+        fieldValues[key - 1].emplace_back(std::nullopt);
+      }
+    }
+  }
+  auto stringMap = makeMapVector(
+      offsets,
+      makeFlatVector<int32_t>(keys),
+      makeFlatVector<std::string>(values),
+      {});
+  for (auto row = 0; row < kNumRows; ++row) {
+    if (row % 7 == 3) {
+      stringMap->setNull(row, true);
+    }
+  }
+  auto rowNumbers =
+      makeFlatVector<int64_t>(kNumRows, [](auto row) { return row; });
+  vectors_.push_back(makeRowVector({"m", "rn"}, {stringMap, rowNumbers}));
+  auto stringSplit = writeFile(
+      vectors_,
+      {EncodingLayoutTree{Kind::FlatMap, {}, ""},
+       EncodingLayoutTree{Kind::Scalar, {}, ""}},
+      1,
+      {"m"});
+  const auto stringStruct = ROW({"1", "2", "3", "9"}, VARCHAR());
+  std::vector<VectorPtr> stringFields;
+  stringFields.reserve(fieldValues.size() + 1);
+  for (const auto& field : fieldValues) {
+    stringFields.push_back(makeNullableFlatVector<std::string>(field));
+  }
+  stringFields.push_back(
+      BaseVector::createNullConstant(VARCHAR(), kNumRows, pool_.get()));
+  AssertQueryBuilder(PlanBuilder(pool_.get())
+                         .tableScan(
+                             ROW({{"m", stringStruct}, {"rn", BIGINT()}}),
+                             {},
+                             "",
+                             asRowType(vectors_[0]->type()))
+                         .planNode())
+      .split(wave::test::copySplit(stringSplit))
+      .assertResults(makeRowVector(
+          {makeRowVector(
+               stringStruct->names(),
+               stringFields,
+               [](auto row) { return row % 7 == 3; }),
+           rowNumbers}));
+  // With a filter in the scan, the fields are decoded only for the passing
+  // rows.
+  auto passing =
+      makeIndices(kNumRows - 1'500, [](auto row) { return 1'500 + row; });
+  auto expectedStrings =
+      makeRowVector(stringStruct->names(), stringFields, [](auto row) {
+        return row % 7 == 3;
+      });
+  AssertQueryBuilder(PlanBuilder(pool_.get())
+                         .tableScan(
+                             ROW({{"m", stringStruct}, {"rn", BIGINT()}}),
+                             {"rn >= 1500"},
+                             "",
+                             asRowType(vectors_[0]->type()))
+                         .planNode())
+      .split(wave::test::copySplit(stringSplit))
+      .assertResults(makeRowVector(
+          {wrapInDictionary(passing, expectedStrings),
+           wrapInDictionary(passing, rowNumbers)}));
+}
+
 // Reads a flat map as a struct of some of its keys. Key 9 is not in the file
 // and keys 2 and 3 have no streams in one of the stripes.
 TEST_F(NimbleScanTest, flatMapAsStruct) {
@@ -2778,6 +3101,31 @@ TEST_F(NimbleScanTest, flatMapAsStruct) {
            flatMapField(1),
            flatMapField(9),
            flatMapField(2),
+           all->childAt(5)}));
+
+  // The whole struct and the whole flat map, whose fields have no stream in
+  // one of the stripes.
+  const auto& maps = all->childAt(4);
+  AssertQueryBuilder(PlanBuilder(pool_.get())
+                         .tableScan(
+                             ROW(
+                                 {{"st", fileType->childAt(3)},
+                                  {"m", structType},
+                                  {"rn", BIGINT()}}),
+                             {},
+                             "",
+                             fileType)
+                         .planNode())
+      .split(wave::test::copySplit(split))
+      .assertResults(makeRowVector(
+          {all->childAt(3),
+           makeRowVector(
+               structType->names(),
+               {flatMapField(1),
+                flatMapField(2),
+                flatMapField(3),
+                flatMapField(9)},
+               [&](auto row) { return maps->isNullAt(row); }),
            all->childAt(5)}));
 
   // Only the streams of the keys that are fields of the struct are read.

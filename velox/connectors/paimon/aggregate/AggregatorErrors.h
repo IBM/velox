@@ -17,8 +17,6 @@
 
 #include <string>
 
-#include "velox/type/Type.h"
-
 namespace facebook::velox::connector::paimon::aggregate {
 
 /// Throws the user error of aggregate function 'function', which cannot
@@ -26,13 +24,5 @@ namespace facebook::velox::connector::paimon::aggregate {
 [[noreturn]] void failRetract(
     const std::string& function,
     const std::string& column);
-
-/// Throws a user error unless 'supported', for aggregate function 'function'
-/// that does not take type 'type' of column 'column'.
-void checkType(
-    bool supported,
-    const std::string& function,
-    const std::string& column,
-    const TypePtr& type);
 
 } // namespace facebook::velox::connector::paimon::aggregate

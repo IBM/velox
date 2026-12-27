@@ -49,6 +49,9 @@ FetchContent_Declare(
   URL_HASH ${VELOX_BOOST_BUILD_SHA256_CHECKSUM}
 )
 
+# Build the compiled libraries that velox_resolve_dependency(Boost COMPONENTS ...) requested.
+list(APPEND BOOST_INCLUDE_LIBRARIES ${Boost_COMPONENTS})
+
 # Configure the file before adding the header only libs
 configure_file(
   ${CMAKE_CURRENT_LIST_DIR}/FindBoost.cmake.in
@@ -78,3 +81,5 @@ FetchContent_MakeAvailable(Boost)
 list(TRANSFORM BOOST_HEADER_ONLY PREPEND Boost::)
 target_link_libraries(boost_headers INTERFACE ${BOOST_HEADER_ONLY})
 add_library(Boost::headers ALIAS boost_headers)
+# FBThriftTargets.cmake links Boost::boost, which Boost's CMake build lacks.
+add_library(Boost::boost ALIAS boost_headers)

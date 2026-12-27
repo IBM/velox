@@ -1721,4 +1721,187 @@ TEST_F(StreamChunkerTestsBase, rowCountAcrossChunks) {
   EXPECT_EQ(chunkCount, 20); // 100 / 5 = 20 chunks.
 }
 
+TEST_F(StreamChunkerTestsBase, drainMatchesNextAndViewsRemainDisjoint) {
+  auto verifyDrain =
+      [](auto makeStream, StreamChunkerOptions options, auto extract) {
+        auto sequentialStream = makeStream();
+        auto drainedStream = makeStream();
+        auto sequentialChunker = getStreamChunker(*sequentialStream, options);
+        auto drainedChunker = getStreamChunker(*drainedStream, options);
+
+        using ValueVector =
+            decltype(extract(std::declval<const StreamDataView&>()));
+        struct Captured {
+          ValueVector values;
+          std::vector<bool> nonNulls;
+          bool hasNulls{false};
+          uint32_t rowCount{0};
+          uint64_t numNulls{0};
+        };
+        std::vector<Captured> sequentialChunks;
+        while (auto view = sequentialChunker->next()) {
+          sequentialChunks.push_back(
+              {extract(*view),
+               {view->nonNulls().begin(), view->nonNulls().end()},
+               view->hasNulls(),
+               view->rowCount(),
+               view->numNulls()});
+        }
+
+        const auto drainedViews = drainedChunker->drain();
+        ASSERT_EQ(drainedViews.size(), sequentialChunks.size());
+        for (size_t i = 0; i < drainedViews.size(); ++i) {
+          EXPECT_EQ(extract(drainedViews[i]), sequentialChunks[i].values);
+          EXPECT_EQ(
+              std::vector<bool>(
+                  drainedViews[i].nonNulls().begin(),
+                  drainedViews[i].nonNulls().end()),
+              sequentialChunks[i].nonNulls);
+          EXPECT_EQ(drainedViews[i].hasNulls(), sequentialChunks[i].hasNulls);
+          EXPECT_EQ(drainedViews[i].rowCount(), sequentialChunks[i].rowCount);
+          EXPECT_EQ(drainedViews[i].numNulls(), sequentialChunks[i].numNulls);
+        }
+
+        sequentialChunker->compact();
+        drainedChunker->compact();
+        EXPECT_EQ(drainedStream->memoryUsed(), sequentialStream->memoryUsed());
+        EXPECT_EQ(drainedStream->rowCount(), sequentialStream->rowCount());
+      };
+
+  auto extractInt32 = [](const StreamDataView& view) {
+    return toVector<int32_t>(view.data());
+  };
+  auto extractBools = [](const StreamDataView& view) {
+    return toVector<bool>(view.data());
+  };
+  auto extractStrings = [](const StreamDataView& view) {
+    const auto stringViews = toVector<std::string_view>(view.data());
+    std::vector<std::string> output;
+    output.reserve(stringViews.size());
+    for (const auto value : stringViews) {
+      output.emplace_back(value);
+    }
+    return output;
+  };
+
+  // ContentStreamChunker<int32_t> (full and partial compaction).
+  for (const bool ensureFull : {false, true}) {
+    auto builder = schemaBuilder_->createScalarTypeBuilder(ScalarKind::Int32);
+    const auto* descriptor = &builder->scalarDescriptor();
+    verifyDrain(
+        [&]() {
+          auto stream = std::make_unique<ContentStreamData<int32_t>>(
+              *leafPool_, *descriptor, *inputBufferGrowthPolicy_);
+          for (int32_t i = 0; i < 23; ++i) {
+            stream->mutableData().push_back(i * 7);
+          }
+          return stream;
+        },
+        {.minChunkSize = 4,
+         .maxChunkSize = 20,
+         .ensureFullChunks = ensureFull,
+         .isFirstChunk = true},
+        extractInt32);
+  }
+
+  // NullsStreamChunker.
+  {
+    auto builder = schemaBuilder_->createScalarTypeBuilder(ScalarKind::Bool);
+    const auto* descriptor = &builder->scalarDescriptor();
+    verifyDrain(
+        [&]() {
+          auto stream = std::make_unique<NullsStreamData>(
+              *leafPool_, *descriptor, *inputBufferGrowthPolicy_);
+          std::vector<bool> nonNulls(35);
+          for (size_t i = 0; i < nonNulls.size(); ++i) {
+            nonNulls[i] = (i % 3 != 0);
+          }
+          stream->ensureAdditionalNullsCapacity(true, nonNulls.size());
+          populateData(stream->mutableNonNulls(), nonNulls);
+          return stream;
+        },
+        {.minChunkSize = 1,
+         .maxChunkSize = 10,
+         .ensureFullChunks = true,
+         .isFirstChunk = true},
+        extractBools);
+  }
+
+  // NullableContentStreamChunker<int32_t>.
+  {
+    auto builder = schemaBuilder_->createScalarTypeBuilder(ScalarKind::Int32);
+    const auto* descriptor = &builder->scalarDescriptor();
+    verifyDrain(
+        [&]() {
+          auto stream = std::make_unique<NullableContentStreamData<int32_t>>(
+              *leafPool_, *descriptor, *inputBufferGrowthPolicy_);
+          constexpr int32_t kNumRows = 30;
+          std::vector<bool> nonNulls;
+          std::vector<int32_t> values;
+          nonNulls.reserve(kNumRows);
+          values.reserve(kNumRows);
+          for (int32_t i = 0; i < kNumRows; ++i) {
+            nonNulls.push_back(i % 4 != 0);
+            if (nonNulls.back()) {
+              values.push_back(i * 11);
+            }
+          }
+          stream->ensureAdditionalNullsCapacity(true, nonNulls.size());
+          populateData(stream->mutableNonNulls(), nonNulls);
+          populateData(stream->mutableData(), values);
+          return stream;
+        },
+        {.minChunkSize = 1,
+         .maxChunkSize = 25,
+         .ensureFullChunks = true,
+         .isFirstChunk = true},
+        extractInt32);
+  }
+
+  // NullableContentStringStreamChunker: verifies mutableStringViews() slices
+  // stay disjoint across all returned chunks (with/without nulls, partial/full,
+  // and oversized single-element chunk).
+  for (const bool withNulls : {false, true}) {
+    for (const bool ensureFull : {false, true}) {
+      auto builder =
+          schemaBuilder_->createScalarTypeBuilder(ScalarKind::String);
+      const auto* descriptor = &builder->scalarDescriptor();
+      constexpr int kNumRows = 25;
+      std::vector<std::string> storage;
+      std::vector<bool> nonNulls;
+      storage.reserve(kNumRows);
+      nonNulls.reserve(kNumRows);
+      for (int i = 0; i < kNumRows; ++i) {
+        nonNulls.push_back(!withNulls || (i % 3 != 1));
+        if (nonNulls.back()) {
+          storage.push_back(
+              i == 12 ? std::string(150, 'x')
+                      : fmt::format("nullable_str_{:02d}_value", i));
+        }
+      }
+      verifyDrain(
+          [&]() {
+            auto stream = std::make_unique<NullableContentStringStreamData>(
+                *leafPool_,
+                *descriptor,
+                *inputBufferGrowthPolicy_,
+                *inputBufferGrowthPolicy_);
+            stream->ensureAdditionalNullsCapacity(withNulls, nonNulls.size());
+            if (withNulls) {
+              populateData(stream->mutableNonNulls(), nonNulls);
+            }
+            std::vector<std::string_view> views(storage.begin(), storage.end());
+            auto data = stream->mutableData();
+            populateStringData(data, views);
+            return stream;
+          },
+          {.minChunkSize = 1,
+           .maxChunkSize = 90,
+           .ensureFullChunks = ensureFull,
+           .isFirstChunk = true},
+          extractStrings);
+    }
+  }
+}
+
 } // namespace facebook::nimble

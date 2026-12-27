@@ -168,7 +168,9 @@ it by enumerator name to `kAssignedRequiredFeatures` in
 `tablet/tests/FilePropertiesTest.cpp`, growing each array by one.
 `requiredFeaturesAreAppendOnly` fails unless the two lists match and each value
 equals its position. It cannot see an enumerator missing from both lists, so
-land Steps 1 to 3 together.
+land Steps 1 to 3 together. Also update `FileOpenMetrics::kCurrentCapabilities`
+in `common/MetricsLogger.h` if the feature should be advertised in reader `OPEN`
+telemetry for rollout gating.
 
 `kSupportedRequiredFeatures` speaks for every program built from this library.
 Adding the feature stops `TabletReader` from refusing files with the bit in all

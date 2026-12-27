@@ -13,10 +13,45 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
+
 #include "velox/functions/lib/Sequence.h"
+#include "velox/functions/sparksql/ArraySizeLimit.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 
 namespace facebook::velox::functions::sparksql {
 namespace {
+
+// Spark raises _LEGACY_ERROR_TEMP_3243 when the step does not lead from start
+// to stop.
+void throwIllegalSequenceBoundaries(int64_t start, int64_t stop, int64_t step) {
+  SPARK_USER_FAIL(
+      kLegacyErrorTemp3243,
+      "Illegal sequence boundaries: {} to {} by {}",
+      start,
+      stop,
+      step);
+}
+
+// Spark raises COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER whenever the result
+// would exceed its array length limit, also when
+// max_elements_size_in_repeat_and_sequence is higher. A count above a lower
+// configured limit but within Spark's limit keeps the default error.
+void checkSequenceElementCount(int128_t count, int32_t maxElementsSize) {
+  if (count <= kMaxRoundedArrayLength) {
+    return;
+  }
+  SPARK_USER_FAIL(
+      kCollectionSizeLimitExceededParameter,
+      "result of sequence function must not have more than {} entries, but "
+      "got {}",
+      std::min(maxElementsSize, kMaxRoundedArrayLength),
+      std::to_string(count));
+}
+
+constexpr SequenceErrorHandlers kSequenceErrorHandlers{
+    .invalidBoundaries = throwIllegalSequenceBoundaries,
+    .checkElementCount = checkSequenceElementCount};
 
 std::vector<std::shared_ptr<exec::FunctionSignature>> sequenceSignatures() {
   // Integer types: 2-arg (start, stop) and 3-arg (start, stop, step).
@@ -75,17 +110,21 @@ std::shared_ptr<exec::VectorFunction> makeSequence(
     const core::QueryConfig& /* config */) {
   switch (inputArgs[0].type->kind()) {
     case TypeKind::BIGINT:
-      return std::make_shared<SequenceFunction<int64_t, int64_t>>();
+      return std::make_shared<SequenceFunction<int64_t, int64_t>>(
+          kSequenceErrorHandlers);
     // Use K=int64_t for INTEGER to avoid conflicting with the
     // add<int32_t, int32_t> specialization used for date year-to-month
     // intervals. getStep handles reading the step vector as int32_t when
     // isDate is false.
     case TypeKind::INTEGER:
-      return std::make_shared<SequenceFunction<int32_t, int64_t>>();
+      return std::make_shared<SequenceFunction<int32_t, int64_t>>(
+          kSequenceErrorHandlers);
     case TypeKind::SMALLINT:
-      return std::make_shared<SequenceFunction<int16_t, int16_t>>();
+      return std::make_shared<SequenceFunction<int16_t, int16_t>>(
+          kSequenceErrorHandlers);
     case TypeKind::TINYINT:
-      return std::make_shared<SequenceFunction<int8_t, int8_t>>();
+      return std::make_shared<SequenceFunction<int8_t, int8_t>>(
+          kSequenceErrorHandlers);
     default:
       VELOX_UNREACHABLE(
           "Unexpected type for Spark sequence: {}",

@@ -100,6 +100,12 @@ class PaimonPartialUpdateMergeFunction final : public PaimonMergeFunction {
                                   : PaimonRowKind::kInsert;
   }
 
+  /// The DELETE and UPDATE_BEFORE rows that 'ignore-delete' ignores do not set
+  /// the sequence number, as in Paimon Java's PartialUpdateMergeFunction.
+  bool setsSequenceNumber(PaimonRowKind kind) const override {
+    return !ignoreDelete_ || !isRetract(kind);
+  }
+
   void write(vector_size_t row, RowVector& output) const override;
 
  private:

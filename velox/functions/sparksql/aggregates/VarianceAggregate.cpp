@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/functions/sparksql/aggregates/VarianceAggregate.h"
+#include "velox/functions/Registerer.h"
 
 #include <limits>
 #include "velox/functions/lib/aggregates/VarianceAggregatesBase.h"
@@ -76,8 +77,8 @@ struct VarSampResultAccessor {
 };
 
 template <template <bool> typename TResultAccessor>
-exec::AggregateRegistrationResult registerVariance(
-    const std::string& name,
+std::vector<exec::AggregateRegistrationResult> registerVariance(
+    const std::vector<std::string>& names,
     bool withCompanionFunctions,
     bool overwrite) {
   std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures{
@@ -88,9 +89,9 @@ exec::AggregateRegistrationResult registerVariance(
           .build()};
 
   return exec::registerAggregateFunction(
-      name,
+      names,
       std::move(signatures),
-      [name](
+      [name = names.front()](
           core::AggregationNode::Step step,
           const std::vector<TypePtr>& argTypes,
           const TypePtr& resultType,
@@ -133,13 +134,13 @@ void registerVarianceAggregate(
     bool withCompanionFunctions,
     bool overwrite) {
   registerVariance<StdDevSampResultAccessor>(
-      prefix + "stddev", withCompanionFunctions, overwrite);
-  registerVariance<StdDevSampResultAccessor>(
-      prefix + "stddev_samp", withCompanionFunctions, overwrite);
+      prefixedNames(prefix, {"stddev", "std", "stddev_samp"}),
+      withCompanionFunctions,
+      overwrite);
   registerVariance<VarSampResultAccessor>(
-      prefix + "variance", withCompanionFunctions, overwrite);
-  registerVariance<VarSampResultAccessor>(
-      prefix + "var_samp", withCompanionFunctions, overwrite);
+      prefixedNames(prefix, {"variance", "var_samp"}),
+      withCompanionFunctions,
+      overwrite);
 }
 
 } // namespace facebook::velox::functions::aggregate::sparksql

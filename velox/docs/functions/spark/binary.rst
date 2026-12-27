@@ -27,6 +27,10 @@ Binary Functions
    ``bloomFilter`` is a VARBINARY computed using ::spark:function::`bloom_filter_agg` aggregate function.
    ``value`` is a BIGINT.
 
+.. spark:function:: sha(x) -> varchar
+
+    This is an alias for :spark:func:`sha1`.
+
 .. spark:function:: sha1(x) -> varchar
 
     Computes SHA-1 digest of x and convert the result to a hex string.

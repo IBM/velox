@@ -121,6 +121,17 @@ among every candidate, as for other encodings with nested streams. It decodes
 its nested stream plus one XOR per value, so give it the read factor of those
 encodings.
 
+The writer option `nimble.rle.candidate_types` lists the value types `RLE` is a
+candidate for, comma-separated: `bool`, `integer`, `float` (float and double)
+and `string`. Unset or empty, `RLE` stays a candidate for every type.
+`integer,bool` matches DWRF and Parquet: float, double and string streams with
+repeated values then fall back to the table's other candidates, such as
+Dictionary, whose integer indices can still be run-length encoded. A stream's
+own values decide, so the dictionary indices, lengths and null flags inside a
+string column are integer and bool streams. The option could be temporary:
+typed encoding selection, which picks candidates and read factors per value
+type, would cover it.
+
 Read factors weight encodings by decode performance:
 
 | Encoding | Read Factor | Rationale |

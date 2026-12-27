@@ -18,7 +18,7 @@
 // data set, each with a range of parallelism.
 //
 // A data set is a directory of files of one format, found by extension:
-// .nimble, and later .parquet or .dwrf. --source_dir names one data set, or a
+// .nimble or .parquet, and later .dwrf. --source_dir names one data set, or a
 // directory whose subdirectories are data sets. Each run scans all files
 // with a table scan of all columns, or the first --max_columns. The CPU runs
 // load every column on the driver threads.
@@ -30,6 +30,8 @@
 //   trivial_openzl: Trivial encoding everywhere, OpenZL compression.
 //   best_openzl:    the writer's choice of encodings, OpenZL compression.
 //   best:           the writer's choice of encodings, no compression.
+//   parquet_trivial, parquet_best[_snappy|_zstd]: Parquet files, PLAIN or
+//                   dictionary encoded if smaller, uncompressed or compressed.
 //
 // Example:
 //   decode_benchmark --generate --source_dir=/tmp/decode_bench
@@ -61,6 +63,7 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/experimental/wave/common/Cuda.h"
 #include "velox/experimental/wave/dwio/nimble/NimbleSplitReader.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
 #include "velox/experimental/wave/exec/tests/TrainingDataGenerator.h"
@@ -102,7 +105,8 @@ DEFINE_bool(generate, false, "Write synthetic data sets to --source_dir");
 DEFINE_string(
     generate_modes,
     "trivial_openzl,best_openzl,best",
-    "Data sets to generate: <trivial|best>[_<openzl|zstd>]");
+    "Data sets to generate: <trivial|best>[_<openzl|zstd>] as Nimble, or "
+    "parquet_<trivial|best>[_<snappy|zstd>] as Parquet");
 DEFINE_int32(gen_threads, 16, "Threads that write files");
 DEFINE_string(
     gen_config,
@@ -158,6 +162,7 @@ void registerGatedWave() {
   }
   WaveHiveDataSource::registerConnector();
   NimbleSplitReader::registerFactory();
+  ParquetSplitReader::registerFactory();
 }
 
 void generate(memory::MemoryPool& rootPool) {
@@ -177,14 +182,25 @@ void generate(memory::MemoryPool& rootPool) {
     if (FLAGS_gen_seed != 0) {
       config.seed = FLAGS_gen_seed;
     }
-    if (mode.starts_with("trivial")) {
+    std::string_view encoding = mode;
+    if (encoding.starts_with("parquet_")) {
+      config.format = dwio::common::FileFormat::PARQUET;
+      encoding.remove_prefix(std::string_view("parquet_").size());
+    }
+    if (encoding.starts_with("trivial")) {
       config.encoding = LeafEncoding::kTrivial;
     } else {
-      VELOX_USER_CHECK(mode.starts_with("best"), "Bad mode: {}", mode);
+      VELOX_USER_CHECK(encoding.starts_with("best"), "Bad mode: {}", mode);
     }
-    if (mode.ends_with("_openzl")) {
+    if (config.format == dwio::common::FileFormat::PARQUET) {
+      if (encoding.ends_with("_snappy")) {
+        config.parquetCompression = common::CompressionKind_SNAPPY;
+      } else if (encoding.ends_with("_zstd")) {
+        config.parquetCompression = common::CompressionKind_ZSTD;
+      }
+    } else if (encoding.ends_with("_openzl")) {
       config.compression = facebook::nimble::CompressionType::OpenZL;
-    } else if (mode.ends_with("_zstd")) {
+    } else if (encoding.ends_with("_zstd")) {
       config.compression = facebook::nimble::CompressionType::Zstd;
     }
     const auto directory = fmt::format("{}/{}", FLAGS_source_dir, mode);

@@ -354,7 +354,14 @@ class RleDecoderV1 : public dwio::common::IntDecoder<isSigned> {
         this->template skip<false>(tailSkip, 0, nullptr);
       }
     } else {
-      bulkScan<hasFilter, hasHook, false>(rowsAsRange, nullptr, visitor);
+      bulkScan<hasFilter, hasHook, false>(
+          rowsAsRange,
+          hasHook ? velox::iota(
+                        numRows,
+                        visitor.innerNonNullRows(),
+                        visitor.numValuesBias())
+                  : nullptr,
+          visitor);
     }
   }
 

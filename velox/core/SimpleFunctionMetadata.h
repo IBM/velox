@@ -216,15 +216,7 @@ struct TypeAnalysisResults {
 };
 
 namespace detail {
-// This function is a dummy wrapper around boost::algorithm::to_lower_copy.
-// Implementation is put into cpp file to avoid pretty expensive include
-// boost/algorithm/string/case_conv.hpp that otherwise would be leaked into
-// all dependent cpp files.
-// TODO: This feels a bit ugly, another approach to explore is to just
-// reimplement boost::algorithm::to_lower_copy with a for loop and std::tolower
-// in the header to keep it all in header. But this requires much more testing:
-// unit test to compare old and new way (do we need cover non-ASCII?),
-// possibly even benchmarks to make sure perf is the same.
+// Returns 'str' with ASCII letters lower-cased, independent of the locale.
 std::string strToLowerCopy(const std::string& str);
 } // namespace detail
 

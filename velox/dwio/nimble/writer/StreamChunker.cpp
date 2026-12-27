@@ -17,6 +17,15 @@
 #include "velox/dwio/nimble/writer/StreamChunker.h"
 
 namespace facebook::nimble {
+
+std::vector<StreamDataView> StreamChunker::drain() {
+  std::vector<StreamDataView> views;
+  while (auto chunkView = next()) {
+    views.push_back(std::move(*chunkView));
+  }
+  return views;
+}
+
 template <typename T>
 std::unique_ptr<StreamChunker> getStreamChunkerTyped(
     StreamData& streamData,

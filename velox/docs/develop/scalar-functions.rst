@@ -1172,9 +1172,9 @@ result. Here is an example of a test for simple function “sqrt”:
 Function names
 --------------
 
-For both simple and vector functions, their names are case insensitive. Function
-names are converted to lower case automatically when the functions are
-registered and when they are resolved for a given expression.
+Simple and vector function names are case-insensitive for ASCII letters only.
+During registration and resolution, Velox converts ASCII letters to lowercase
+and leaves all other characters unchanged.
 
 The following names are reserved for special forms and cannot be used as function
 names:

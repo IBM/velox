@@ -15,12 +15,14 @@
  */
 #include "velox/exec/fuzzer/FuzzerUtil.h"
 #include <re2/re2.h>
+#include <array>
 #include <filesystem>
 #include <limits>
 #include "velox/common/memory/SharedArbitrator.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveConnector.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
+#include "velox/core/QueryConfig.h"
 #include "velox/dwio/catalog/fbhive/FileUtils.h"
 #include "velox/dwio/dwrf/writer/Writer.h"
 #include "velox/exec/fuzzer/DuckQueryRunner.h"
@@ -486,6 +488,37 @@ std::string randomSpillNumPartitionBits(fuzzer::FuzzerGenerator& rng) {
   // a single partition makes any operator that calls exceedSpillLevelLimit()
   // die with SIGFPE.
   return std::to_string(fuzzer::rand<uint32_t>(rng, 1, 3));
+}
+
+std::unordered_map<std::string, std::string> randomPrefixSortConfigs(
+    fuzzer::FuzzerGenerator& rng,
+    bool logConfigs) {
+  static constexpr std::array<uint32_t, 7> kMaxNormalizedKeyBytes{
+      0, 8, 16, 24, 32, 56, 128};
+  const bool packed = fuzzer::coinToss(rng, 0.5);
+  const bool spillPrefixSort = fuzzer::coinToss(rng, 0.5);
+  const auto maxBytes = kMaxNormalizedKeyBytes[fuzzer::rand<size_t>(
+      rng, 0, kMaxNormalizedKeyBytes.size() - 1)];
+  const auto minRows = randomLogUniform(rng, 1, 128);
+  if (logConfigs) {
+    LOG(INFO) << "Prefix-sort configs: "
+              << core::QueryConfig::kPrefixSortPackedPrefixEnabled << "="
+              << (packed ? "true" : "false") << ", "
+              << core::QueryConfig::kPrefixSortNormalizedKeyMaxBytes << "="
+              << maxBytes << ", " << core::QueryConfig::kPrefixSortMinRows
+              << "=" << minRows << ", "
+              << core::QueryConfig::kSpillPrefixSortEnabled << "="
+              << (spillPrefixSort ? "true" : "false");
+  }
+  return {
+      {core::QueryConfig::kPrefixSortPackedPrefixEnabled,
+       packed ? "true" : "false"},
+      {core::QueryConfig::kPrefixSortNormalizedKeyMaxBytes,
+       std::to_string(maxBytes)},
+      {core::QueryConfig::kPrefixSortMinRows, std::to_string(minRows)},
+      {core::QueryConfig::kSpillPrefixSortEnabled,
+       spillPrefixSort ? "true" : "false"},
+  };
 }
 
 void logVectors(const std::vector<RowVectorPtr>& vectors) {

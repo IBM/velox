@@ -496,15 +496,18 @@ uint64_t FlatMapColumnWriter<K>::writeMap(
 
 template <typename Row>
 common::Ranges getNonNullRanges(const common::Ranges& ranges, const Row& row) {
-  common::Ranges nonNullRanges;
-  if (row.hasNulls()) {
-    for (auto& index : ranges) {
-      if (!row.isNullAt(index)) {
-        nonNullRanges.add(row.index(index), row.index(index) + 1);
-      }
+  // No nulls and not wrapped, rows index the flat map directly.
+  if constexpr (std::is_same_v<Row, Flat<>>) {
+    if (!row.hasNulls()) {
+      return ranges;
     }
-  } else {
-    nonNullRanges = ranges;
+  }
+  common::Ranges nonNullRanges;
+  const bool hasNulls = row.hasNulls();
+  for (auto& index : ranges) {
+    if (!hasNulls || !row.isNullAt(index)) {
+      nonNullRanges.add(row.index(index), row.index(index) + 1);
+    }
   }
   return nonNullRanges;
 }

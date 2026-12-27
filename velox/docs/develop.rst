@@ -19,12 +19,14 @@ This guide is intended for Velox contributors and developers of Velox-based appl
     develop/arena
     develop/hash-table
     develop/aggregations
+    develop/window
     develop/connectors
     develop/joins
     develop/anti-join
     develop/hash-table-caching
     develop/operators
     develop/task
+    develop/exchange
     develop/task-barrier
     develop/simd
     develop/gpu-acceleration
@@ -35,5 +37,4 @@ This guide is intended for Velox contributors and developers of Velox-based appl
     develop/testing
     develop/debugging
     develop/TpchBenchmark
-    develop/window
     develop/dynamic-loading

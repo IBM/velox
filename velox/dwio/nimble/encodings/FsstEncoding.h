@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -54,6 +55,7 @@
 #pragma clang diagnostic pop
 #endif
 
+#include "folly/Function.h"
 #include "folly/Portability.h"
 #include "folly/lang/Bits.h"
 #include "velox/common/base/BitUtil.h"
@@ -70,6 +72,75 @@
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 
 namespace facebook::nimble {
+
+/// Keeps the FSST symbol table last trained for one stream, so that the
+/// stream's later chunks compress with it instead of each training a table.
+/// The writer keeps a stream's cache for the whole file, so a table carries
+/// across stripes.
+///
+/// Training a table costs far more than compressing with it, so on small
+/// chunks training takes most of the write. Each chunk still stores the table
+/// that compressed it, so readers need nothing new.
+///
+/// A trained table never changes. The cached table compresses an input only
+/// while it fits the input: its compressed bytes per input byte stay within
+/// kMaxRatioGrowth times those on the input it was trained on. Otherwise the
+/// input trains a new table, which replaces the cached one. A table that still
+/// fits is also retrained after kMaxReuses inputs, so that a stream whose data
+/// becomes more compressible gets a table that fits it better.
+///
+/// While a table is cached, holds about 900 KB that the FSST library allocates
+/// outside any memory pool. Not thread-safe: one stream encode uses it at a
+/// time.
+class FsstSymbolTableCache {
+ public:
+  /// Destroys an FSST encoder.
+  struct EncoderDeleter {
+    void operator()(fsst_encoder_t* encoder) const;
+  };
+
+  using EncoderPtr = std::unique_ptr<fsst_encoder_t, EncoderDeleter>;
+
+  /// Most compressed bytes per input byte that the cached table may reach on
+  /// an input, as a multiple of those on the input it was trained on.
+  static constexpr double kMaxRatioGrowth{1.1};
+
+  /// Most inputs that a table compresses after the input it was trained on.
+  static constexpr uint32_t kMaxReuses{64};
+
+  /// Compresses an input of 'inputBytes' bytes and returns the encoder that
+  /// compressed it, which stays valid until the next call. Uses the cached
+  /// table while it fits the input. Otherwise trains a table with
+  /// 'trainEncoder', which replaces the cached one. 'compressInput' compresses
+  /// the input with the given encoder and returns the compressed bytes. Its
+  /// last call is with the returned encoder, so the output it leaves is that
+  /// encoder's. 'inputBytes' must be positive: a table trained on no bytes
+  /// fits no other input.
+  fsst_encoder_t* compress(
+      uint64_t inputBytes,
+      folly::FunctionRef<EncoderPtr()> trainEncoder,
+      folly::FunctionRef<uint64_t(fsst_encoder_t*)> compressInput);
+
+  /// Whether a table is cached.
+  bool hasTable() const {
+    return encoder_ != nullptr;
+  }
+
+  /// Number of inputs that the cached table compressed after the input it was
+  /// trained on.
+  uint32_t numReuses() const {
+    return numReuses_;
+  }
+
+ private:
+  // Encoder of the cached table. Null until an input trains one.
+  EncoderPtr encoder_;
+  // Compressed bytes per input byte on the input the cached table was trained
+  // on.
+  double trainedRatio_{0};
+  // See numReuses().
+  uint32_t numReuses_{0};
+};
 
 /// Encoding for string data using FSST (Fast Static Symbol Table) compression.
 ///
@@ -152,7 +223,9 @@ class FsstEncoding final
       Buffer& buffer,
       const Encoding::Options& options = {});
 
-  /// Estimates the full input by compressing a bounded sample of values.
+  /// Estimates the full input by compressing a bounded sample of values. With
+  /// options.fsstSymbolTableCache, compresses the sample with the cached table
+  /// while it fits, and otherwise caches the table trained on the sample.
   static uint64_t estimateSize(
       std::span<const std::string_view> values,
       const Statistics<std::string_view>& statistics,
@@ -440,10 +513,13 @@ class FsstEncoding final
       Skip skip,
       ReadCompressed readCompressed);
 
-  // Trains FSST and compresses each input string independently.
+  // Compresses each input string independently, with the table in
+  // 'symbolTableCache' while it fits the input, and otherwise with a table
+  // trained on the input. Always trains when 'symbolTableCache' is null.
   static CompressedValues compressValues(
       std::span<const physicalType> values,
-      velox::memory::MemoryPool* pool);
+      velox::memory::MemoryPool* pool,
+      FsstSymbolTableCache* symbolTableCache);
 
   // Checks the compression target using the final serialized FSST size.
   static bool meetsCompressionTarget(

@@ -38,6 +38,47 @@ using nimble::DataType;
 using nimble::EncodingPrefix;
 using nimble::EncodingType;
 
+// The Wave codes are the Nimble ones, so the parser stores Nimble codes in
+// the nodes.
+#define VELOX_WAVE_SAME_ENCODING(wave, nimble)    \
+  static_assert(                                  \
+      static_cast<uint8_t>(WaveEncoding::wave) == \
+      static_cast<uint8_t>(EncodingType::nimble))
+VELOX_WAVE_SAME_ENCODING(kTrivial, Trivial);
+VELOX_WAVE_SAME_ENCODING(kRle, RLE);
+VELOX_WAVE_SAME_ENCODING(kDictionary, Dictionary);
+VELOX_WAVE_SAME_ENCODING(kFixedBitWidth, FixedBitWidth);
+VELOX_WAVE_SAME_ENCODING(kNullable, Nullable);
+VELOX_WAVE_SAME_ENCODING(kSparseBool, SparseBool);
+VELOX_WAVE_SAME_ENCODING(kVarint, Varint);
+VELOX_WAVE_SAME_ENCODING(kDelta, Delta);
+VELOX_WAVE_SAME_ENCODING(kConstant, Constant);
+VELOX_WAVE_SAME_ENCODING(kMainlyConstant, MainlyConstant);
+VELOX_WAVE_SAME_ENCODING(kSimdForBitpack, SimdForBitpack);
+VELOX_WAVE_SAME_ENCODING(kBlockBitPacking, BlockBitPacking);
+VELOX_WAVE_SAME_ENCODING(kDeltaBlock, DeltaBlock);
+VELOX_WAVE_SAME_ENCODING(kBlockBitPackingV2, BlockBitPackingV2);
+#undef VELOX_WAVE_SAME_ENCODING
+
+#define VELOX_WAVE_SAME_TYPE(wave, nimble)        \
+  static_assert(                                  \
+      static_cast<uint8_t>(WaveDataType::wave) == \
+      static_cast<uint8_t>(DataType::nimble))
+VELOX_WAVE_SAME_TYPE(kUndefined, Undefined);
+VELOX_WAVE_SAME_TYPE(kInt8, Int8);
+VELOX_WAVE_SAME_TYPE(kUint8, Uint8);
+VELOX_WAVE_SAME_TYPE(kInt16, Int16);
+VELOX_WAVE_SAME_TYPE(kUint16, Uint16);
+VELOX_WAVE_SAME_TYPE(kInt32, Int32);
+VELOX_WAVE_SAME_TYPE(kUint32, Uint32);
+VELOX_WAVE_SAME_TYPE(kInt64, Int64);
+VELOX_WAVE_SAME_TYPE(kUint64, Uint64);
+VELOX_WAVE_SAME_TYPE(kFloat, Float);
+VELOX_WAVE_SAME_TYPE(kDouble, Double);
+VELOX_WAVE_SAME_TYPE(kBool, Bool);
+VELOX_WAVE_SAME_TYPE(kString, String);
+#undef VELOX_WAVE_SAME_TYPE
+
 template <typename T>
 T readAt(std::string_view data, int64_t offset) {
   VELOX_CHECK_LE(offset + sizeof(T), data.size(), "Truncated Nimble encoding");
@@ -136,8 +177,12 @@ class TreeParser {
   TreeParser(
       std::string_view stream,
       memory::MemoryPool* pool,
-      NimbleStream& result)
-      : stream_(stream), pool_(pool), result_(result) {}
+      EncodedStream& result,
+      bool varintRowCount = false)
+      : stream_(stream),
+        pool_(pool),
+        result_(result),
+        varintRowCount_(varintRowCount) {}
 
   // Parses the value encoding of 'size' bytes at 'offset' in the stream.
   // Returns the node index and the accessor type.
@@ -145,9 +190,12 @@ class TreeParser {
     auto data = encodingAt(offset, size);
     auto encoding = EncodingPrefix::encodingType(data);
     auto dataType = EncodingPrefix::dataType(data);
-    NimbleNode node = makeNode(data);
+    if (dataType == DataType::Bool && encoding != EncodingType::Nullable) {
+      return parseBoolValues(offset, size);
+    }
+    EncodingNode node = makeNode(data);
     const int32_t nodeIdx = addNode(node);
-    const int64_t pos = EncodingPrefix::kFixedPrefixSize;
+    const int64_t pos = prefixSize(data);
     std::string accessor;
     const bool isString = dataType == DataType::String;
     if (isString &&
@@ -275,8 +323,8 @@ class TreeParser {
       std::string_view data,
       int64_t offset,
       int32_t nodeIdx,
-      NimbleNode& node) {
-    const int64_t pos = EncodingPrefix::kFixedPrefixSize;
+      EncodingNode& node) {
+    const int64_t pos = prefixSize(data);
     if (EncodingPrefix::encodingType(data) == EncodingType::Constant) {
       node.value = readAt<uint32_t>(data, pos);
       node.dataOffset = offset + pos + 4;
@@ -292,17 +340,36 @@ class TreeParser {
   }
 
   std::string_view encodingAt(int64_t offset, int64_t size) const {
-    VELOX_CHECK_GE(size, EncodingPrefix::kFixedPrefixSize);
+    // A prefix with a varint row count has at least 3 bytes.
+    VELOX_CHECK_GE(
+        size,
+        varintRowCount_ ? EncodingPrefix::kRowCountOffset + 1
+                        : EncodingPrefix::kFixedPrefixSize);
     VELOX_CHECK_LE(offset + size, stream_.size(), "Truncated Nimble stream");
     return stream_.substr(offset, size);
   }
 
-  static NimbleNode makeNode(std::string_view data) {
-    NimbleNode node{};
+  // Size of the encoding prefix of 'data': encoding, data type and row count.
+  int64_t prefixSize(std::string_view data) const {
+    if (!varintRowCount_) {
+      return EncodingPrefix::kFixedPrefixSize;
+    }
+    int64_t offset = EncodingPrefix::kRowCountOffset;
+    readVarintAt(data, offset);
+    return offset;
+  }
+
+  EncodingNode makeNode(std::string_view data) const {
+    EncodingNode node{};
     node.encoding = static_cast<uint8_t>(EncodingPrefix::encodingType(data));
     node.dataType = static_cast<uint8_t>(EncodingPrefix::dataType(data));
-    node.numRows = static_cast<int32_t>(
-        readAt<uint32_t>(data, EncodingPrefix::kRowCountOffset));
+    if (varintRowCount_) {
+      int64_t offset = EncodingPrefix::kRowCountOffset;
+      node.numRows = static_cast<int32_t>(readVarintAt(data, offset));
+    } else {
+      node.numRows = static_cast<int32_t>(
+          readAt<uint32_t>(data, EncodingPrefix::kRowCountOffset));
+    }
     node.children[0] = -1;
     node.children[1] = -1;
     node.aux = -1;
@@ -310,7 +377,7 @@ class TreeParser {
     return node;
   }
 
-  int32_t addNode(const NimbleNode& node) {
+  int32_t addNode(const EncodingNode& node) {
     result_.nodes.push_back(node);
     return static_cast<int32_t>(result_.nodes.size() - 1);
   }
@@ -339,8 +406,8 @@ class TreeParser {
       std::string_view data,
       int64_t offset,
       int32_t nodeIdx,
-      NimbleNode& node) {
-    const int64_t pos = EncodingPrefix::kFixedPrefixSize;
+      EncodingNode& node) {
+    const int64_t pos = prefixSize(data);
     const auto bits = physicalBits(EncodingPrefix::dataType(data));
     const auto encoding = EncodingPrefix::encodingType(data);
     switch (encoding) { // NOLINT(clang-diagnostic-switch-enum)
@@ -393,8 +460,8 @@ class TreeParser {
   // the baselines, bit widths and payload offsets of the blocks as nested
   // encodings, each after its varint size. The first layout then has the
   // varint rows of the first block. The payload of all blocks is last.
-  void setBlockBits(std::string_view data, int64_t offset, NimbleNode& node) {
-    int64_t pos = EncodingPrefix::kFixedPrefixSize + 1;
+  void setBlockBits(std::string_view data, int64_t offset, EncodingNode& node) {
+    int64_t pos = prefixSize(data) + 1;
     const auto blockSize = readVarintAt(data, pos);
     readVarintAt(data, pos);
     VELOX_CHECK_GT(blockSize, 0);
@@ -432,9 +499,9 @@ class TreeParser {
       std::string_view data,
       int64_t offset,
       DataType dataType,
-      NimbleNode& node) {
+      EncodingNode& node) {
     const auto numBits = physicalBits(dataType);
-    int64_t pos = EncodingPrefix::kFixedPrefixSize;
+    int64_t pos = prefixSize(data);
     const auto blockSize = readVarint64At(data, pos);
     const auto numBlocks = readVarint64At(data, pos);
     VELOX_CHECK_GT(blockSize, 0);
@@ -476,8 +543,8 @@ class TreeParser {
       int64_t offset,
       int64_t payloadPos,
       DataType dataType) {
-    auto compression = static_cast<CompressionType>(
-        readAt<uint8_t>(data, EncodingPrefix::kFixedPrefixSize));
+    auto compression =
+        static_cast<CompressionType>(readAt<uint8_t>(data, prefixSize(data)));
     if (compression == CompressionType::Uncompressed) {
       return offset + payloadPos;
     }
@@ -495,25 +562,26 @@ class TreeParser {
   // Parses an encoding of integers that is read by row number, e.g. the run
   // lengths or positions of a bool encoding or the block metadata of
   // BlockBitPacking. These are read with their accessor or nimbleScalar() and,
-  // if 'allowBlockBits' is false, with nimbleLeaf(). Only Delta and
-  // DeltaBlock get a prepare op.
+  // if 'allowBlockBits' is false, with nimbleLeaf(). Only Delta,
+  // DeltaBlock and Varint get a prepare op.
   int32_t parseLeaf(int64_t offset, int64_t size, bool allowBlockBits) {
     auto data = encodingAt(offset, size);
     const auto encoding = EncodingPrefix::encodingType(data);
-    // The writer chooses DeltaBlock for ascending positions of SparseBool.
-    // The values are made by a prepare op that runs before the prepare op of
-    // the parent.
+    // The writer chooses DeltaBlock for ascending positions of SparseBool
+    // and Varint for positions and run lengths of serialized streams. The
+    // values or value offsets are made by a prepare op that runs before the
+    // prepare op of the parent.
     if (encoding == EncodingType::Delta ||
-        encoding == EncodingType::DeltaBlock) {
+        encoding == EncodingType::DeltaBlock ||
+        encoding == EncodingType::Varint) {
       return parse(offset, size).first;
     }
-    if (encoding == EncodingType::Varint ||
-        (!allowBlockBits && isBlockBitPacking(encoding))) {
+    if (!allowBlockBits && isBlockBitPacking(encoding)) {
       VELOX_NYI(
           "Nimble encoding of run lengths, positions or block metadata not supported on GPU: {}",
           static_cast<int32_t>(encoding));
     }
-    NimbleNode node = makeNode(data);
+    EncodingNode node = makeNode(data);
     const int32_t nodeIdx = addNode(node);
     setLeaf(data, offset, nodeIdx, node);
     result_.nodes.at(nodeIdx) = node;
@@ -523,15 +591,28 @@ class TreeParser {
     return nodeIdx;
   }
 
+  // Parses a bool encoding of BOOLEAN values. Unlike nulls, the values are
+  // read by row, so an RLE needs its run ends.
+  std::pair<int32_t, std::string> parseBoolValues(
+      int64_t offset,
+      int64_t size) {
+    const auto nodeIdx = parseBool(offset, size);
+    if (result_.nodes[nodeIdx].encoding ==
+        static_cast<uint8_t>(EncodingType::RLE)) {
+      result_.prepareNodes.push_back(nodeIdx);
+    }
+    return {nodeIdx, result_.nodeAccessors[nodeIdx]};
+  }
+
   // Parses a bool encoding of nulls or isCommon flags.
   int32_t parseBool(int64_t offset, int64_t size) {
     auto data = encodingAt(offset, size);
     VELOX_CHECK(
         EncodingPrefix::dataType(data) == DataType::Bool,
         "Nimble nulls must be bool");
-    NimbleNode node = makeNode(data);
+    EncodingNode node = makeNode(data);
     const int32_t nodeIdx = addNode(node);
-    const int64_t pos = EncodingPrefix::kFixedPrefixSize;
+    const int64_t pos = prefixSize(data);
     std::string accessor;
     // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
     switch (EncodingPrefix::encodingType(data)) {
@@ -576,7 +657,10 @@ class TreeParser {
  private:
   const std::string_view stream_;
   memory::MemoryPool* const pool_;
-  NimbleStream& result_;
+  EncodedStream& result_;
+  // True for serializer streams, whose encoding prefixes have a varint row
+  // count. Tablet streams have a u32.
+  const bool varintRowCount_;
 };
 
 // Gives the nodes that hold values of a column the type of the column.
@@ -586,7 +670,7 @@ class TreeParser {
 // filters test integers sign extended by the type of the column and floats as
 // floats.
 void setValueType(
-    std::vector<NimbleNode>& nodes,
+    std::vector<EncodingNode>& nodes,
     int32_t nodeIdx,
     DataType columnType) {
   VELOX_CHECK_LT(nodeIdx, nodes.size());
@@ -617,11 +701,11 @@ void setValueType(
 } // namespace
 
 // static
-NimbleStream NimbleStream::parse(
+EncodedStream NimbleStream::parse(
     std::string_view data,
     memory::MemoryPool* pool,
     bool isNulls) {
-  NimbleStream result;
+  EncodedStream result;
   parse(data, pool, isNulls, result);
   return result;
 }
@@ -631,7 +715,7 @@ void NimbleStream::parse(
     std::string_view data,
     memory::MemoryPool* pool,
     bool isNulls,
-    NimbleStream& result) {
+    EncodedStream& result) {
   result.chunks.clear();
   result.nodes.clear();
   result.accessors.clear();
@@ -689,17 +773,6 @@ void NimbleStream::parse(
     result.numRows += result.nodes[root].numRows;
     offset += header.length;
   }
-}
-
-std::string NimbleStream::accessorList() const {
-  std::string result;
-  for (const auto& accessor : accessors) {
-    if (!result.empty()) {
-      result += ", ";
-    }
-    result += accessor;
-  }
-  return result;
 }
 
 } // namespace facebook::velox::wave

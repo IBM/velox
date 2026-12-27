@@ -17,6 +17,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -203,6 +205,18 @@ std::span<const T> valueSpan(const std::vector<T>& values) {
 }
 
 using TestSharedDictionaryWriter = TypedSharedDictionaryWriter<int32_t>;
+
+// The Nimble writer evaluates a stripe before encoding any of its chunks. Tests
+// that drive the policy directly evaluate the chunk they encode.
+void evaluateStripe(
+    TestSharedDictionaryWriter& writer,
+    std::span<const int32_t> values,
+    size_t stripeIndex) {
+  if (writer.scope() == SharedDictionaryScope::Stripe && !values.empty()) {
+    writer.evaluate(values, stripeIndex);
+  }
+}
+
 using EncodingReadFactors = std::vector<std::pair<EncodingType, float>>;
 
 EncodingReadFactors dictionaryValueEncoding() {
@@ -357,7 +371,9 @@ TestSharedDictionaryWriter::Options writerOptions(
       .encodingSelectionPolicyCreator = testEncodingSelectionPolicyCreator(
           std::move(valueEncodingReadFactors)),
       .encodingOptions = Encoding::Options{},
-      .resolver = std::move(resolver)};
+      .resolver = std::move(resolver),
+      .alphabetCompressionOptions = std::nullopt,
+  };
 }
 
 class SharedDictionaryWriterPolicyEncodingTest
@@ -375,19 +391,22 @@ class SharedDictionaryWriterPolicyEncodingTest
               kDictionaryId, externalAlphabetValues, pool_.get())
         : nullptr;
     externalResolver_ = resolver;
-    return TestSharedDictionaryWriter{
-        pool_.get(),
-        writerOptions(
-            GetParam(),
-            kDictionaryId,
-            std::move(resolver),
-            std::move(valueEncodingReadFactors))};
+    auto options = writerOptions(
+        GetParam(),
+        kDictionaryId,
+        std::move(resolver),
+        std::move(valueEncodingReadFactors));
+    // These tests check encoding through the writer's policy, not the stripe
+    // decision, so a stripe keeps the dictionary however distinct its values.
+    options.integerEfficacyThreshold = std::numeric_limits<float>::infinity();
+    return TestSharedDictionaryWriter{pool_.get(), options};
   }
 
   void encodeBatch(
       TestSharedDictionaryWriter& writer,
       size_t stripeIndex,
       GeneratedEncodingBatch& batch) {
+    evaluateStripe(writer, batch.values, stripeIndex);
     if (batch.nullable) {
       batch.encoded = std::string{EncodingFactory::encodeNullable<int32_t>(
           writer.createEncodingPolicy(stripeIndex),
@@ -521,6 +540,7 @@ TEST_P(
   const std::vector<uint32_t> indices{0, 1, 2, 0};
   auto writer = createWriter(alphabetValues);
 
+  evaluateStripe(writer, values, /*stripeIndex=*/0);
   const auto encoded = EncodingFactory::encode<int32_t>(
       writer.createEncodingPolicy(/*stripeIndex=*/0),
       values,
@@ -560,6 +580,7 @@ TEST_P(
   const std::array<bool, 4> notNulls{true, false, true, true};
   auto writer = createWriter(alphabetValues);
 
+  evaluateStripe(writer, values, /*stripeIndex=*/0);
   const auto encoded = EncodingFactory::encodeNullable<int32_t>(
       writer.createEncodingPolicy(/*stripeIndex=*/0),
       values,
@@ -689,6 +710,7 @@ TEST_F(
   const std::vector<int32_t> values{1, 2, 3, 4, 5};
   const std::array<bool, 6> notNulls{true, true, false, true, true, true};
 
+  evaluateStripe(writer, values, /*stripeIndex=*/0);
   const auto encoded = EncodingFactory::encodeNullable<int32_t>(
       writer.createEncodingPolicy(/*stripeIndex=*/0),
       values,

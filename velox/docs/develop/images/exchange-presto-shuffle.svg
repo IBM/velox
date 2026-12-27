@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="578" height="468" viewBox="0 0 680 550" font-family="Arial, Helvetica, sans-serif">
+<rect width="680" height="550" fill="white"/>
+<defs>
+<marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#6d8b2e"/></marker>
+<marker id="navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#142655"/></marker>
+</defs>
+<rect x="17" y="16" width="646" height="224" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2"/>
+<text x="340.0" y="43" text-anchor="middle" font-size="17" fill="#202a13" font-weight="bold">Consumer task</text>
+<rect x="93" y="55" width="156" height="54" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="77.0" text-anchor="middle" font-size="17" fill="#202a13">Exchange</text>
+<text x="171.0" y="99.0" text-anchor="middle" font-size="17" fill="#202a13">Driver 0</text>
+<polyline points="171,144 171,110" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="431" y="55" width="156" height="54" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="77.0" text-anchor="middle" font-size="17" fill="#202a13">Exchange</text>
+<text x="509.0" y="99.0" text-anchor="middle" font-size="17" fill="#202a13">Driver 1</text>
+<polyline points="509,144 509,110" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="50" y="144" width="580" height="41" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
+<text x="340.0" y="170.5" text-anchor="middle" font-size="17" fill="#202a13">InMemoryExchangeClient</text>
+<line x1="18" y1="276" x2="662" y2="276" stroke="#142655" stroke-width="1.5" stroke-dasharray="5 5"/>
+<rect x="295" y="255" width="90" height="42" fill="white"/>
+<text x="340" y="272" text-anchor="middle" font-size="17" fill="#142655" font-weight="bold">HTTP</text>
+<text x="340" y="291" text-anchor="middle" font-size="15" fill="#142655">Pages</text>
+<rect x="20" y="322" width="302" height="209" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="349" text-anchor="middle" font-size="17" fill="#202a13" font-weight="bold">Producer A</text>
+<rect x="42" y="195" width="258" height="35" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="171.0" y="218.5" text-anchor="middle" font-size="17" fill="#202a13">PrestoExchangeSource</text>
+<polyline points="171,195 171,186" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="33" y="362" width="276" height="38" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="171.0" y="387.0" text-anchor="middle" font-size="17" fill="#202a13">TaskResource</text>
+<polyline points="89,362 89,231" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="33" y="421" width="276" height="38" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="445.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">DefaultOutputBufferManager</text>
+<polyline points="171,421 171,401" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="33" y="480" width="276" height="38" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="171.0" y="504.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">PartitionedOutput</text>
+<polyline points="171,480 171,460" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="358" y="322" width="302" height="209" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="349" text-anchor="middle" font-size="17" fill="#202a13" font-weight="bold">Producer B</text>
+<rect x="380" y="195" width="258" height="35" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="509.0" y="218.5" text-anchor="middle" font-size="17" fill="#202a13">PrestoExchangeSource</text>
+<polyline points="509,195 509,186" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="371" y="362" width="276" height="38" rx="16" fill="#ffffff" stroke="#6d8b2e" stroke-width="2" stroke-dasharray="5 3"/>
+<text x="509.0" y="387.0" text-anchor="middle" font-size="17" fill="#202a13">TaskResource</text>
+<polyline points="591,362 591,231" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="371" y="421" width="276" height="38" rx="10" fill="#e8f1d6" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="445.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">DefaultOutputBufferManager</text>
+<polyline points="509,421 509,401" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="371" y="480" width="276" height="38" rx="10" fill="#9bc34b" stroke="#6d8b2e" stroke-width="2"/>
+<text x="509.0" y="504.6666666666667" text-anchor="middle" font-size="16" fill="#202a13">PartitionedOutput</text>
+<polyline points="509,480 509,460" fill="none" stroke="#6d8b2e" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+</svg>

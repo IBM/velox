@@ -218,6 +218,13 @@ TEST_F(RegexFunctionsTest, allowSimpleConstantRegex) {
   EXPECT_EQ(rlike("a", "a*"), true);
   EXPECT_EQ(rlike("b", "a*"), true);
   EXPECT_EQ(rlike("b", "a+"), false);
+  EXPECT_EQ(
+      evaluateOnce<bool>("regexp(c0, 'a*')", std::optional<std::string>("a")),
+      true);
+  EXPECT_EQ(
+      evaluateOnce<bool>(
+          "regexp_like(c0, 'a*')", std::optional<std::string>("a")),
+      true);
   EXPECT_EQ(rlike("a", "^[ab]*$"), true);
   EXPECT_EQ(rlike(std::nullopt, "a*"), std::nullopt);
 }
@@ -235,6 +242,34 @@ TEST_F(RegexFunctionsTest, regexMatchRegistration) {
           "regexp_extract('a', c0)", std::optional<std::string>("a*")),
       VeloxUserError);
   EXPECT_EQ(regexp_extract("abc", "a."), "ab");
+}
+
+TEST_F(RegexFunctionsTest, regexpExtractAllEmptyMatch) {
+  // After an empty match, the search resumes at the next character, not inside
+  // a multi-byte character. A malformed sequence counts as one character, as
+  // Java decodes it into one replacement character. Unlike Spark, the search
+  // does not resume between the two UTF-16 code units of an emoji.
+  const auto data = makeRowVector({
+      makeFlatVector<std::string>({"ΟΣ", "中xx文", "\xE4\xB8x", "😀"}),
+      makeFlatVector<std::string>({"(x*)", "(x*)", "(x*)", "(x*)"}),
+      makeFlatVector<int32_t>({1, 1, 1, 1}),
+  });
+  const auto expected = makeArrayVector<std::string>({
+      {"", "", ""},
+      {"", "xx", "", ""},
+      {"", "x", ""},
+      {"", ""},
+  });
+  for (const auto& expression : {
+           "regexp_extract_all(c0, '(x*)')",
+           "regexp_extract_all(c0, '(x*)', 1)",
+           "regexp_extract_all(c0, '(x*)', c2)",
+           "regexp_extract_all(c0, c1)",
+           "regexp_extract_all(c0, c1, c2)",
+       }) {
+    SCOPED_TRACE(expression);
+    assertEqualVectors(expected, evaluate(expression, data));
+  }
 }
 
 TEST_F(RegexFunctionsTest, regexpReplaceRegistration) {

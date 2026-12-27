@@ -21,7 +21,6 @@
 #include <span>
 #include <vector>
 
-#include "folly/Function.h"
 #include "folly/container/F14Map.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/Options.h"
@@ -29,18 +28,13 @@
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/index/ChunkStatsGroup.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
+#include "velox/dwio/nimble/selective/StripeStreams.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 
 namespace facebook::nimble {
-
-class SharedDictionaryAlphabet;
-
-/// Loads a shared dictionary alphabet when its first encoded chunk is read.
-using DictionaryAlphabetLoader =
-    folly::Function<std::shared_ptr<const SharedDictionaryAlphabet>()>;
 
 class ReaderBase {
  public:
@@ -69,6 +63,11 @@ class ReaderBase {
 
   const TabletReader& tablet() const {
     return *tablet_;
+  }
+
+  /// Returns the options of the file reader that created this ReaderBase.
+  const velox::dwio::common::ReaderOptions& options() const {
+    return options_;
   }
 
   velox::memory::MemoryPool* pool() const {
@@ -156,7 +155,8 @@ class ReaderBase {
       std::shared_ptr<const Type> nimbleSchema,
       velox::RowTypePtr fileSchema,
       bool lazyFileStats,
-      velox::memory::MemoryPool* pool);
+      velox::memory::MemoryPool* pool,
+      const velox::dwio::common::ReaderOptions& options);
 
   const std::unique_ptr<velox::dwio::common::BufferedInput> input_;
   const std::shared_ptr<TabletReader> tablet_;
@@ -171,6 +171,9 @@ class ReaderBase {
   // Null in eager mode, or if the file has no stats section. Holds the
   // section, and its cache pin when cached.
   const std::unique_ptr<VectorizedFileStats> lazyStats_;
+  // Options of the file reader that created this ReaderBase. The index reader
+  // creates its NimbleIndexProjector with them.
+  const velox::dwio::common::ReaderOptions options_;
   mutable std::shared_ptr<const velox::dwio::common::TypeWithId>
       fileSchemaWithId_;
 };
@@ -207,15 +210,109 @@ class LazyInput {
   bool loaded_{false};
 };
 
-class StripeStreams {
+/// Holds one stripe's streams, read ahead of the row reader. A stream ID is a
+/// schema node's offset, so every stripe of a file uses the same IDs for the
+/// same columns. The streams to read ahead are therefore the ones an earlier
+/// stripe enqueued. For example, if stripe 0 enqueued streams {1, 2} for
+/// columns 'a' and 'b', stripe 1 is read ahead as streams {1, 2} at stripe 1's
+/// offsets. FileStripeStreams serves the streams it is asked for from here
+/// and reads any others as usual.
+class PrefetchedStripe : public std::enable_shared_from_this<PrefetchedStripe> {
  public:
-  explicit StripeStreams(const std::shared_ptr<ReaderBase>& readerBase)
+  /// Reads 'streamIds' of the stripe 'stripeIdentifier' names, and the stripe
+  /// dictionary streams they use, into a clone of the reader's input. Skips
+  /// stream IDs the stripe lacks. Returns once each stream's first load is in
+  /// memory. DirectBufferedInput caps the first load of a stream it reads
+  /// alone, or last in a coalesced read, at its load quantum; the rest of
+  /// such a stream is read when the stream is read past it. The read-ahead
+  /// reads coalesced regions in parallel only if the input has an IO
+  /// executor.
+  ///
+  /// load() and ioSize() may run on another thread while the row reader uses
+  /// 'readerBase': they only clone its input and read tablet metadata.
+  static std::shared_ptr<PrefetchedStripe> load(
+      const std::shared_ptr<ReaderBase>& readerBase,
+      StripeIdentifier stripeIdentifier,
+      std::span<const uint32_t> streamIds);
+
+  /// Returns the total size of the regions load() requests for the same
+  /// arguments: the distinct streams in 'streamIds' that the stripe has, plus
+  /// their stripe dictionary streams. The bytes read can differ, e.g. by gaps
+  /// between coalesced regions.
+  static uint64_t ioSize(
+      const ReaderBase& readerBase,
+      const StripeIdentifier& stripeIdentifier,
+      std::span<const uint32_t> streamIds);
+
+  uint32_t stripe() const {
+    return stripe_;
+  }
+
+  /// Returns the value stream 'streamId', or nullptr if it was not read ahead
+  /// or was already taken. The returned stream keeps this object alive.
+  std::unique_ptr<velox::dwio::common::SeekableInputStream> takeStream(
+      uint32_t streamId);
+
+  /// Returns the stripe dictionary stream used by 'valueStreamId' and sets
+  /// 'size' to its length, or returns nullptr if it was not read ahead or was
+  /// already taken. Copies the dictionary bytes into a buffer the returned
+  /// stream owns, so an alphabet built from it does not keep this object
+  /// alive. The copy is made here, when FileStripeStreams enqueues the
+  /// dictionary, even if its alphabet is never built.
+  std::unique_ptr<velox::dwio::common::SeekableInputStream>
+  takeDictionaryStream(uint32_t valueStreamId, uint64_t& size);
+
+ private:
+  struct Stream {
+    std::unique_ptr<velox::dwio::common::SeekableInputStream> input;
+    uint64_t size{};
+  };
+
+  PrefetchedStripe(
+      StripeIdentifier stripeIdentifier,
+      std::unique_ptr<velox::dwio::common::BufferedInput> input,
+      velox::memory::MemoryPool* pool);
+
+  // Enqueues the streams and their dictionary streams on 'input_'.
+  void enqueue(
+      const ReaderBase& readerBase,
+      std::span<const uint32_t> streamIds);
+
+  // Loads the enqueued streams and reads each once, so loads that the input
+  // defers to a stream's first read (DirectBufferedInput) also happen here.
+  void loadStreams();
+
+  // Wraps 'stream' to keep this object alive while it is read.
+  std::unique_ptr<velox::dwio::common::SeekableInputStream> wrap(
+      std::unique_ptr<velox::dwio::common::SeekableInputStream> stream);
+
+  const uint32_t stripe_;
+  // Owns the buffers the streams read from.
+  const std::unique_ptr<velox::dwio::common::BufferedInput> input_;
+  // Allocates the dictionary copies.
+  velox::memory::MemoryPool* const pool_;
+  // Keeps the stripe's metadata cached until the reader reaches the stripe;
+  // the metadata cache holds weak references.
+  const StripeIdentifier stripeIdentifier_;
+  // Value streams by stream ID.
+  folly::F14FastMap<uint32_t, Stream> streams_;
+  // Stripe dictionary streams by the ID of the value stream that uses them.
+  folly::F14FastMap<uint32_t, Stream> dictionaryStreams_;
+};
+
+/// Reads a stripe's streams from the file through the reader's input. Streams
+/// enqueued for the stripe are fetched together by load().
+class FileStripeStreams : public StripeStreams {
+ public:
+  explicit FileStripeStreams(const std::shared_ptr<ReaderBase>& readerBase)
       : readerBase_(readerBase) {}
 
   void setStripe(int stripe) {
     stripe_ = stripe;
     lazyInput_.reset();
     dictionaryInputs_.clear();
+    prefetchedStripe_.reset();
+    enqueuedStreamIds_.clear();
     // Keep previous stripe's shared_ptrs (StripeGroup, ChunkStatsGroup)
     // alive while loading the new stripe. This prevents the weak-pointer
     // cache entries from expiring when consecutive stripes share the same
@@ -224,15 +321,29 @@ class StripeStreams {
     stripeIdentifier_ = readerBase_->tablet().stripeIdentifier(stripe_);
   }
 
-  bool hasStream(int streamId) const {
+  bool hasStream(uint32_t streamId) const override {
     return streamRegion(streamId).has_value();
   }
 
   /// Enqueue a stream for loading. When lazyColumnIo is true, routes to the
-  /// lazy input clone; otherwise to the main (eager) input.
+  /// lazy input clone; otherwise to the main (eager) input. An eager stream
+  /// read ahead in the prefetched stripe is served from there instead.
   std::unique_ptr<velox::dwio::common::SeekableInputStream> enqueue(
-      int streamId,
-      bool lazyColumnIo = false);
+      uint32_t streamId,
+      bool lazyColumnIo) override;
+
+  /// Serves eager streams of the current stripe from 'prefetchedStripe' where
+  /// it has them. Must follow setStripe() for the same stripe and precede the
+  /// stripe's enqueue() calls. setStripe() drops it.
+  void setPrefetchedStripe(std::shared_ptr<PrefetchedStripe> prefetchedStripe);
+
+  /// Returns the IDs of the eager streams enqueued since setStripe(), in
+  /// enqueue order, including streams the stripe lacks. These are the streams
+  /// to read ahead for later stripes. Lazy streams are left out because they
+  /// may never be read.
+  const std::vector<uint32_t>& enqueuedStreamIds() const {
+    return enqueuedStreamIds_;
+  }
 
   /// Returns the physical file location of each requested stream in the
   /// current stripe. Streams that do not exist or have zero size return
@@ -245,11 +356,11 @@ class StripeStreams {
   }
 
   /// Create a lazy input clone for lazy column I/O. Ownership is held
-  /// by StripeStreams; the clone is valid until the next setStripe() call.
-  LazyInput* createLazyInput();
+  /// by FileStripeStreams; the clone is valid until the next setStripe() call.
+  LazyInput* createLazyInput() override;
 
   /// Loads the lazy input clone, if one exists. Idempotent.
-  void loadLazyInput() {
+  void loadLazyInput() override {
     if (lazyInput_) {
       lazyInput_->load();
     }
@@ -263,11 +374,13 @@ class StripeStreams {
     return readerBase_->tablet().clusterIndex();
   }
 
-  std::shared_ptr<index::StreamIndex> streamIndex(int streamId) const;
+  std::shared_ptr<index::StreamIndex> streamIndex(
+      uint32_t streamId) const override;
 
   /// Returns a lazy alphabet loader for a value stream, or nullptr if it has
   /// no dictionary binding in the current stripe.
-  DictionaryAlphabetLoader dictionaryAlphabetLoader(uint32_t valueStreamId);
+  DictionaryAlphabetLoader dictionaryAlphabetLoader(
+      uint32_t valueStreamId) override;
 
  private:
   struct DictionaryInput {
@@ -278,7 +391,17 @@ class StripeStreams {
     uint64_t size{};
   };
 
-  std::optional<velox::common::Region> streamRegion(int streamId) const;
+  std::optional<velox::common::Region> streamRegion(uint32_t streamId) const;
+
+  // Enqueues on 'input' the stripe dictionary stream used by 'valueStreamId',
+  // if the current stripe has one.
+  void enqueueDictionary(
+      uint32_t valueStreamId,
+      velox::dwio::common::BufferedInput& input);
+
+  // Moves the read-ahead stripe dictionary stream used by 'valueStreamId'
+  // into 'dictionaryInputs_'. Returns false if there is none.
+  bool takePrefetchedDictionary(uint32_t valueStreamId);
 
   const std::shared_ptr<ReaderBase> readerBase_;
 
@@ -290,6 +413,10 @@ class StripeStreams {
   std::optional<StripeIdentifier> stripeIdentifier_;
   // Inputs awaiting alphabet creation, keyed by projected value stream ID.
   folly::F14FastMap<uint32_t, DictionaryInput> dictionaryInputs_;
+  // The current stripe's read-ahead streams, if any.
+  std::shared_ptr<PrefetchedStripe> prefetchedStripe_;
+  // Eager stream IDs enqueued for the current stripe.
+  std::vector<uint32_t> enqueuedStreamIds_;
 };
 
 } // namespace facebook::nimble

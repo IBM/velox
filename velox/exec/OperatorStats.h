@@ -50,25 +50,17 @@ struct MemoryStats {
   }
 
   void clear() {
-    userMemoryReservation = 0;
-    revocableMemoryReservation = 0;
-    systemMemoryReservation = 0;
-    peakUserMemoryReservation = 0;
-    peakSystemMemoryReservation = 0;
-    peakTotalMemoryReservation = 0;
-    numMemoryAllocations = 0;
+    *this = {};
   }
 
-  static MemoryStats memStatsFromPool(const memory::MemoryPool* pool) {
+  static MemoryStats fromPool(const memory::MemoryPool* pool) {
     const auto poolStats = pool->stats();
-    MemoryStats memStats;
-    memStats.userMemoryReservation = poolStats.usedBytes;
-    memStats.systemMemoryReservation = 0;
-    memStats.peakUserMemoryReservation = poolStats.peakBytes;
-    memStats.peakSystemMemoryReservation = 0;
-    memStats.peakTotalMemoryReservation = poolStats.peakBytes;
-    memStats.numMemoryAllocations = poolStats.numAllocs;
-    return memStats;
+    return {
+        .userMemoryReservation = poolStats.usedBytes,
+        .peakUserMemoryReservation = poolStats.peakBytes,
+        .peakTotalMemoryReservation = poolStats.peakBytes,
+        .numMemoryAllocations = poolStats.numAllocs,
+    };
   }
 };
 
@@ -92,10 +84,25 @@ struct DynamicFilterStats {
   }
 };
 
+/// Runtime statistics of an operator.
+///
+/// All time an operator spends working, CPU and wall, must go into five
+/// timings, and totalTiming() returns their sum:
+/// - 'isBlockedTiming', 'addInputTiming', 'getOutputTiming' and
+///   'finishTiming' time the operator's methods on driver threads, and
+///   driverTiming() returns their sum;
+/// - 'backgroundTiming' times work for the operator on other threads or
+///   processes, such as exchange clients, writer threads or a Python worker
+///   process. The operator adds to it itself; the driver does not measure it.
+///
+/// Reporting CPU and wall time from the same timings keeps them comparable:
+/// wall time well above CPU time means the work waited.
+///
+/// TODO: Time initialize(), needsInput(), close() and memory reclaim, which
+/// the driver does not time.
 struct OperatorStats {
-  /// Runtime stat name for per-driver CPU time (actual work time, not including
-  /// blocked time) for this operator. The max field will contain the CPU time
-  /// from the longest running single driver.
+  /// Runtime stat name for the CPU time of driverTiming() of one driver. The
+  /// max is the CPU time of the busiest driver.
   static constexpr const char* kDriverCpuTime = "driverCpuTimeNanos";
 
   /// Running time metrics from CpuWallTiming structures, aggregated per thread.
@@ -138,12 +145,14 @@ struct OperatorStats {
   /// read.
   int64_t numSplits{0};
 
+  /// Time in isBlocked().
   CpuWallTiming isBlockedTiming;
 
   /// Bytes read from raw source, e.g. compressed file or network connection.
   uint64_t rawInputBytes = 0;
   uint64_t rawInputPositions = 0;
 
+  /// Time in addInput().
   CpuWallTiming addInputTiming;
 
   /// Bytes of input in terms of retained size of input vectors.
@@ -157,6 +166,8 @@ struct OperatorStats {
   /// size.
   uint64_t inputVectors = 0;
 
+  /// Time in getOutput(). For the first operator of a pipeline, also the time
+  /// later operators spend loading the lazy vectors it produced.
   CpuWallTiming getOutputTiming;
 
   /// Bytes of output in terms of retained size of vectors.
@@ -171,11 +182,13 @@ struct OperatorStats {
 
   uint64_t blockedWallNanos = 0;
 
+  /// Time in noMoreInput() and isFinished().
   CpuWallTiming finishTiming;
 
-  // CPU time spent on background activities (activities that are not
-  // running on driver threads). Operators are responsible to report background
-  // CPU time at a reasonable time granularity.
+  /// Time of work for the operator on other threads or processes. The
+  /// operator reports it while the work runs, so a running task's stats
+  /// include it. 'count' is the number of samples the operator reported, and
+  /// 'wallNanos' is the wall time the work took.
   CpuWallTiming backgroundTiming;
 
   MemoryStats memoryStats;
@@ -248,6 +261,14 @@ struct OperatorStats {
   void setRuntimeStat(std::string_view name, const RuntimeMetric& metric);
   void add(const OperatorStats& other);
   void clear();
+
+  /// Returns the time the operator spent on driver threads: the sum of all
+  /// timings but 'backgroundTiming'.
+  CpuWallTiming driverTiming() const;
+
+  /// Returns all time the operator spent working: driverTiming() plus
+  /// 'backgroundTiming'.
+  CpuWallTiming totalTiming() const;
 };
 
 } // namespace facebook::velox::exec

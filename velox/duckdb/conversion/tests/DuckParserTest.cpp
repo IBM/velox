@@ -807,6 +807,10 @@ TEST(DuckParserTest, parseWithPrefix) {
   EXPECT_EQ("dot(\"a\",\"b\")", parseExpr("(a).b", options)->toString());
   EXPECT_EQ("if(99,1,0)", parseExpr("if(99, 1, 0)", options)->toString());
   EXPECT_EQ(
+      "case(\"a\",1,10,2,20,0)",
+      parseExpr("case a when 1 then 10 when 2 then 20 else 0 end", options)
+          ->toString());
+  EXPECT_EQ(
       "switch(prefix.gt(\"a\",0),1,prefix.lt(\"a\",0),-1,0)",
       parseExpr("case when a > 0 then 1 when a < 0 then -1 else 0 end", options)
           ->toString());

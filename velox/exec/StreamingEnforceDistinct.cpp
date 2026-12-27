@@ -56,9 +56,7 @@ StreamingEnforceDistinct::StreamingEnforceDistinct(
               planNode->distinctKeys().begin(),
               planNode->distinctKeys().end()})},
       errorMessage_{planNode->errorMessage()} {
-  for (auto i = 0; i < inputType_->size(); ++i) {
-    identityProjections_.emplace_back(i, i);
-  }
+  identityProjections_ = IdentityProjection::passThrough(inputType_->size());
 }
 
 void StreamingEnforceDistinct::addInput(RowVectorPtr input) {

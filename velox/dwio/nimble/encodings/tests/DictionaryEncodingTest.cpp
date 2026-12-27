@@ -34,6 +34,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -444,6 +445,53 @@ TYPED_TEST(DictionaryEncodingTest, sortedAlphabetEncodingSelection) {
       EXPECT_EQ(alphabetEncodingType(sorted), nimble::EncodingType::EliasFano);
       EXPECT_LT(sorted.size(), firstOccurrence.size());
     }
+  }
+}
+
+TYPED_TEST(
+    DictionaryEncodingTest,
+    floatingPointAlphabetEstimateUsesStoredOrder) {
+  using DataType = TypeParam;
+  if constexpr (std::is_floating_point_v<DataType>) {
+    using PhysicalType = typename nimble::TypeTraits<DataType>::physicalType;
+    // 128 distinct values: one decimal at even positions, six decimals at odd
+    // positions. ALP searches its parameters on every other value of a
+    // 128-value sample, so the search sees only one-decimal values when the
+    // alphabet is in first-occurrence order, as encode() stores it.
+    constexpr int kNumValues{128};
+    std::vector<DataType> values;
+    values.reserve(kNumValues);
+    for (int i = 0; i < kNumValues; ++i) {
+      values.push_back(
+          i % 2 == 0 ? static_cast<DataType>(i) * DataType{1.5}
+                     : DataType{100} + static_cast<DataType>(i) * 1.37e-4);
+    }
+    const auto physicalValues =
+        nimble::EncodingPhysicalType<DataType>::asEncodingPhysicalTypeSpan(
+            std::span<const DataType>{values});
+    const auto statistics =
+        nimble::Statistics<PhysicalType>::create(physicalValues);
+    const std::vector<std::pair<nimble::EncodingType, float>>
+        alphabetCandidates{{nimble::EncodingType::ALP, 1.0f}};
+    const nimble::Encoding::Options options;
+
+    const uint64_t numValues = values.size();
+    const uint64_t indicesSize =
+        nimble::FixedBitWidthEncoding<uint32_t>::estimateSize(
+            numValues, /*minValue=*/0, /*maxValue=*/numValues - 1, options);
+    const uint64_t alphabetSize = std::min(
+        {nimble::TrivialEncoding<PhysicalType>::estimateSize(numValues),
+         nimble::FixedBitWidthEncoding<PhysicalType>::estimateSize(
+             numValues, statistics.min(), statistics.max(), options),
+         nimble::ALPEncoding<DataType>::estimateSizeFromSample(
+             numValues, physicalValues, options)
+             .value()});
+    const uint64_t expected = nimble::EncodingPrefix::kFixedPrefixSize +
+        sizeof(uint32_t) + alphabetSize + indicesSize;
+    EXPECT_EQ(
+        nimble::DictionaryEncoding<DataType>::estimateSize(
+            numValues, statistics, options, alphabetCandidates),
+        expected);
   }
 }
 

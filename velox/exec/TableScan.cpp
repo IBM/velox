@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 #include "velox/exec/TableScan.h"
+
+#include <folly/ScopeGuard.h>
+
 #include "velox/common/testutil/TestValue.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/ConnectorRegistry.h"
@@ -345,6 +348,14 @@ bool TableScan::getSplit() {
     noMoreSplits_ = true;
     return false;
   }
+
+  // A prepared data source references its split, so neither is freed unless
+  // the scan takes or closes the data source.
+  SCOPE_FAIL {
+    if (split.connectorSplit->dataSource != nullptr) {
+      split.connectorSplit->dataSource->close();
+    }
+  };
 
   if (splitTracer_ != nullptr) [[unlikely]] {
     splitTracer_->write(split);

@@ -828,9 +828,9 @@ inputs in the presence of ties.
 Function names
 --------------
 
-Same as scalar functions, aggregate function names are case insensitive. The names
-are converted to lower case automatically when the functions are registered and
-when they are resolved for a given expression.
+Like scalar function names, aggregate function names are case-insensitive for
+ASCII letters only. During registration and resolution, Velox converts ASCII
+letters to lowercase and leaves all other characters unchanged.
 
 Documentation
 -------------
