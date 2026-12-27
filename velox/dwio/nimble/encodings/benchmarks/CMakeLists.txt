@@ -152,6 +152,17 @@ if(VELOX_ENABLE_BENCHMARKS AND NIMBLE_BUILD_TESTING)
     fmt::fmt
   )
 
+  add_executable(nimble_rle_benchmark RLEBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_rle_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
+  )
+
   add_executable(
     nimble_simd_for_bitpack_benchmark
     SimdForBitpackBenchmark.cpp
