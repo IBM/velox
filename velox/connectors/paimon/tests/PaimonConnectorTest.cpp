@@ -5528,6 +5528,90 @@ TEST_F(PaimonConnectorTest, primaryKeyRowKinds) {
   }
 }
 
+TEST_F(PaimonConnectorTest, auditLogWithoutSystemColumns) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto older = makeRowVector(
+      rowType->names(),
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  const auto newer = makeRowVector(
+      rowType->names(),
+      {makeFlatVector<int64_t>({1, 3, 4}),
+       makeFlatVector<int64_t>({100, 30, 40})});
+  const auto countPlan = [&](const auto& options, bool auditLog) {
+    return exec::test::PlanBuilder()
+        .startTableScan()
+        .connectorId(kPaimonConnectorId)
+        .outputType(ROW({}))
+        .tableHandle(makePaimonTableHandle(
+            rowType,
+            {},
+            nullptr,
+            {},
+            {},
+            options,
+            PaimonTableType::kPrimaryKey,
+            {"id"},
+            auditLog))
+        .assignments({})
+        .endTableScan()
+        .singleAggregation({}, {"count(1)"})
+        .planNode();
+  };
+  struct TestParam {
+    std::string_view mergeEngine;
+    std::unordered_map<std::string, std::string> options;
+    int64_t mergedValue;
+  };
+  const std::vector<TestParam> testSettings{
+      {"deduplicate", {}, 100},
+      {"partial-update", {{"merge-engine", "partial-update"}}, 100},
+      {"aggregation",
+       {{"merge-engine", "aggregation"},
+        {"fields.value.aggregate-function", "sum"}},
+       110},
+  };
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(2);
+    const std::vector<PaimonDataFile> dataFiles{
+        writePrimaryKeyFile(files[0]->getPath(), older, {1, 2}, format),
+        writePrimaryKeyFile(
+            files[1]->getPath(),
+            newer,
+            {3, 4, 5},
+            format,
+            {PaimonRowKind::kInsert,
+             PaimonRowKind::kDelete,
+             PaimonRowKind::kUpdateBefore})};
+    const auto split = makePaimonSplit(
+        dataFiles, PaimonTableType::kPrimaryKey, /*rawConvertible=*/false);
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(testData.mergeEngine);
+      exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                         rowType,
+                                         rowType,
+                                         PaimonTableType::kPrimaryKey,
+                                         testData.options,
+                                         {},
+                                         nullptr,
+                                         {}))
+          .split(split)
+          .assertResults(makeRowVector(
+              rowType->names(),
+              {makeFlatVector<int64_t>({1, 2, 3, 4}),
+               makeFlatVector<int64_t>({testData.mergedValue, 20, 30, 40})}));
+      exec::test::AssertQueryBuilder(
+          countPlan(testData.options, /*auditLog=*/true))
+          .split(split)
+          .assertSingleResult(int64_t{4});
+      exec::test::AssertQueryBuilder(
+          countPlan(testData.options, /*auditLog=*/false))
+          .split(split)
+          .assertSingleResult(int64_t{2});
+    }
+  }
+}
+
 // Reading rowkind or _SEQUENCE_NUMBER returns a key with a single row as it is,
 // even a DELETE or UPDATE_BEFORE row that 'ignore-delete' skips when it merges,
 // as Paimon Java's ReducerMergeFunctionWrapper does. A partial-update key whose
@@ -5909,65 +5993,84 @@ TEST_F(PaimonConnectorTest, auditLogColumns) {
                      .build();
   const auto connector = ConnectorRegistry::tryGet(kPaimonConnectorId);
   const auto rowType = ROW({"id", "value"}, BIGINT());
-  const auto makeTable =
-      [&](std::unordered_map<std::string, std::string> options, bool auditLog) {
-        return makePaimonTableHandle(
-            rowType,
-            {},
-            nullptr,
-            {},
-            {},
-            std::move(options),
-            PaimonTableType::kPrimaryKey,
-            {"id"},
-            auditLog);
+  const auto makeSource =
+      [&](std::string_view column,
+          const std::unordered_map<std::string, std::string>& options,
+          bool auditLog,
+          PaimonTableType tableType,
+          bool filterOnly) {
+        const auto handle = makeSystemColumnHandle(column);
+        const auto outputType = filterOnly
+            ? ROW("id", BIGINT())
+            : ROW(std::string(column), handle->dataType());
+        common::SubfieldFilters filters;
+        std::vector<connector::FileColumnHandlePtr> filterHandles;
+        auto assignments = makePaimonColumnHandles(outputType);
+        if (filterOnly) {
+          filters.emplace(
+              common::Subfield(std::string(column)),
+              std::make_unique<common::IsNotNull>());
+          filterHandles.push_back(handle);
+        } else {
+          assignments[std::string(column)] = handle;
+        }
+        return connector->createDataSource(
+            outputType,
+            makePaimonTableHandle(
+                rowType,
+                std::move(filters),
+                nullptr,
+                {},
+                std::move(filterHandles),
+                options,
+                tableType,
+                tableType == PaimonTableType::kPrimaryKey
+                    ? std::vector<std::string>{"id"}
+                    : std::vector<std::string>{},
+                auditLog),
+            assignments,
+            context.get());
       };
   const std::unordered_map<std::string, std::string> sequenceNumberEnabled{
       {PaimonTableOptions::kTableReadSequenceNumberEnabled, "true"}};
-  const connector::ColumnHandleMap rowKind{
-      {std::string(PaimonSpecialFields::kRowKindColumn),
-       makeSystemColumnHandle(PaimonSpecialFields::kRowKindColumn)}};
-  const connector::ColumnHandleMap sequenceNumber{
-      {std::string(PaimonSpecialFields::kSequenceNumberColumn),
-       makeSystemColumnHandle(PaimonSpecialFields::kSequenceNumberColumn)}};
-  VELOX_ASSERT_USER_THROW(
-      connector->createDataSource(
-          ROW("rowkind", VARCHAR()),
-          makeTable(sequenceNumberEnabled, /*auditLog=*/false),
-          rowKind,
-          context.get()),
-      "Paimon rowkind column must be read from the audit_log table: "
-      "paimon_table");
-  VELOX_ASSERT_USER_THROW(
-      connector->createDataSource(
-          ROW("_SEQUENCE_NUMBER", BIGINT()),
-          makeTable(sequenceNumberEnabled, /*auditLog=*/false),
-          sequenceNumber,
-          context.get()),
-      "Paimon _SEQUENCE_NUMBER column of a primary-key table must be read from "
-      "the audit_log table: paimon_table");
-  VELOX_ASSERT_USER_THROW(
-      connector->createDataSource(
-          ROW("_SEQUENCE_NUMBER", BIGINT()),
-          makeTable({}, /*auditLog=*/true),
-          sequenceNumber,
-          context.get()),
-      "Paimon _SEQUENCE_NUMBER column of a primary-key table needs the table "
-      "option 'table-read.sequence-number.enabled': paimon_table");
-  EXPECT_NE(
-      connector->createDataSource(
-          ROW("rowkind", VARCHAR()),
-          makeTable({}, /*auditLog=*/true),
-          rowKind,
-          context.get()),
-      nullptr);
-  EXPECT_NE(
-      connector->createDataSource(
-          ROW("_SEQUENCE_NUMBER", BIGINT()),
-          makeTable(sequenceNumberEnabled, /*auditLog=*/true),
-          sequenceNumber,
-          context.get()),
-      nullptr);
+  constexpr auto kRowKind = PaimonSpecialFields::kRowKindColumn;
+  constexpr auto kSequenceNumber = PaimonSpecialFields::kSequenceNumberColumn;
+  constexpr auto kPrimaryKey = PaimonTableType::kPrimaryKey;
+  for (const bool filterOnly : {false, true}) {
+    SCOPED_TRACE(filterOnly ? "filter only" : "output column");
+    for (const auto tableType : {kPrimaryKey, PaimonTableType::kAppendOnly}) {
+      SCOPED_TRACE(tableType == kPrimaryKey ? "primary-key" : "append-only");
+      VELOX_ASSERT_USER_THROW(
+          makeSource(kRowKind, {}, /*auditLog=*/false, tableType, filterOnly),
+          "Paimon rowkind column must be read from the audit_log table: "
+          "paimon_table");
+    }
+    VELOX_ASSERT_USER_THROW(
+        makeSource(
+            kSequenceNumber,
+            sequenceNumberEnabled,
+            /*auditLog=*/false,
+            kPrimaryKey,
+            filterOnly),
+        "Paimon _SEQUENCE_NUMBER column of a primary-key table must be read "
+        "from the audit_log table: paimon_table");
+    VELOX_ASSERT_USER_THROW(
+        makeSource(
+            kSequenceNumber, {}, /*auditLog=*/true, kPrimaryKey, filterOnly),
+        "Paimon _SEQUENCE_NUMBER column of a primary-key table needs the table "
+        "option 'table-read.sequence-number.enabled': paimon_table");
+    EXPECT_NE(
+        makeSource(kRowKind, {}, /*auditLog=*/true, kPrimaryKey, filterOnly),
+        nullptr);
+    EXPECT_NE(
+        makeSource(
+            kSequenceNumber,
+            sequenceNumberEnabled,
+            /*auditLog=*/true,
+            kPrimaryKey,
+            filterOnly),
+        nullptr);
+  }
 }
 
 // 'sequence.field' orders the rows of a key before sequence numbers do, field
