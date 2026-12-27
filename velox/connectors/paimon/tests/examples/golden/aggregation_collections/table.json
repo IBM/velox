@@ -3,24 +3,28 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "names",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 1
     }
   }, {
     "name" : "tags",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 2
     }
   }, {
     "name" : "items",
     "type" : "array<int>",
+    "paimonType" : "ARRAY<INT>",
     "fieldId" : {
       "id" : 3,
       "children" : [ {
@@ -30,6 +34,7 @@
   }, {
     "name" : "events",
     "type" : "array<string>",
+    "paimonType" : "ARRAY<STRING>",
     "fieldId" : {
       "id" : 4,
       "children" : [ {
@@ -39,6 +44,7 @@
   }, {
     "name" : "attrs",
     "type" : "map<string,int>",
+    "paimonType" : "MAP<STRING, INT>",
     "fieldId" : {
       "id" : 5,
       "children" : [ {
@@ -50,6 +56,7 @@
   }, {
     "name" : "latest",
     "type" : "map<int,struct<v:string,ts:string>>",
+    "paimonType" : "MAP<INT, ROW<`v` STRING, `ts` STRING>>",
     "fieldId" : {
       "id" : 6,
       "children" : [ {
@@ -66,6 +73,7 @@
   }, {
     "name" : "orders",
     "type" : "array<struct<k:int,v:string>>",
+    "paimonType" : "ARRAY<ROW<`k` INT, `v` STRING>>",
     "fieldId" : {
       "id" : 9,
       "children" : [ {
@@ -80,6 +88,7 @@
   }, {
     "name" : "profile",
     "type" : "array<struct<k:int,a:string,b:int>>",
+    "paimonType" : "ARRAY<ROW<`k` INT, `a` STRING, `b` INT>>",
     "fieldId" : {
       "id" : 12,
       "children" : [ {

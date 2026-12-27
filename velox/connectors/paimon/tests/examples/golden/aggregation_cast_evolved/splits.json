@@ -5,7 +5,7 @@
   "tableType" : "PRIMARY_KEY",
   "rawConvertible" : false,
   "dataFiles" : [ {
-    "filePath" : "data/data-d673b893-51e6-4661-b9e5-35930fdbe862-0.orc",
+    "filePath" : "data/data-bbc2f100-f7d1-4df1-9b55-73690e2b3dc0-0.orc",
     "fileFormat" : "orc",
     "fileSize" : 872,
     "rowCount" : 2,
@@ -14,11 +14,11 @@
     "maxSequenceNumber" : 1,
     "schemaId" : 0,
     "deleteRowCount" : 0,
-    "creationTimeMs" : 1795812720377,
+    "creationTimeMs" : 1795841980528,
     "fileType" : "DATA",
     "sourceType" : "APPEND"
   }, {
-    "filePath" : "data/data-ab407e5c-83c2-41f7-b4af-253a03e6c508-0.orc",
+    "filePath" : "data/data-a337dfa6-9d32-4e21-9aa9-70c275e9ca21-0.orc",
     "fileFormat" : "orc",
     "fileSize" : 749,
     "rowCount" : 2,
@@ -26,7 +26,7 @@
     "minSequenceNumber" : 2,
     "maxSequenceNumber" : 3,
     "deleteRowCount" : 0,
-    "creationTimeMs" : 1795812720419,
+    "creationTimeMs" : 1795841980554,
     "fileType" : "DATA",
     "sourceType" : "APPEND"
   } ],

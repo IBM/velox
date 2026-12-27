@@ -33,24 +33,30 @@ struct FileRow {
 // Picks the row a merge engine returns for a key from the rows of the key in
 // merge order, as Paimon Java's DeduplicateMergeFunction and
 // FirstRowMergeFunction do. Like Paimon Java, returns the row of a single-row
-// key without merging, and drops a picked DELETE or UPDATE_BEFORE row. When
-// compaction looks up keys, deduplicate merges only the rows of level 0 and
-// the first row of the lowest level above 0, as Paimon Java's
-// LookupMergeFunction does.
+// key without merging, and drops a picked DELETE or UPDATE_BEFORE row unless
+// it keeps them. When compaction looks up keys, deduplicate merges only the
+// rows of level 0 and the first row of the lowest level above 0, as Paimon
+// Java's LookupMergeFunction does.
 class MergeFunction {
  public:
   MergeFunction(
       const std::vector<PaimonDataFile>& dataFiles,
+      bool keepDeletes,
       const PaimonTableHandle::MergeOptions& options)
       : dataFiles_(dataFiles),
         firstRow_(options.mergeEngine == PaimonMergeEngine::kFirstRow),
         ignoreDelete_(options.ignoreDelete),
         // Paimon Java does not wrap the first-row merge function.
-        lookup_(options.needLookup && !firstRow_) {}
+        lookup_(options.needLookup && !firstRow_),
+        keepDeletes_(keepDeletes) {}
 
   void add(const PaimonMergeStream& stream) {
     ++numRows_;
     const bool retract = stream.isRetract();
+    if (numRows_ == 1) {
+      keyFirstRow_ = FileRow{stream.fileIndex(), stream.fileRow()};
+      keyFirstRowRetract_ = retract;
+    }
     if (lookup_) {
       const auto level = stream.level();
       if (level > 0) {
@@ -82,7 +88,17 @@ class MergeFunction {
 
   // Returns the row the key returns, if any, and resets for the next key.
   std::optional<FileRow> finish() {
-    if (numRows_ > 1 && retractFileIndex_.has_value()) {
+    std::optional<FileRow> result;
+    if (numRows_ == 1) {
+      // A single row skips the merge, but the rule for DELETE and
+      // UPDATE_BEFORE rows still applies: only audit_log reads return them.
+      if (keepDeletes_ || !keyFirstRowRetract_) {
+        result = keyFirstRow_;
+      }
+      reset();
+      return result;
+    }
+    if (retractFileIndex_.has_value()) {
       VELOX_USER_FAIL(
           "Paimon first-row merge engine cannot merge a DELETE or "
           "UPDATE_BEFORE row unless 'ignore-delete' is true: {}",
@@ -97,20 +113,27 @@ class MergeFunction {
       picked_ = highLevelRow_->row;
       pickedRetract_ = highLevelRow_->retract;
     }
-    std::optional<FileRow> result;
-    if (!pickedRetract_) {
+    // When the picked row is a DELETE or UPDATE_BEFORE, a table read returns
+    // nothing for the key rather than an older row of it. An audit_log read
+    // returns the picked row.
+    if (keepDeletes_ || !pickedRetract_) {
       result = picked_;
     }
+    reset();
+    return result;
+  }
+
+ private:
+  // Starts the next key.
+  void reset() {
     numRows_ = 0;
     picked_.reset();
     pickedRetract_ = false;
     pickedPosition_ = 0;
     retractFileIndex_.reset();
     highLevelRow_.reset();
-    return result;
   }
 
- private:
   // The first row of the lowest level above 0 of a key.
   struct HighLevelRow {
     FileRow row;
@@ -134,13 +157,18 @@ class MergeFunction {
   // True to merge only the rows of level 0 and the first row of the lowest
   // level above 0, as Paimon Java's LookupMergeFunction does.
   const bool lookup_;
+  // True to return a picked DELETE or UPDATE_BEFORE row.
+  const bool keepDeletes_;
   // Number of rows of the current key added so far.
   uint64_t numRows_{0};
+  // First row of the current key, which a key with a single row returns as it
+  // is, and whether it is a DELETE or UPDATE_BEFORE row.
+  FileRow keyFirstRow_{};
+  bool keyFirstRowRetract_{false};
   // Row the current key returns so far: the last row for deduplicate, the
   // first row that is not a retract for first-row.
   std::optional<FileRow> picked_;
-  // True if picked_ is a DELETE or UPDATE_BEFORE row, so the key returns
-  // nothing.
+  // True when the currently picked row is a DELETE or UPDATE_BEFORE.
   bool pickedRetract_{false};
   // 1-based position of the picked row among the rows of the key.
   uint64_t pickedPosition_{0};
@@ -213,7 +241,8 @@ void PaimonMergeSplitReader::mergeKeys(uint64_t batchSize) {
   }
 
   TreeOfLosers<PaimonMergeStream> merge(std::move(streams));
-  MergeFunction mergeFunction(dataFiles, paimonTableHandle_->mergeOptions());
+  MergeFunction mergeFunction(
+      dataFiles, keepDeletes(), paimonTableHandle_->mergeOptions());
   const auto finishKey = [&]() {
     if (const auto picked = mergeFunction.finish()) {
       bits::setBit(

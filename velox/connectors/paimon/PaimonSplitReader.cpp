@@ -15,6 +15,7 @@
  */
 #include "velox/connectors/paimon/PaimonSplitReader.h"
 
+#include <array>
 #include <cstring>
 #include <limits>
 
@@ -27,6 +28,7 @@
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/Statistics.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -78,6 +80,85 @@ void setFieldIdOptions(
   // names that field IDs give the columns, and a column whose name has
   // capitals, such as _SEQUENCE_NUMBER, would read as null.
   options.setFileColumnNamesReadAsLowerCase(false);
+}
+
+// Returns whether 'scanSpec' reads the rowkind or _SEQUENCE_NUMBER column,
+// which Paimon Java's audit_log table adds to the columns of a table. Paimon
+// schemas reject columns of those names.
+bool readsAuditLogColumns(const common::ScanSpec& scanSpec) {
+  return scanSpec.childByName(
+             std::string(PaimonSpecialFields::kRowKindColumn)) != nullptr ||
+      scanSpec.childByName(
+          std::string(PaimonSpecialFields::kSequenceNumberColumn)) != nullptr;
+}
+
+// Returns the columns that the reader of the data files of 'tableHandle' reads
+// for a scan of 'scanSpec': the columns of the table, and then the rowkind and
+// _SEQUENCE_NUMBER columns that the scan reads, rowkind as the TINYINT
+// _VALUE_KIND column of primary-key files.
+RowTypePtr fileColumns(
+    const PaimonTableHandle& tableHandle,
+    const common::ScanSpec& scanSpec) {
+  // The table handle has only the columns of the table. rowkind and
+  // _SEQUENCE_NUMBER are columns of Paimon Java's audit_log table, not of the
+  // table, so only the scan has them.
+  const auto& rowType = tableHandle.rowType();
+  auto names = rowType->names();
+  auto types = rowType->children();
+  if (scanSpec.childByName(std::string(PaimonSpecialFields::kRowKindColumn)) !=
+      nullptr) {
+    names.emplace_back(PaimonSpecialFields::kRowKindColumn);
+    // A primary-key file stores the kind of each row as a TINYINT code in its
+    // _VALUE_KIND column. The reader reads that column as rowkind and casts the
+    // codes to the VARCHAR kinds. An append-only file stores no kind. There
+    // rowkind reads as the VARCHAR constant +I, which needs no cast.
+    types.emplace_back(
+        tableHandle.tableType() == PaimonTableType::kPrimaryKey
+            ? TypePtr{TINYINT()}
+            : TypePtr{VARCHAR()});
+  }
+  if (scanSpec.childByName(
+          std::string(PaimonSpecialFields::kSequenceNumberColumn)) != nullptr) {
+    names.emplace_back(PaimonSpecialFields::kSequenceNumberColumn);
+    types.emplace_back(BIGINT());
+  }
+  return ROW(std::move(names), std::move(types));
+}
+
+// Returns the field IDs of 'fileColumns', which fileColumns() returned for
+// 'tableHandle', one tree per column. A primary-key file stores the kind of
+// each row in its _VALUE_KIND column, so rowkind takes the field ID of that
+// column. Append-only files store no kind. There rowkind takes the field ID of
+// the rowkind column of the audit_log table, which no file has, and reads as
+// the constant +I.
+std::vector<PaimonFieldId> fileFieldIds(
+    const PaimonTableHandle& tableHandle,
+    const RowType& fileColumns) {
+  // fileColumns() starts with the columns of the table, whose field IDs the
+  // table handle has, and appends at most rowkind and _SEQUENCE_NUMBER.
+  auto fieldIds = tableHandle.fieldIds();
+  VELOX_CHECK_LE(fileColumns.size(), fieldIds.size() + 2);
+  for (auto i = static_cast<column_index_t>(fieldIds.size());
+       i < fileColumns.size();
+       ++i) {
+    const auto& name = fileColumns.nameOf(i);
+    if (name == PaimonSpecialFields::kRowKindColumn) {
+      fieldIds.push_back(
+          {.id = tableHandle.tableType() == PaimonTableType::kPrimaryKey
+               ? PaimonSpecialFields::kValueKindFieldId
+               : PaimonSpecialFields::kRowKindFieldId,
+           .children = {}});
+      continue;
+    }
+    VELOX_CHECK_EQ(
+        name,
+        PaimonSpecialFields::kSequenceNumberColumn,
+        "Paimon file columns after the table columns must be rowkind or "
+        "_SEQUENCE_NUMBER");
+    fieldIds.push_back(
+        {.id = PaimonSpecialFields::kSequenceNumberFieldId, .children = {}});
+  }
+  return fieldIds;
 }
 
 // Returns whether a row of type 'tableType' that a file stores as 'fileType'
@@ -179,6 +260,7 @@ std::vector<PaimonFieldId> mergeColumnFieldIds(
 PaimonFileReader::PaimonFileReader(
     const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
     const connector::FileTableHandlePtr& tableHandle,
+    RowTypePtr fileColumns,
     std::vector<PaimonFieldId> fieldIds,
     const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
         partitionKeys,
@@ -204,6 +286,7 @@ PaimonFileReader::PaimonFileReader(
           fileHandleFactory,
           executor,
           scanSpec),
+      fileColumns_(std::move(fileColumns)),
       fieldIds_(std::move(fieldIds)) {}
 
 PaimonFileReader::~PaimonFileReader() {
@@ -222,13 +305,24 @@ void PaimonFileReader::prepareFileColumns(
   evolution.checkColumns(*scanSpec_);
   // Readers of some formats check the types of a file against the file
   // schema, so the files of other schemas take the types they read in.
-  baseReaderOpts_.setFileSchema(tableHandle_->dataColumns());
-  if (!evolution.columnsChanged()) {
-    return;
+  baseReaderOpts_.setFileSchema(fileColumns_);
+  std::vector<PaimonSchemaEvolution::CastColumn> castColumns;
+  if (evolution.columnsChanged()) {
+    baseReaderOpts_.setFileSchema(evolution.readerSchema(*fileColumns_));
+    castColumns = evolution.castColumns(*scanSpec_);
   }
-  baseReaderOpts_.setFileSchema(
-      evolution.readerSchema(*tableHandle_->dataColumns()));
-  auto castColumns = evolution.castColumns(*scanSpec_);
+  // A primary-key file has no rowkind column. The reader reads its TINYINT
+  // _VALUE_KIND column as rowkind instead. An append-only file stores no kind,
+  // so its rowkind needs no cast: PaimonSplitReader::prepareCurrentFile() sets
+  // it to the VARCHAR constant +I in the ScanSpec before the row reader opens.
+  if (table.tableType() == PaimonTableType::kPrimaryKey &&
+      scanSpec_->childByName(
+          std::string(PaimonSpecialFields::kRowKindColumn)) != nullptr) {
+    castColumns.push_back(
+        {.name = std::string(PaimonSpecialFields::kRowKindColumn),
+         .tableType = VARCHAR(),
+         .readType = TINYINT()});
+  }
   if (castColumns.empty()) {
     return;
   }
@@ -242,12 +336,31 @@ void PaimonFileReader::prepareSplit(
     std::shared_ptr<common::MetadataFilter> metadataFilter,
     dwio::common::RuntimeStats& runtimeStats,
     const folly::F14FastMap<std::string, std::string>& fileReadOps) {
+  prepareFile(
+      std::move(metadataFilter),
+      runtimeStats,
+      fileReadOps,
+      /*afterOpen=*/nullptr);
+}
+
+bool PaimonFileReader::prepareFile(
+    std::shared_ptr<common::MetadataFilter> metadataFilter,
+    dwio::common::RuntimeStats& runtimeStats,
+    const folly::F14FastMap<std::string, std::string>& fileReadOps,
+    const std::function<void()>& afterOpen) {
   clearNullRowFields();
   createReader(fileReadOps);
   if (emptySplit_) {
-    return;
+    return false;
   }
   auto rowType = getAdaptedRowType();
+  // 'afterOpen' runs after getAdaptedRowType(), which reads the columns that
+  // the file lacks as null constants that it may replace. It runs before
+  // readType(), which requires the file to have every cast column, so that it
+  // can report a missing one first.
+  if (afterOpen != nullptr) {
+    afterOpen();
+  }
   if (columnsCaster_ != nullptr) {
     rowType = columnsCaster_->readType(rowType);
   }
@@ -256,14 +369,15 @@ void PaimonFileReader::prepareSplit(
   setNullRowFields(
       *scanSpec_,
       *baseReader_->rowType(),
-      *tableHandle_->dataColumns(),
+      *fileColumns_,
       connectorQueryCtx_->memoryPool(),
       nullRowFieldSpecs_);
   scanSpec_->resetCachedValues(false);
   if (checkIfSplitIsEmpty(runtimeStats)) {
-    return;
+    return false;
   }
   createRowReader(std::move(metadataFilter), std::move(rowType), std::nullopt);
+  return true;
 }
 
 uint64_t PaimonFileReader::next(uint64_t size, VectorPtr& output) {
@@ -294,7 +408,33 @@ uint64_t PaimonFileReader::readBatch(
 
 void PaimonFileReader::configureBaseReaderOptions() {
   connector::FileSplitReader::configureBaseReaderOptions();
-  setFieldIdOptions(*tableHandle_->dataColumns(), fieldIds_, baseReaderOpts_);
+  setFieldIdOptions(*fileColumns_, fieldIds_, baseReaderOpts_);
+}
+
+// static
+VectorPtr PaimonFileReader::rowKindStrings(
+    const BaseVector& valueKinds,
+    vector_size_t numRows,
+    memory::MemoryPool* pool) {
+  // Strings of the row kinds, indexed by their _VALUE_KIND values.
+  static const std::array<std::string, 4> kKindStrings{
+      paimonRowKindString(PaimonRowKind::kInsert),
+      paimonRowKindString(PaimonRowKind::kUpdateBefore),
+      paimonRowKindString(PaimonRowKind::kUpdateAfter),
+      paimonRowKindString(PaimonRowKind::kDelete),
+  };
+  const DecodedVector decoded(valueKinds);
+  auto strings =
+      BaseVector::create<FlatVector<StringView>>(VARCHAR(), numRows, pool);
+  auto* rawStrings = strings->mutableRawValues();
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    VELOX_USER_CHECK(
+        !decoded.isNullAt(row),
+        "Paimon primary-key file must have a non-null _VALUE_KIND column");
+    const auto kind = paimonRowKindFromValue(decoded.valueAt<int8_t>(row));
+    rawStrings[row] = StringView(kKindStrings[static_cast<int8_t>(kind)]);
+  }
+  return strings;
 }
 
 void PaimonFileReader::clearNullRowFields() {
@@ -325,7 +465,8 @@ PaimonSplitReader::PaimonSplitReader(
     : PaimonFileReader(
           /*fileSplit=*/nullptr,
           tableHandle,
-          tableHandle->fieldIds(),
+          fileColumns(*tableHandle, *scanSpec),
+          fileFieldIds(*tableHandle, *fileColumns(*tableHandle, *scanSpec)),
           partitionKeys,
           connectorQueryCtx,
           fileConfig,
@@ -337,7 +478,9 @@ PaimonSplitReader::PaimonSplitReader(
           executor,
           scanSpec),
       paimonTableHandle_(tableHandle),
-      paimonSplit_(std::move(paimonSplit)) {
+      isPrimaryKey_(tableHandle->tableType() == PaimonTableType::kPrimaryKey),
+      paimonSplit_(std::move(paimonSplit)),
+      keepDeletes_(readsAuditLogColumns(*scanSpec)) {
   VELOX_CHECK_NOT_NULL(paimonSplit_);
 
   // Build FileConnectorSplits for all files so we can switch between them
@@ -432,10 +575,7 @@ bool PaimonSplitReader::ensureFileSplitReader() {
       configureBaseReaderOptions();
     }
 
-    prepareFileColumns(
-        *paimonTableHandle_, paimonSplit_->dataFiles()[currentFileIndex_]);
-    PaimonFileReader::prepareSplit(metadataFilter_, *runtimeStats_);
-    if (!emptySplit_) {
+    if (prepareCurrentFile()) {
       maybeCreateDeletionVectorReader();
       return true;
     }
@@ -448,6 +588,48 @@ bool PaimonSplitReader::ensureFileSplitReader() {
     ++currentFileIndex_;
   }
   return false; // All files exhausted.
+}
+
+bool PaimonSplitReader::prepareCurrentFile() {
+  const auto& dataFile = paimonSplit_->dataFiles()[currentFileIndex_];
+  prepareFileColumns(*paimonTableHandle_, dataFile);
+  // Sets up the row kinds of the file once it is open, before the filters test
+  // it.
+  const auto afterOpen = [&]() {
+    if (isPrimaryKey_) {
+      // The reader reads rowkind from the _VALUE_KIND column of the file, so a
+      // file without it lacks _VALUE_KIND, which the error names.
+      for (const auto column :
+           {PaimonSpecialFields::kRowKindColumn,
+            PaimonSpecialFields::kSequenceNumberColumn}) {
+        if (fileColumns_->containsChild(column)) {
+          VELOX_USER_CHECK(
+              baseReader_->rowType()->containsChild(column),
+              "Paimon primary-key file must have the {} column: {}",
+              column == PaimonSpecialFields::kRowKindColumn
+                  ? PaimonSpecialFields::kValueKindColumn
+                  : column,
+              dataFile.path);
+        }
+      }
+      return;
+    }
+    // An append-only file stores no kind, so rowkind reads as the constant +I.
+    // It replaces the null constant that getAdaptedRowType() set for the
+    // column, which the file lacks.
+    auto* rowKinds = scanSpec_->childByName(
+        std::string(PaimonSpecialFields::kRowKindColumn));
+    if (rowKinds != nullptr) {
+      rowKinds->setConstantValue(
+          BaseVector::createConstant(
+              VARCHAR(),
+              Variant(paimonRowKindString(PaimonRowKind::kInsert)),
+              1,
+              connectorQueryCtx_->memoryPool()));
+    }
+  };
+  return prepareFile(
+      metadataFilter_, *runtimeStats_, /*fileReadOps=*/{}, afterOpen);
 }
 
 void PaimonSplitReader::maybeCreateDeletionVectorReader() {
@@ -504,11 +686,12 @@ PaimonSplitReader::openMergeStreams(
     auto reader = std::make_unique<PaimonFileReader>(
         makeFileConnectorSplit(*paimonSplit_, dataFile),
         mergeTableHandle,
+        /*fileColumns=*/layout->type,
         fieldIds,
         partitionKeys_,
         connectorQueryCtx_,
         fileConfig_,
-        layout->type,
+        /*readerOutputType=*/layout->type,
         dataIoStats_,
         metadataIoStats_,
         ioStats_,

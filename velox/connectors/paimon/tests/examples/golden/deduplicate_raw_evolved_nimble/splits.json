@@ -5,7 +5,7 @@
   "tableType" : "PRIMARY_KEY",
   "rawConvertible" : true,
   "dataFiles" : [ {
-    "filePath" : "data/data-c81ad1f6-bffa-4e57-9634-5dfd842c2ccc-0.nimble",
+    "filePath" : "data/data-debebd4a-f26c-42f6-a42b-eb6fef7daa32-0.nimble",
     "fileFormat" : "nimble",
     "fileSize" : 2077,
     "rowCount" : 2,
@@ -14,7 +14,7 @@
     "maxSequenceNumber" : 2,
     "schemaId" : 0,
     "deleteRowCount" : 0,
-    "creationTimeMs" : 1797971731601,
+    "creationTimeMs" : 1797971888787,
     "fileType" : "DATA",
     "sourceType" : "COMPACT"
   } ],

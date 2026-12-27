@@ -3,54 +3,63 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "total",
     "type" : "bigint",
+    "paimonType" : "BIGINT",
     "fieldId" : {
       "id" : 1
     }
   }, {
     "name" : "count",
     "type" : "int",
+    "paimonType" : "INT",
     "fieldId" : {
       "id" : 2
     }
   }, {
     "name" : "low",
     "type" : "double",
+    "paimonType" : "DOUBLE",
     "fieldId" : {
       "id" : 3
     }
   }, {
     "name" : "high",
     "type" : "double",
+    "paimonType" : "DOUBLE",
     "fieldId" : {
       "id" : 4
     }
   }, {
     "name" : "last",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 5
     }
   }, {
     "name" : "first",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 6
     }
   }, {
     "name" : "flag",
     "type" : "boolean",
+    "paimonType" : "BOOLEAN",
     "fieldId" : {
       "id" : 7
     }
   }, {
     "name" : "latest",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 8
     }

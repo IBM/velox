@@ -25,11 +25,13 @@ namespace facebook::velox::connector::paimon {
 
 /// Casts the columns of a data file that read in types other than their own,
 /// as schema changes changed their types in ways that readers do not convert.
-/// The row reader reads the batches of the file in inputType(), and cast()
-/// casts them to the output type. The filters of the cast columns test the
-/// cast values, so they are disabled in the readers while the file is read and
-/// test the cast batches. The files of a scan share its ScanSpec, so the
-/// destructor enables them again.
+/// Also casts the rowkind column, which reads the TINYINT _VALUE_KIND column
+/// of a primary-key file, to the strings of the row kinds. The row reader
+/// reads the batches of the file in inputType(), and cast() casts them to the
+/// output type. The filters of the cast columns test the cast values, so they
+/// are disabled in the readers while the file is read and test the cast
+/// batches. The files of a scan share its ScanSpec, so the destructor enables
+/// them again.
 class PaimonColumnsCaster {
  public:
   /// 'scanSpec' is the ScanSpec of the scan, which must outlive this object.

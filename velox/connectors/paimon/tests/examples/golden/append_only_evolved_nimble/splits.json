@@ -5,7 +5,7 @@
   "tableType" : "APPEND_ONLY",
   "rawConvertible" : true,
   "dataFiles" : [ {
-    "filePath" : "data/data-f39b5fbd-f9da-4fad-8178-a7a0a4eb9f28-0.nimble",
+    "filePath" : "data/data-ed50b08d-f92d-43f7-8104-d746e20649ff-0.nimble",
     "fileFormat" : "nimble",
     "fileSize" : 1702,
     "rowCount" : 2,
@@ -14,11 +14,11 @@
     "maxSequenceNumber" : 1,
     "schemaId" : 0,
     "deleteRowCount" : 0,
-    "creationTimeMs" : 1797971727425,
+    "creationTimeMs" : 1797971884688,
     "fileType" : "DATA",
     "sourceType" : "APPEND"
   }, {
-    "filePath" : "data/data-f2596926-8077-442f-89e8-47961ac84929-0.nimble",
+    "filePath" : "data/data-652fd128-99bd-448f-b278-3ac96830e547-0.nimble",
     "fileFormat" : "nimble",
     "fileSize" : 1747,
     "rowCount" : 1,
@@ -26,7 +26,7 @@
     "minSequenceNumber" : 0,
     "maxSequenceNumber" : 0,
     "deleteRowCount" : 0,
-    "creationTimeMs" : 1797971728028,
+    "creationTimeMs" : 1797971885269,
     "fileType" : "DATA",
     "sourceType" : "APPEND"
   } ],

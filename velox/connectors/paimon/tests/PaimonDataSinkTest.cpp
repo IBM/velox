@@ -46,6 +46,7 @@
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConnector.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
+#include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
@@ -960,12 +961,18 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
   }
 
   // Returns a plan that scans the columns 'rowType' of an append-only table
-  // with the field IDs 'fieldIds' through the Paimon connector.
+  // with the field IDs 'fieldIds' through the Paimon connector. Paimon schemas
+  // reject the name _SEQUENCE_NUMBER, so a _SEQUENCE_NUMBER column of
+  // 'rowType' is a column of the scan but not of the table, and reads the
+  // sequence numbers that primary-key files store.
   static core::PlanNodePtr scanPlan(
       int64_t schemaId,
       const RowTypePtr& rowType,
       const std::vector<PaimonFieldId>& fieldIds) {
     connector::ColumnHandleMap assignments;
+    std::vector<std::string> tableNames;
+    std::vector<TypePtr> tableTypes;
+    std::vector<PaimonFieldId> tableFieldIds;
     for (column_index_t i = 0; i < rowType->size(); ++i) {
       const auto& name = rowType->nameOf(i);
       assignments[name] = std::make_shared<PaimonColumnHandle>(
@@ -973,13 +980,19 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
           fieldIds[i].id,
           connector::FileColumnHandle::ColumnType::kRegular,
           rowType->childAt(i));
+      if (name == PaimonSpecialFields::kSequenceNumberColumn) {
+        continue;
+      }
+      tableNames.push_back(name);
+      tableTypes.push_back(rowType->childAt(i));
+      tableFieldIds.push_back(fieldIds[i]);
     }
     const auto tableHandle = std::make_shared<PaimonTableHandle>(
         kPaimonConnectorId,
         "paimon_table",
         schemaId,
-        rowType,
-        fieldIds,
+        ROW(std::move(tableNames), std::move(tableTypes)),
+        std::move(tableFieldIds),
         PaimonTableType::kAppendOnly,
         /*partitionNames=*/std::vector<std::string>{},
         /*options=*/std::unordered_map<std::string, std::string>{},

@@ -113,6 +113,80 @@ TEST_F(PaimonTableHandleTest, tableDefinition) {
   EXPECT_EQ(empty.dataColumns(), emptyType);
 }
 
+// The data columns are the table columns, then the rowkind and
+// _SEQUENCE_NUMBER columns that only filters read. A system filter column that
+// is a data column already fails: its handle is listed twice, or the table has
+// a column of its reserved name.
+TEST_F(PaimonTableHandleTest, systemFilterColumns) {
+  const auto sequenceNumber = std::make_shared<PaimonColumnHandle>(
+      std::string(PaimonSpecialFields::kSequenceNumberColumn),
+      PaimonSpecialFields::kSequenceNumberFieldId,
+      connector::FileColumnHandle::ColumnType::kRegular,
+      BIGINT());
+  const auto id = std::make_shared<PaimonColumnHandle>(
+      "id", 7, connector::FileColumnHandle::ColumnType::kRegular, BIGINT());
+  const auto rowKind = std::make_shared<PaimonColumnHandle>(
+      std::string(PaimonSpecialFields::kRowKindColumn),
+      PaimonSpecialFields::kRowKindFieldId,
+      connector::FileColumnHandle::ColumnType::kRegular,
+      VARCHAR());
+  const PaimonTableHandle handle(
+      "test-paimon",
+      "orders",
+      0,
+      rowType(),
+      columnFieldIds({7, 8, 20}),
+      PaimonTableType::kAppendOnly,
+      {"p"},
+      {},
+      {},
+      nullptr,
+      {sequenceNumber, id, rowKind});
+  EXPECT_EQ(*handle.rowType(), *rowType());
+  EXPECT_EQ(
+      *handle.dataColumns(),
+      *ROW({
+          {"id", BIGINT()},
+          {"p", VARCHAR()},
+          {"value", BIGINT()},
+          {"_SEQUENCE_NUMBER", BIGINT()},
+          {"rowkind", VARCHAR()},
+      }));
+
+  VELOX_ASSERT_USER_THROW(
+      PaimonTableHandle(
+          "test-paimon",
+          "orders",
+          0,
+          rowType(),
+          columnFieldIds({7, 8, 20}),
+          PaimonTableType::kAppendOnly,
+          {"p"},
+          {},
+          {},
+          nullptr,
+          {rowKind, rowKind}),
+      "Duplicate Paimon system column: rowkind");
+  VELOX_ASSERT_USER_THROW(
+      PaimonTableHandle(
+          "test-paimon",
+          "orders",
+          0,
+          ROW({
+              {"id", BIGINT()},
+              {"p", VARCHAR()},
+              {"_SEQUENCE_NUMBER", BIGINT()},
+          }),
+          columnFieldIds({7, 8, 20}),
+          PaimonTableType::kAppendOnly,
+          {"p"},
+          {},
+          {},
+          nullptr,
+          {sequenceNumber}),
+      "Duplicate Paimon system column: _SEQUENCE_NUMBER");
+}
+
 TEST_F(PaimonTableHandleTest, roundTrip) {
   common::SubfieldFilters filters;
   filters.emplace(
@@ -1395,24 +1469,23 @@ TEST_F(PaimonTableHandleTest, serializeNullSubfieldFilter) {
       handle.serialize(), "Null filter for subfield 'r.a' in table 'orders'");
 }
 
-TEST_F(PaimonTableHandleTest, serializeNullFilterColumnHandle) {
+TEST_F(PaimonTableHandleTest, nullFilterColumnHandle) {
   const auto column = std::make_shared<PaimonColumnHandle>(
       "id", 7, connector::FileColumnHandle::ColumnType::kRegular, BIGINT());
-  const PaimonTableHandle handle(
-      "test-paimon",
-      "orders",
-      0,
-      rowType(),
-      columnFieldIds({7, 8, 20}),
-      PaimonTableType::kAppendOnly,
-      {"p"},
-      {},
-      {},
-      nullptr,
-      {column, nullptr});
   VELOX_ASSERT_USER_THROW(
-      handle.serialize(),
-      "Null filter column handle at index 1 in table 'orders'");
+      PaimonTableHandle(
+          "test-paimon",
+          "orders",
+          0,
+          rowType(),
+          columnFieldIds({7, 8, 20}),
+          PaimonTableType::kAppendOnly,
+          {"p"},
+          {},
+          {},
+          nullptr,
+          {column, nullptr}),
+      "Null filter column handle at index 1");
 }
 
 TEST_F(PaimonTableHandleTest, localCallbackIsNotWireState) {

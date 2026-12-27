@@ -3,24 +3,28 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "name",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 1
     }
   }, {
     "name" : "score",
     "type" : "double",
+    "paimonType" : "DOUBLE",
     "fieldId" : {
       "id" : 2
     }
   }, {
     "name" : "count",
     "type" : "int",
+    "paimonType" : "INT",
     "fieldId" : {
       "id" : 3
     }

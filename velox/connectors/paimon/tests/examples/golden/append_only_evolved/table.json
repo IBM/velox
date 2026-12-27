@@ -3,30 +3,35 @@
   "columns" : [ {
     "name" : "rank",
     "type" : "bigint",
+    "paimonType" : "BIGINT",
     "fieldId" : {
       "id" : 5
     }
   }, {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "label",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 1
     }
   }, {
     "name" : "score",
     "type" : "double",
+    "paimonType" : "DOUBLE",
     "fieldId" : {
       "id" : 3
     }
   }, {
     "name" : "tag",
     "type" : "int",
+    "paimonType" : "INT",
     "fieldId" : {
       "id" : 4
     }
@@ -43,24 +48,28 @@
     "columns" : [ {
       "name" : "id",
       "type" : "int",
+      "paimonType" : "INT",
       "fieldId" : {
         "id" : 0
       }
     }, {
       "name" : "name",
       "type" : "string",
+      "paimonType" : "STRING",
       "fieldId" : {
         "id" : 1
       }
     }, {
       "name" : "tag",
       "type" : "string",
+      "paimonType" : "STRING",
       "fieldId" : {
         "id" : 2
       }
     }, {
       "name" : "score",
       "type" : "float",
+      "paimonType" : "FLOAT",
       "fieldId" : {
         "id" : 3
       }
@@ -70,30 +79,35 @@
     "columns" : [ {
       "name" : "rank",
       "type" : "bigint",
+      "paimonType" : "BIGINT",
       "fieldId" : {
         "id" : 5
       }
     }, {
       "name" : "id",
       "type" : "bigint",
+      "paimonType" : "BIGINT",
       "fieldId" : {
         "id" : 0
       }
     }, {
       "name" : "label",
       "type" : "string",
+      "paimonType" : "STRING",
       "fieldId" : {
         "id" : 1
       }
     }, {
       "name" : "score",
       "type" : "double",
+      "paimonType" : "DOUBLE",
       "fieldId" : {
         "id" : 3
       }
     }, {
       "name" : "tag",
       "type" : "int",
+      "paimonType" : "INT",
       "fieldId" : {
         "id" : 4
       }

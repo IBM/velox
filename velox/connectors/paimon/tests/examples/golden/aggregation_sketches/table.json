@@ -3,18 +3,21 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "theta",
     "type" : "binary",
+    "paimonType" : "BYTES",
     "fieldId" : {
       "id" : 1
     }
   }, {
     "name" : "hll",
     "type" : "binary",
+    "paimonType" : "BYTES",
     "fieldId" : {
       "id" : 2
     }

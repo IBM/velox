@@ -29,12 +29,15 @@ namespace facebook::velox::connector::paimon {
 /// as PaimonMergeSplitReader does, and buffers the rows of a key. As in Paimon
 /// Java, a key with one row returns the row unmerged. A key with more rows
 /// passes to the merge function the rows the lookup rule keeps when compaction
-/// looks up keys, as Paimon Java's LookupMergeFunction does. A key whose single
-/// or merged row is a DELETE or UPDATE_BEFORE is dropped, as Paimon Java's
-/// DropDeleteReader does, and rows deleted by a deletion vector take no part.
-/// The merged rows then take the filters, sampling and partition values of the
-/// scan. Paimon Java pushes only key filters below its merge, so filtering
-/// merged rows returns the same result.
+/// looks up keys, as Paimon Java's LookupMergeFunction does, and its merged row
+/// takes the sequence number of the last of them that the merge function does
+/// not skip, or 0 if it skips them all. A key whose single or merged row is a
+/// DELETE or UPDATE_BEFORE is dropped, as Paimon Java's DropDeleteReader does,
+/// unless the scan reads rowkind or _SEQUENCE_NUMBER, as Paimon Java's
+/// audit_log table keeps such rows. Rows deleted by a deletion vector take no
+/// part. The merged rows then take the filters, sampling and partition values
+/// of the scan. Paimon Java pushes only key filters below its merge, so
+/// filtering merged rows returns the same result.
 class PaimonFieldMergeSplitReader : public PaimonSplitReader {
  public:
   PaimonFieldMergeSplitReader(
@@ -103,6 +106,9 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   const PaimonMergeLayout layout_;
   // Merges every column of 'layout_' but _SEQUENCE_NUMBER and _VALUE_KIND.
   const std::unique_ptr<PaimonMergeFunction> mergeFunction_;
+  // Whether the scan reads rowkind, which the merged rows take from
+  // _VALUE_KIND.
+  const bool readsRowKinds_;
 
   // Null until the first next().
   std::unique_ptr<TreeOfLosers<PaimonMergeStream>> merge_;

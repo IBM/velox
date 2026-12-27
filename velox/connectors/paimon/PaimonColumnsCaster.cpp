@@ -17,6 +17,8 @@
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/connectors/paimon/PaimonCast.h"
+#include "velox/connectors/paimon/PaimonSpecialFields.h"
+#include "velox/connectors/paimon/PaimonSplitReader.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -116,8 +118,13 @@ RowVectorPtr PaimonColumnsCaster::cast(
       input.children().begin(), input.children().begin() + outputType_->size());
   std::vector<uint64_t> passed(bits::nwords(numRows), ~0ULL);
   for (const auto& column : columns_) {
-    auto values = PaimonCast::cast(
-        input.childAt(column.outputChannel), column.column.tableType, pool);
+    auto values = column.column.name == PaimonSpecialFields::kRowKindColumn
+        ? PaimonFileReader::rowKindStrings(
+              *input.childAt(column.outputChannel), numRows, pool)
+        : PaimonCast::cast(
+              input.childAt(column.outputChannel),
+              column.column.tableType,
+              pool);
     column.spec->applyFilter(*values, numRows, passed.data());
     if (column.outputChannel < children.size()) {
       children[column.outputChannel] = std::move(values);

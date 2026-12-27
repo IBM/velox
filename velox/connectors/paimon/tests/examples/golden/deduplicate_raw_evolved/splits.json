@@ -5,7 +5,7 @@
   "tableType" : "PRIMARY_KEY",
   "rawConvertible" : true,
   "dataFiles" : [ {
-    "filePath" : "data/data-cd2b89e6-459e-41c3-8b16-a5d57b8b685f-0.orc",
+    "filePath" : "data/data-58d64081-660c-4690-ae85-1db863d1645e-0.orc",
     "fileFormat" : "orc",
     "fileSize" : 746,
     "rowCount" : 2,
@@ -14,7 +14,7 @@
     "maxSequenceNumber" : 2,
     "schemaId" : 0,
     "deleteRowCount" : 0,
-    "creationTimeMs" : 1795810442772,
+    "creationTimeMs" : 1795841979637,
     "fileType" : "DATA",
     "sourceType" : "COMPACT"
   } ],

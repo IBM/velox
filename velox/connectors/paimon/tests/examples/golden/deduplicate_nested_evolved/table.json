@@ -3,12 +3,14 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "s",
     "type" : "struct<x:int,y:int,z2:string>",
+    "paimonType" : "ROW<`x` INT, `y` INT, `z2` STRING>",
     "fieldId" : {
       "id" : 1,
       "children" : [ {
@@ -22,6 +24,7 @@
   }, {
     "name" : "t",
     "type" : "struct<k2:int>",
+    "paimonType" : "ROW<`k2` INT>",
     "fieldId" : {
       "id" : 4,
       "children" : [ {
@@ -42,12 +45,14 @@
     "columns" : [ {
       "name" : "id",
       "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
       "fieldId" : {
         "id" : 0
       }
     }, {
       "name" : "s",
       "type" : "struct<x:int,z:string>",
+      "paimonType" : "ROW<`x` INT, `z` STRING>",
       "fieldId" : {
         "id" : 1,
         "children" : [ {
@@ -59,6 +64,7 @@
     }, {
       "name" : "t",
       "type" : "struct<k:int>",
+      "paimonType" : "ROW<`k` INT>",
       "fieldId" : {
         "id" : 4,
         "children" : [ {
@@ -71,12 +77,14 @@
     "columns" : [ {
       "name" : "id",
       "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
       "fieldId" : {
         "id" : 0
       }
     }, {
       "name" : "s",
       "type" : "struct<x:int,y:int,z2:string>",
+      "paimonType" : "ROW<`x` INT, `y` INT, `z2` STRING>",
       "fieldId" : {
         "id" : 1,
         "children" : [ {
@@ -90,6 +98,7 @@
     }, {
       "name" : "t",
       "type" : "struct<k2:int>",
+      "paimonType" : "ROW<`k2` INT>",
       "fieldId" : {
         "id" : 4,
         "children" : [ {

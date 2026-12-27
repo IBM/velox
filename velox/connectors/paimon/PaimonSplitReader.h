@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <functional>
+
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonDeletionVectorReader.h"
@@ -28,18 +30,23 @@ class PaimonColumnsCaster;
 /// Reads a Paimon data file. Binds the columns of the file to the columns of
 /// the table by their field IDs, and reads as null the rows that Paimon Java
 /// reads as null in it: rows that lack every field the scan reads from them.
-/// Every Paimon data file opens through prepareSplit(): PaimonSplitReader
-/// reads the files of a split one by one, and each merge stream reads one.
-/// Both return the columns of a file of another schema in the types of the
-/// table. prepareFileColumns() plans the casts of the columns whose types
-/// changed, and the reads cast them.
+/// Every Paimon data file opens through prepareFile(). A merge reads every
+/// file of a split together, each with its own reader, and prepareSplit()
+/// opens the file of each. PaimonSplitReader reads the files of a split one
+/// after another with one reader. It opens each file when the previous one
+/// ends, and sets up the row kinds of the file once it is open. Both return
+/// the columns of a file of another schema in the types of the table.
+/// prepareFileColumns() plans the casts of the columns whose types changed,
+/// and the reads cast them.
 class PaimonFileReader : public connector::FileSplitReader {
  public:
-  /// @param fieldIds Field IDs of the data columns of 'tableHandle', one per
-  ///        column.
+  /// @param fileColumns Columns to read from the file, which the reader binds
+  ///        to the columns of the file by their field IDs.
+  /// @param fieldIds Field IDs of 'fileColumns', one per column.
   PaimonFileReader(
       const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
       const connector::FileTableHandlePtr& tableHandle,
+      RowTypePtr fileColumns,
       std::vector<PaimonFieldId> fieldIds,
       const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
           partitionKeys,
@@ -58,8 +65,9 @@ class PaimonFileReader : public connector::FileSplitReader {
   /// Prepares the read of 'dataFile' of 'table' in the types of the table.
   /// Checks that readers can read the columns of the scan from the file, gives
   /// the readers the types in which they read its columns, and plans the casts
-  /// of the columns whose types readers do not convert. Call it before
-  /// prepareSplit() for every file.
+  /// of the columns whose types readers do not convert. Also plans the cast of
+  /// rowkind, which a primary-key file stores as its TINYINT _VALUE_KIND
+  /// column. Call it before the file opens.
   void prepareFileColumns(
       const PaimonTableHandle& table,
       const PaimonDataFile& dataFile);
@@ -76,6 +84,14 @@ class PaimonFileReader : public connector::FileSplitReader {
   /// columns whose types changed to the types of the table.
   uint64_t next(uint64_t size, VectorPtr& output) override;
 
+  /// Returns the kinds of the first 'numRows' rows of 'valueKinds', values of
+  /// the _VALUE_KIND column of primary-key files, as the strings that the
+  /// rowkind column of Paimon Java's audit_log table returns.
+  static VectorPtr rowKindStrings(
+      const BaseVector& valueKinds,
+      vector_size_t numRows,
+      memory::MemoryPool* pool);
+
  protected:
   // Paimon TIMESTAMP values have no time zone, in partition values as in data
   // files, so partition values are never shifted by the session time zone.
@@ -83,9 +99,21 @@ class PaimonFileReader : public connector::FileSplitReader {
     return false;
   }
 
-  // Binds the columns of the file to the columns of the table by their field
-  // IDs.
+  // Binds the columns of the file to 'fileColumns_' by their field IDs.
   void configureBaseReaderOptions() override;
+
+  // Opens the file of the split and its row reader, which reads the columns of
+  // the scan, the cast ones in the types that prepareFileColumns() planned.
+  // Reads as null the rows that Paimon Java reads as null in the file. Calls
+  // 'afterOpen', if set, once the file is open and the ScanSpec is adapted to
+  // it, before the filters test the file. Opens no row reader and returns
+  // false if the file is missing and ignored, has no rows, or its statistics
+  // rule out every row.
+  bool prepareFile(
+      std::shared_ptr<common::MetadataFilter> metadataFilter,
+      dwio::common::RuntimeStats& runtimeStats,
+      const folly::F14FastMap<std::string, std::string>& fileReadOps,
+      const std::function<void()>& afterOpen);
 
   // Clears the constants of the row fields that the previous file read as null.
   // FileSplitReader sets and resets only the constants of top-level columns,
@@ -101,8 +129,15 @@ class PaimonFileReader : public connector::FileSplitReader {
       VectorPtr& output,
       const dwio::common::Mutation* mutation);
 
+  // Columns to read from the file.
+  const RowTypePtr fileColumns_;
+
+  // Field IDs of 'fileColumns_', one tree per column, by which the reader binds
+  // them to the columns of the file.
+  const std::vector<PaimonFieldId> fieldIds_;
+
   // Casts the columns of the current file that read in other types, or null if
-  // there are none. prepareSplit() reads them in those types.
+  // there are none. The row reader reads them in those types.
   std::unique_ptr<PaimonColumnsCaster> columnsCaster_;
 
   // Batch of type columnsCaster_->inputType() that the row reader reads the
@@ -110,14 +145,12 @@ class PaimonFileReader : public connector::FileSplitReader {
   VectorPtr castInput_;
 
  private:
-  const std::vector<PaimonFieldId> fieldIds_;
-
   // Specs of the row fields that the current file reads as null.
   std::vector<common::ScanSpec*> nullRowFieldSpecs_;
 };
 
 /// Sequential multi-file reader for rawConvertible Paimon splits. Opens one
-/// file at a time with PaimonFileReader::prepareSplit() and reads it with
+/// file at a time with PaimonFileReader::prepareFile() and reads it with
 /// FileSplitReader, advancing past exhausted, empty or skipped files. The same
 /// ScanSpec is reused across files. A file's deletion vector is loaded when the
 /// file is opened and applied in next() via Mutation.deletedRows, the same
@@ -192,6 +225,13 @@ class PaimonSplitReader : public PaimonFileReader {
       const RowTypePtr& valueColumns,
       uint64_t batchSize);
 
+  // Returns whether the scan reads rowkind or _SEQUENCE_NUMBER, the columns of
+  // Paimon Java's audit_log table, which keeps the DELETE and UPDATE_BEFORE
+  // rows that merges pick and that keys with a single row have.
+  bool keepDeletes() const {
+    return keepDeletes_;
+  }
+
   // Table whose columns the reader binds to the columns of each data file by
   // field ID.
   const std::shared_ptr<const PaimonTableHandle> paimonTableHandle_;
@@ -200,6 +240,11 @@ class PaimonSplitReader : public PaimonFileReader {
   // Reuses the current reader or lazily prepares the next non-empty file.
   // Returns false when no files remain.
   bool ensureFileSplitReader();
+
+  // Opens the current file and its row reader, with the columns that schema
+  // changes changed and the row kinds of the file. Returns false if the file
+  // is empty or the filters skip it.
+  bool prepareCurrentFile();
 
   // Creates the deletion-vector reader of the current file if the file has a
   // deletion vector and no row selection.
@@ -215,7 +260,14 @@ class PaimonSplitReader : public PaimonFileReader {
   // ensureFileSplitReader() opens the next file.
   void finishFileSplitReader();
 
+  // Whether the table has a primary key, so that its files store the kind of
+  // each row in their _VALUE_KIND column. Append-only files store no kind.
+  const bool isPrimaryKey_;
+
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;
+
+  // Value of keepDeletes().
+  const bool keepDeletes_;
 
   // FileConnectorSplits built from paimonSplit_->dataFiles(), one per file.
   // Used to switch the base reader between files during iteration.

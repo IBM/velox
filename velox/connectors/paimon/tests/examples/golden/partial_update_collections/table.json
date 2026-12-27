@@ -3,18 +3,21 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "g",
     "type" : "bigint",
+    "paimonType" : "BIGINT",
     "fieldId" : {
       "id" : 1
     }
   }, {
     "name" : "items",
     "type" : "array<struct<k:int,v:string>>",
+    "paimonType" : "ARRAY<ROW<`k` INT, `v` STRING>>",
     "fieldId" : {
       "id" : 2,
       "children" : [ {
@@ -29,6 +32,7 @@
   }, {
     "name" : "swapped",
     "type" : "array<struct<k:int,v:string>>",
+    "paimonType" : "ARRAY<ROW<`k` INT, `v` STRING>>",
     "fieldId" : {
       "id" : 5,
       "children" : [ {
@@ -43,6 +47,7 @@
   }, {
     "name" : "attrs",
     "type" : "map<string,int>",
+    "paimonType" : "MAP<STRING, INT>",
     "fieldId" : {
       "id" : 8,
       "children" : [ {
@@ -54,6 +59,7 @@
   }, {
     "name" : "e",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 9
     }

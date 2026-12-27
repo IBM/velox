@@ -16,11 +16,14 @@
 #include "velox/connectors/paimon/PaimonDataSource.h"
 
 #include "velox/common/Casts.h"
+#include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonFieldMergeSplitReader.h"
 #include "velox/connectors/paimon/PaimonMergeSplitReader.h"
+#include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/connectors/paimon/PaimonSplitReader.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -55,6 +58,83 @@ bool needsMerge(const PaimonConnectorSplit& split) {
   return missingDeleteRowCount;
 }
 
+// A column of Paimon Java's audit_log table that data files do not have as it
+// is.
+struct SystemColumn {
+  std::string_view name;
+  int32_t fieldId;
+  TypePtr type;
+};
+
+// Returns whether 'tableHandle' has the table option 'row-tracking.enabled'.
+bool rowTrackingEnabled(const PaimonTableHandle& tableHandle) {
+  const auto& options = tableHandle.options();
+  const auto it = options.find(PaimonTableOptions::kRowTrackingEnabled);
+  return it != options.end() &&
+      PaimonTableOptions::parseBoolean(it->first, it->second);
+}
+
+// Checks 'handle', a column of a scan of 'tableHandle'. The rowkind and
+// _SEQUENCE_NUMBER columns, which readers find by name, must have the names,
+// field IDs and types of those of Paimon Java's audit_log table. Paimon Java
+// gives append-only tables _SEQUENCE_NUMBER only with row tracking, and fills
+// it from file metadata for the rows whose files lack it. Without row
+// tracking, the column reads what files store under its field ID.
+void checkSystemColumn(
+    const connector::FileColumnHandle& handle,
+    const PaimonTableHandle& tableHandle) {
+  static const std::vector<SystemColumn> systemColumns{
+      {.name = PaimonSpecialFields::kRowKindColumn,
+       .fieldId = PaimonSpecialFields::kRowKindFieldId,
+       .type = VARCHAR()},
+      {.name = PaimonSpecialFields::kSequenceNumberColumn,
+       .fieldId = PaimonSpecialFields::kSequenceNumberFieldId,
+       .type = BIGINT()},
+  };
+
+  // TODO: Require a PaimonColumnHandle here once every caller passes one. Some
+  // callers still pass the column handles of another connector, which have no
+  // Paimon field ID, so the cast can return null.
+  const auto* paimonHandle = dynamic_cast<const PaimonColumnHandle*>(&handle);
+  const auto fieldId = paimonHandle == nullptr
+      ? std::nullopt
+      : std::optional<int32_t>(paimonHandle->fieldId());
+  for (const auto& column : systemColumns) {
+    if (handle.name() != column.name && fieldId != column.fieldId) {
+      continue;
+    }
+    VELOX_USER_CHECK_EQ(
+        handle.name(),
+        column.name,
+        "Paimon column with the field ID of {} must have its name",
+        column.name);
+    VELOX_USER_CHECK_EQ(
+        fieldId.value_or(-1),
+        column.fieldId,
+        "Paimon {} column must have the field ID that Paimon Java gives it",
+        column.name);
+    VELOX_USER_CHECK_EQ(
+        handle.columnType(),
+        connector::FileColumnHandle::ColumnType::kRegular,
+        "Paimon {} column must be a regular column",
+        column.name);
+    VELOX_USER_CHECK(
+        handle.dataType()->equivalent(*column.type),
+        "Paimon {} column must be {}: {}",
+        column.name,
+        column.type->toString(),
+        handle.dataType()->toString());
+    if (column.name == PaimonSpecialFields::kSequenceNumberColumn &&
+        tableHandle.tableType() == PaimonTableType::kAppendOnly &&
+        rowTrackingEnabled(tableHandle)) {
+      VELOX_NYI(
+          "Paimon reader does not support _SEQUENCE_NUMBER of row-tracking "
+          "tables: {}",
+          tableHandle.name());
+    }
+  }
+}
+
 } // namespace
 
 PaimonDataSource::PaimonDataSource(
@@ -73,7 +153,21 @@ PaimonDataSource::PaimonDataSource(
           ioExecutor,
           connectorQueryCtx,
           paimonConfig),
-      paimonTableHandle_(tableHandle) {}
+      paimonTableHandle_(tableHandle) {
+  // Readers find rowkind and _SEQUENCE_NUMBER by name and handle them
+  // specially, so a handle of either with a wrong name, field ID, type or
+  // column kind must fail here, before any split is read. Both loops are
+  // needed: 'assignments' has only the output columns, so a column that only
+  // filters read is only in filterColumnHandles().
+  for (const auto& [_, handle] : assignments) {
+    checkSystemColumn(
+        *checkedPointerCast<const connector::FileColumnHandle>(handle),
+        *paimonTableHandle_);
+  }
+  for (const auto& handle : paimonTableHandle_->filterColumnHandles()) {
+    checkSystemColumn(*handle, *paimonTableHandle_);
+  }
+}
 
 void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   auto paimonSplit = checkedPointerCast<PaimonConnectorSplit>(split);

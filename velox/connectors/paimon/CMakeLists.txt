@@ -280,6 +280,7 @@ velox_link_libraries(
   velox_paimon_merge_function
   velox_paimon_split
   velox_paimon_table_handle
+  velox_paimon_table_options
   velox_paimon_column_handle
   velox_paimon_partition_computer
   velox_file_connector

@@ -3,18 +3,21 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "ts",
     "type" : "bigint",
+    "paimonType" : "BIGINT",
     "fieldId" : {
       "id" : 1
     }
   }, {
     "name" : "name",
     "type" : "string",
+    "paimonType" : "STRING",
     "fieldId" : {
       "id" : 2
     }

@@ -554,6 +554,74 @@ class PaimonConnectorTest : public exec::test::HiveConnectorTestBase {
         /*primaryKeys=*/{"id"});
   }
 
+  // Returns the handle of the rowkind or _SEQUENCE_NUMBER column, as a scan of
+  // Paimon Java's audit_log table reads them.
+  static std::shared_ptr<PaimonColumnHandle> makeSystemColumnHandle(
+      std::string_view name) {
+    if (name == PaimonSpecialFields::kRowKindColumn) {
+      return std::make_shared<PaimonColumnHandle>(
+          std::string(name),
+          PaimonSpecialFields::kRowKindFieldId,
+          connector::FileColumnHandle::ColumnType::kRegular,
+          VARCHAR());
+    }
+    VELOX_CHECK_EQ(name, PaimonSpecialFields::kSequenceNumberColumn);
+    return std::make_shared<PaimonColumnHandle>(
+        std::string(name),
+        PaimonSpecialFields::kSequenceNumberFieldId,
+        connector::FileColumnHandle::ColumnType::kRegular,
+        BIGINT());
+  }
+
+  // Builds a scan of the columns 'outputType' of a table of the columns
+  // 'rowType', keyed by 'id' if it is a primary-key table, in which rowkind and
+  // _SEQUENCE_NUMBER read as Paimon Java's audit_log table returns them.
+  // 'filterColumns' are those of the two that only filters read.
+  core::PlanNodePtr makeAuditLogScanPlan(
+      const RowTypePtr& outputType,
+      const RowTypePtr& rowType,
+      PaimonTableType tableType,
+      std::unordered_map<std::string, std::string> options,
+      common::SubfieldFilters subfieldFilters,
+      const core::TypedExprPtr& remainingFilter,
+      const std::vector<std::string_view>& filterColumns) {
+    std::vector<connector::FileColumnHandlePtr> filterColumnHandles;
+    filterColumnHandles.reserve(filterColumns.size());
+    for (const auto name : filterColumns) {
+      filterColumnHandles.emplace_back(makeSystemColumnHandle(name));
+    }
+    std::vector<std::string> primaryKeys;
+    if (tableType == PaimonTableType::kPrimaryKey) {
+      primaryKeys.emplace_back("id");
+    }
+    const auto tableColumns = makePaimonColumnHandles(rowType);
+    connector::ColumnHandleMap assignments;
+    for (const auto& name : outputType->names()) {
+      if (name == PaimonSpecialFields::kRowKindColumn ||
+          name == PaimonSpecialFields::kSequenceNumberColumn) {
+        assignments[name] = makeSystemColumnHandle(name);
+      } else {
+        assignments[name] = tableColumns.at(name);
+      }
+    }
+    return exec::test::PlanBuilder()
+        .startTableScan()
+        .connectorId(kPaimonConnectorId)
+        .outputType(outputType)
+        .tableHandle(makePaimonTableHandle(
+            rowType,
+            std::move(subfieldFilters),
+            remainingFilter,
+            /*partitionNames=*/{},
+            std::move(filterColumnHandles),
+            std::move(options),
+            tableType,
+            std::move(primaryKeys)))
+        .assignments(assignments)
+        .endTableScan()
+        .planNode();
+  }
+
   /// Creates a PaimonConnectorSplit of the files at 'filePaths', all in
   /// 'format'.
   std::shared_ptr<PaimonConnectorSplit> makePaimonSplit(
@@ -2519,6 +2587,46 @@ TEST_F(PaimonConnectorTest, rejectsWrongFormatAndMissingFiles) {
   EXPECT_THROW(
       exec::test::AssertQueryBuilder(plan).split(missing).copyResults(pool()),
       std::exception);
+}
+
+// With 'ignore_missing_files', a missing file reads as no rows, in raw reads
+// and in merges.
+TEST_F(PaimonConnectorTest, ignoresMissingFiles) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto input = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  const std::string missingPath{"/missing-paimon-file"};
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(2);
+    writeFile(files[0]->getPath(), input, format);
+    exec::test::AssertQueryBuilder(makePaimonScanPlan(rowType))
+        .connectorSessionProperty(
+            kPaimonConnectorId,
+            connector::FileConfig::kIgnoreMissingFilesSession,
+            "true")
+        .split(makePaimonSplit(
+            {missingPath, files[0]->getPath()},
+            PaimonTableType::kAppendOnly,
+            format))
+        .assertResults(input);
+
+    const auto dataFile =
+        writePrimaryKeyFile(files[1]->getPath(), input, {1, 2}, format);
+    auto missingFile = dataFile;
+    missingFile.path = missingPath;
+    exec::test::AssertQueryBuilder(makePrimaryKeyScanPlan(rowType, rowType))
+        .connectorSessionProperty(
+            kPaimonConnectorId,
+            connector::FileConfig::kIgnoreMissingFilesSession,
+            "true")
+        .split(makePaimonSplit(
+            {missingFile, dataFile},
+            PaimonTableType::kPrimaryKey,
+            /*rawConvertible=*/false))
+        .assertResults(input);
+  }
 }
 
 TEST_F(PaimonConnectorTest, ordinaryColumnsIgnoreFeatureOptions) {
@@ -5137,6 +5245,641 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadIgnoreDelete) {
               {makeFlatVector<int64_t>(testData.expectedValues)})});
     }
   }
+}
+
+// Reading rowkind or _SEQUENCE_NUMBER reads the rows of Paimon Java's audit_log
+// table: merges keep the DELETE and UPDATE_BEFORE rows they pick, and each row
+// returns the kind and sequence number that its file has for it. Filters on the
+// two columns test those values, also when the scan does not return them.
+TEST_F(PaimonConnectorTest, primaryKeyRowKinds) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto older = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeFlatVector<int64_t>({10, 20, 30, 40})});
+  // Key 5 has only a DELETE row.
+  const auto newer = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({2, 3, 4, 5}),
+       makeFlatVector<int64_t>({200, 31, 41, 50})});
+  const auto auditLogType =
+      ROW({"rowkind", "_SEQUENCE_NUMBER", "id", "value"},
+          {VARCHAR(), BIGINT(), BIGINT(), BIGINT()});
+  const auto merged = makeRowVector(
+      auditLogType->names(),
+      {makeFlatVector<std::string>({"+I", "+U", "-D", "-U", "-D"}),
+       makeFlatVector<int64_t>({1, 5, 6, 7, 8}),
+       makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+       makeFlatVector<int64_t>({10, 200, 31, 41, 50})});
+  // Returns rows 'rows' of 'merged' in the columns 'outputType'.
+  const auto mergedRows = [&](const RowTypePtr& outputType,
+                              const std::vector<vector_size_t>& rows) {
+    std::vector<VectorPtr> columns;
+    for (const auto& name : outputType->names()) {
+      columns.emplace_back(wrapInDictionary(
+          makeIndices(rows),
+          static_cast<vector_size_t>(rows.size()),
+          merged->childAt(name)));
+    }
+    return makeRowVector(outputType->names(), columns);
+  };
+  const auto rowKindType = ROW({"rowkind", "id"}, {VARCHAR(), BIGINT()});
+  const auto sequenceNumberType = ROW({"_SEQUENCE_NUMBER", "id"}, BIGINT());
+  struct TestParam {
+    std::string name;
+    RowTypePtr outputType;
+    // Column of a filter, if 'filter' is set.
+    std::string filterColumn;
+    common::FilterPtr filter;
+    std::string remainingFilter;
+    // System columns that only filters read.
+    std::vector<std::string_view> filterColumns;
+    std::vector<vector_size_t> expectedRows;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"all columns", auditLogType, "", nullptr, "", {}, {0, 1, 2, 3, 4}},
+      {"rowkind", rowKindType, "", nullptr, "", {}, {0, 1, 2, 3, 4}},
+      {"_SEQUENCE_NUMBER",
+       sequenceNumberType,
+       "",
+       nullptr,
+       "",
+       {},
+       {0, 1, 2, 3, 4}},
+      {"table columns", rowType, "", nullptr, "", {}, {0, 1}},
+      {"rowkind filter",
+       rowKindType,
+       "rowkind",
+       std::make_shared<common::BytesValues>(
+           std::vector<std::string>{"-D", "-U"}, false),
+       "",
+       {},
+       {2, 3, 4}},
+      {"rowkind filter only",
+       ROW("id", BIGINT()),
+       "rowkind",
+       std::make_shared<common::BytesValues>(
+           std::vector<std::string>{"+U"}, false),
+       "",
+       {PaimonSpecialFields::kRowKindColumn},
+       {1}},
+      {"_SEQUENCE_NUMBER filter",
+       sequenceNumberType,
+       "_SEQUENCE_NUMBER",
+       std::make_shared<common::BigintRange>(6, 7, false),
+       "",
+       {},
+       {2, 3}},
+      {"_SEQUENCE_NUMBER filter only",
+       ROW("id", BIGINT()),
+       "_SEQUENCE_NUMBER",
+       std::make_shared<common::BigintRange>(1, 5, false),
+       "",
+       {PaimonSpecialFields::kSequenceNumberColumn},
+       {0, 1}},
+      {"remaining filter on rowkind",
+       ROW("id", BIGINT()),
+       "",
+       nullptr,
+       "substr(rowkind, 1, 1) = '-'",
+       {PaimonSpecialFields::kRowKindColumn},
+       {2, 3, 4}},
+  };
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(2);
+    const std::vector<PaimonDataFile> dataFiles{
+        writePrimaryKeyFile(files[0]->getPath(), older, {1, 2, 3, 4}, format),
+        writePrimaryKeyFile(
+            files[1]->getPath(),
+            newer,
+            {5, 6, 7, 8},
+            format,
+            {PaimonRowKind::kUpdateAfter,
+             PaimonRowKind::kDelete,
+             PaimonRowKind::kUpdateBefore,
+             PaimonRowKind::kDelete})};
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, format {}",
+              testData.debugString(),
+              dwio::common::FileFormatName::toName(format)));
+      common::SubfieldFilters filters;
+      if (testData.filter != nullptr) {
+        filters.emplace(
+            common::Subfield(testData.filterColumn), testData.filter);
+      }
+      const auto plan = makeAuditLogScanPlan(
+          testData.outputType,
+          rowType,
+          PaimonTableType::kPrimaryKey,
+          {},
+          std::move(filters),
+          testData.remainingFilter.empty()
+              ? nullptr
+              : parseExpr(testData.remainingFilter, auditLogType),
+          testData.filterColumns);
+      exec::test::AssertQueryBuilder(plan)
+          .split(makePaimonSplit(
+              dataFiles,
+              PaimonTableType::kPrimaryKey,
+              /*rawConvertible=*/false))
+          .assertResults(
+              mergedRows(testData.outputType, testData.expectedRows));
+    }
+  }
+
+  // A raw split returns the kind and sequence number of each row of its file.
+  const auto rows = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  const auto expected = makeRowVector(
+      auditLogType->names(),
+      {makeFlatVector<std::string>({"+I", "+U"}),
+       makeFlatVector<int64_t>({3, 4}),
+       rows->childAt(0),
+       rows->childAt(1)});
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(1);
+    auto dataFile = writePrimaryKeyFile(
+        files[0]->getPath(),
+        rows,
+        {3, 4},
+        format,
+        {PaimonRowKind::kInsert, PaimonRowKind::kUpdateAfter});
+    dataFile.level = 1;
+    dataFile.deleteRowCount = 0;
+    const auto split =
+        makePaimonSplit({dataFile}, PaimonTableType::kPrimaryKey);
+    exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                       auditLogType,
+                                       rowType,
+                                       PaimonTableType::kPrimaryKey,
+                                       {},
+                                       {},
+                                       nullptr,
+                                       {}))
+        .split(split)
+        .assertResults(expected);
+    common::SubfieldFilters filters;
+    filters.emplace(
+        common::Subfield("rowkind"),
+        std::make_shared<common::BytesValues>(
+            std::vector<std::string>{"+U"}, false));
+    exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                       ROW("value", BIGINT()),
+                                       rowType,
+                                       PaimonTableType::kPrimaryKey,
+                                       {},
+                                       std::move(filters),
+                                       nullptr,
+                                       {PaimonSpecialFields::kRowKindColumn}))
+        .split(split)
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({20})}));
+
+    // A primary-key file must have the columns that rowkind and
+    // _SEQUENCE_NUMBER read.
+    const auto plainFiles = makeFilePaths(1);
+    writeFile(plainFiles[0]->getPath(), rows, format);
+    PaimonDataFile plainFile;
+    plainFile.path = plainFiles[0]->getPath();
+    plainFile.fileFormat = format;
+    plainFile.rowCount = rows->size();
+    plainFile.level = 1;
+    plainFile.deleteRowCount = 0;
+    const auto plainSplit =
+        makePaimonSplit({plainFile}, PaimonTableType::kPrimaryKey);
+    VELOX_ASSERT_USER_THROW(
+        exec::test::AssertQueryBuilder(
+            makeAuditLogScanPlan(
+                ROW({"rowkind", "id"}, {VARCHAR(), BIGINT()}),
+                rowType,
+                PaimonTableType::kPrimaryKey,
+                {},
+                {},
+                nullptr,
+                {}))
+            .split(plainSplit)
+            .copyResults(pool()),
+        fmt::format(
+            "Paimon primary-key file must have the _VALUE_KIND column: {}",
+            plainFile.path));
+    VELOX_ASSERT_USER_THROW(
+        exec::test::AssertQueryBuilder(
+            makeAuditLogScanPlan(
+                ROW({"_SEQUENCE_NUMBER", "id"}, BIGINT()),
+                rowType,
+                PaimonTableType::kPrimaryKey,
+                {},
+                {},
+                nullptr,
+                {}))
+            .split(plainSplit)
+            .copyResults(pool()),
+        fmt::format(
+            "Paimon primary-key file must have the _SEQUENCE_NUMBER column: {}",
+            plainFile.path));
+    // The _VALUE_KIND column that rowkind reads must not have nulls.
+    const auto nullKindFiles = makeFilePaths(1);
+    writeFile(
+        nullKindFiles[0]->getPath(),
+        makeRowVector(
+            {"_VALUE_KIND", "id", "value"},
+            {makeNullableFlatVector<int8_t>({0, std::nullopt}),
+             rows->childAt(0),
+             rows->childAt(1)}),
+        format);
+    auto nullKindFile = plainFile;
+    nullKindFile.path = nullKindFiles[0]->getPath();
+    VELOX_ASSERT_USER_THROW(
+        exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                           rowKindType,
+                                           rowType,
+                                           PaimonTableType::kPrimaryKey,
+                                           {},
+                                           {},
+                                           nullptr,
+                                           {}))
+            .split(
+                makePaimonSplit({nullKindFile}, PaimonTableType::kPrimaryKey))
+            .copyResults(pool()),
+        "Paimon primary-key file must have a non-null _VALUE_KIND column");
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
+  }
+}
+
+// Reading rowkind or _SEQUENCE_NUMBER returns a key with a single row as it is,
+// even a DELETE or UPDATE_BEFORE row that 'ignore-delete' skips when it merges,
+// as Paimon Java's ReducerMergeFunctionWrapper does. A partial-update key whose
+// rows are all skipped returns a DELETE row with the sequence number 0, and
+// otherwise the sequence number of the last row it does not skip.
+TEST_F(PaimonConnectorTest, primaryKeyRowKindsIgnoreDelete) {
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto older = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({1, 2, 4}),
+       makeFlatVector<int64_t>({10, 20, 40})});
+  // Key 3 has only a DELETE row, and key 4 two of them.
+  const auto retracts = makeRowVector(
+      {"id", "value"},
+      {makeFlatVector<int64_t>({2, 3, 4}),
+       makeFlatVector<int64_t>({21, 30, 41})});
+  const auto auditLogType =
+      ROW({"rowkind", "_SEQUENCE_NUMBER", "id", "value"},
+          {VARCHAR(), BIGINT(), BIGINT(), BIGINT()});
+  struct TestParam {
+    std::string name;
+    std::unordered_map<std::string, std::string> options;
+    std::vector<std::string> expectedKinds;
+    std::vector<int64_t> expectedSequenceNumbers;
+    std::vector<int64_t> expectedKeys;
+    std::vector<int64_t> expectedValues;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"deduplicate",
+       {},
+       {"+I", "-U", "-D", "-D"},
+       {1, 3, 4, 6},
+       {1, 2, 3, 4},
+       {10, 21, 30, 41}},
+      {"deduplicate, ignore-delete",
+       {{"ignore-delete", "true"}},
+       {"+I", "+I", "-D"},
+       {1, 2, 4},
+       {1, 2, 3},
+       {10, 20, 30}},
+      {"first-row, ignore-delete",
+       {{"merge-engine", "first-row"}, {"ignore-delete", "true"}},
+       {"+I", "+I", "-D"},
+       {1, 2, 4},
+       {1, 2, 3},
+       {10, 20, 30}},
+      {"partial-update, ignore-delete",
+       {{"merge-engine", "partial-update"}, {"ignore-delete", "true"}},
+       {"+I", "+I", "-D", "-D"},
+       {1, 2, 4, 0},
+       {1, 2, 3, 4},
+       {10, 20, 30, 40}},
+  };
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(2);
+    const std::vector<PaimonDataFile> dataFiles{
+        writePrimaryKeyFile(
+            files[0]->getPath(),
+            older,
+            {1, 2, 5},
+            format,
+            {PaimonRowKind::kInsert,
+             PaimonRowKind::kInsert,
+             PaimonRowKind::kDelete}),
+        writePrimaryKeyFile(
+            files[1]->getPath(),
+            retracts,
+            {3, 4, 6},
+            format,
+            {PaimonRowKind::kUpdateBefore,
+             PaimonRowKind::kDelete,
+             PaimonRowKind::kDelete})};
+    const auto split = makePaimonSplit(
+        dataFiles, PaimonTableType::kPrimaryKey, /*rawConvertible=*/false);
+    for (const auto& testData : testSettings) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{}, format {}",
+              testData.debugString(),
+              dwio::common::FileFormatName::toName(format)));
+      exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                         auditLogType,
+                                         rowType,
+                                         PaimonTableType::kPrimaryKey,
+                                         testData.options,
+                                         {},
+                                         nullptr,
+                                         {}))
+          .split(split)
+          .assertResults(makeRowVector(
+              auditLogType->names(),
+              {makeFlatVector<std::string>(testData.expectedKinds),
+               makeFlatVector<int64_t>(testData.expectedSequenceNumbers),
+               makeFlatVector<int64_t>(testData.expectedKeys),
+               makeFlatVector<int64_t>(testData.expectedValues)}));
+    }
+    // A partial-update merge returns the PaimonRowKind codes of the merged
+    // rows as _VALUE_KIND. Reading rowkind keeps the DELETE rows.
+    const auto valueKindType = ROW(
+        {{"rowkind", VARCHAR()}, {"_VALUE_KIND", TINYINT()}, {"id", BIGINT()}});
+    const connector::ColumnHandleMap valueKindColumns{
+        {"rowkind",
+         makeSystemColumnHandle(PaimonSpecialFields::kRowKindColumn)},
+        {"_VALUE_KIND",
+         std::make_shared<PaimonColumnHandle>(
+             "_VALUE_KIND",
+             PaimonSpecialFields::kValueKindFieldId,
+             connector::FileColumnHandle::ColumnType::kRegular,
+             TINYINT())},
+        {"id", makePaimonColumnHandles(rowType).at("id")},
+    };
+    exec::test::AssertQueryBuilder(
+        exec::test::PlanBuilder()
+            .startTableScan()
+            .connectorId(kPaimonConnectorId)
+            .outputType(valueKindType)
+            .tableHandle(makePaimonTableHandle(
+                rowType,
+                {},
+                nullptr,
+                {},
+                {},
+                {{"merge-engine", "partial-update"}, {"ignore-delete", "true"}},
+                PaimonTableType::kPrimaryKey,
+                {"id"}))
+            .assignments(valueKindColumns)
+            .endTableScan()
+            .planNode())
+        .split(split)
+        .assertResults(makeRowVector(
+            valueKindType->names(),
+            {makeFlatVector<std::string>({"+I", "+I", "-D", "-D"}),
+             makeFlatVector<int8_t>(
+                 {static_cast<int8_t>(PaimonRowKind::kInsert),
+                  static_cast<int8_t>(PaimonRowKind::kInsert),
+                  static_cast<int8_t>(PaimonRowKind::kDelete),
+                  static_cast<int8_t>(PaimonRowKind::kDelete)}),
+             makeFlatVector<int64_t>({1, 2, 3, 4})}));
+    // The first-row merge engine still rejects the retracts of a key with
+    // several rows.
+    VELOX_ASSERT_USER_THROW(
+        exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                           auditLogType,
+                                           rowType,
+                                           PaimonTableType::kPrimaryKey,
+                                           {{"merge-engine", "first-row"}},
+                                           {},
+                                           nullptr,
+                                           {}))
+            .split(split)
+            .copyResults(pool()),
+        "Paimon first-row merge engine cannot merge a DELETE or UPDATE_BEFORE "
+        "row unless 'ignore-delete' is true");
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
+  }
+}
+
+// Every row of an append-only table is an INSERT, which rowkind returns, and a
+// filter on rowkind that INSERT rows fail skips the files. Paimon Java gives
+// append-only tables _SEQUENCE_NUMBER only with row tracking. Without it, the
+// column reads the sequence numbers that files store, which append-only files
+// lack.
+TEST_F(PaimonConnectorTest, appendOnlyRowKinds) {
+  const auto rowType = ROW("id", BIGINT());
+  const auto input = makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 2})});
+  const auto rowKindType = ROW({"rowkind", "id"}, {VARCHAR(), BIGINT()});
+  const auto makeFilters = [](const std::string& rowKind) {
+    common::SubfieldFilters filters;
+    filters.emplace(
+        common::Subfield("rowkind"),
+        std::make_shared<common::BytesValues>(
+            std::vector<std::string>{rowKind}, false));
+    return filters;
+  };
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(2);
+    std::vector<std::string> paths;
+    for (const auto& file : files) {
+      writeFile(file->getPath(), input, format);
+      paths.emplace_back(file->getPath());
+    }
+    const auto split =
+        makePaimonSplit(paths, PaimonTableType::kAppendOnly, format);
+    exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                       rowKindType,
+                                       rowType,
+                                       PaimonTableType::kAppendOnly,
+                                       {},
+                                       {},
+                                       nullptr,
+                                       {}))
+        .split(split)
+        .assertResults(makeRowVector(
+            rowKindType->names(),
+            {makeFlatVector<std::string>({"+I", "+I", "+I", "+I"}),
+             makeFlatVector<int64_t>({1, 2, 1, 2})}));
+    exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                       rowKindType,
+                                       rowType,
+                                       PaimonTableType::kAppendOnly,
+                                       {},
+                                       makeFilters("-D"),
+                                       nullptr,
+                                       {}))
+        .split(split)
+        .assertEmptyResults();
+    exec::test::AssertQueryBuilder(makeAuditLogScanPlan(
+                                       rowType,
+                                       rowType,
+                                       PaimonTableType::kAppendOnly,
+                                       {},
+                                       makeFilters("+I"),
+                                       nullptr,
+                                       {PaimonSpecialFields::kRowKindColumn}))
+        .split(split)
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({1, 2, 1, 2})}));
+    for (const auto& options :
+         std::vector<std::unordered_map<std::string, std::string>>{
+             {}, {{PaimonTableOptions::kRowTrackingEnabled, "false"}}}) {
+      SCOPED_TRACE(
+          options.empty() ? "no options" : "row-tracking.enabled=false");
+      exec::test::AssertQueryBuilder(
+          makeAuditLogScanPlan(
+              ROW({"_SEQUENCE_NUMBER", "id"}, BIGINT()),
+              rowType,
+              PaimonTableType::kAppendOnly,
+              options,
+              {},
+              nullptr,
+              {}))
+          .split(split)
+          .assertResults(makeRowVector(
+              {"_SEQUENCE_NUMBER", "id"},
+              {makeNullConstant(TypeKind::BIGINT, 4),
+               makeFlatVector<int64_t>({1, 2, 1, 2})}));
+    }
+    VELOX_ASSERT_THROW(
+        exec::test::AssertQueryBuilder(
+            makeAuditLogScanPlan(
+                ROW({"_SEQUENCE_NUMBER", "id"}, BIGINT()),
+                rowType,
+                PaimonTableType::kAppendOnly,
+                {{PaimonTableOptions::kRowTrackingEnabled, "true"}},
+                {},
+                nullptr,
+                {}))
+            .split(split)
+            .copyResults(pool()),
+        "Paimon reader does not support _SEQUENCE_NUMBER of row-tracking "
+        "tables: paimon_table");
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
+  }
+}
+
+// The rowkind and _SEQUENCE_NUMBER columns, which readers find by name, must
+// have the names, field IDs and types of those of Paimon Java's audit_log
+// table.
+TEST_F(PaimonConnectorTest, rowKindColumnValidation) {
+  auto queryCtx = core::QueryCtx::create();
+  const auto config = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto context = queryContextBuilder(queryCtx.get())
+                     .sessionProperties(config.get())
+                     .build();
+  const auto rowType = ROW({"id", "value"}, BIGINT());
+  const auto table = makePaimonTableHandle(
+      rowType, {}, nullptr, {}, {}, {}, PaimonTableType::kPrimaryKey, {"id"});
+  const auto connector = ConnectorRegistry::tryGet(kPaimonConnectorId);
+  struct TestParam {
+    std::string name;
+    std::string columnName;
+    int32_t fieldId;
+    connector::FileColumnHandle::ColumnType columnType;
+    TypePtr type;
+    std::string error;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"rowkind field ID",
+       "rowkind",
+       5,
+       connector::FileColumnHandle::ColumnType::kRegular,
+       VARCHAR(),
+       "(5 vs. 2147483643) Paimon rowkind column must have the field ID that "
+       "Paimon Java gives it"},
+      {"rowkind name",
+       "kind",
+       PaimonSpecialFields::kRowKindFieldId,
+       connector::FileColumnHandle::ColumnType::kRegular,
+       VARCHAR(),
+       "(kind vs. rowkind) Paimon column with the field ID of rowkind must "
+       "have its name"},
+      {"rowkind type",
+       "rowkind",
+       PaimonSpecialFields::kRowKindFieldId,
+       connector::FileColumnHandle::ColumnType::kRegular,
+       TINYINT(),
+       "Paimon rowkind column must be VARCHAR: TINYINT"},
+      {"rowkind column type",
+       "rowkind",
+       PaimonSpecialFields::kRowKindFieldId,
+       connector::FileColumnHandle::ColumnType::kSynthesized,
+       VARCHAR(),
+       "(Synthesized vs. Regular) Paimon rowkind column must be a regular "
+       "column"},
+      {"_SEQUENCE_NUMBER field ID",
+       "_SEQUENCE_NUMBER",
+       6,
+       connector::FileColumnHandle::ColumnType::kRegular,
+       BIGINT(),
+       "(6 vs. 2147483646) Paimon _SEQUENCE_NUMBER column must have the field "
+       "ID that Paimon Java gives it"},
+      {"_SEQUENCE_NUMBER type",
+       "_SEQUENCE_NUMBER",
+       PaimonSpecialFields::kSequenceNumberFieldId,
+       connector::FileColumnHandle::ColumnType::kRegular,
+       INTEGER(),
+       "Paimon _SEQUENCE_NUMBER column must be BIGINT: INTEGER"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto column = std::make_shared<PaimonColumnHandle>(
+        testData.columnName,
+        testData.fieldId,
+        testData.columnType,
+        testData.type);
+    VELOX_ASSERT_USER_THROW(
+        connector->createDataSource(
+            ROW(testData.columnName, testData.type),
+            table,
+            {{testData.columnName, column}},
+            context.get()),
+        testData.error);
+    // A column that only filters read is checked too.
+    VELOX_ASSERT_USER_THROW(
+        connector->createDataSource(
+            ROW("id", BIGINT()),
+            makePaimonTableHandle(
+                rowType,
+                {},
+                nullptr,
+                {},
+                {column},
+                {},
+                PaimonTableType::kPrimaryKey,
+                {"id"}),
+            makePaimonColumnHandles(ROW("id", BIGINT())),
+            context.get()),
+        testData.error);
+  }
+  // A column handle of another connector has no Paimon field ID.
+  VELOX_ASSERT_USER_THROW(
+      connector->createDataSource(
+          ROW("rowkind", VARCHAR()),
+          table,
+          {{"rowkind", regularColumn("rowkind", VARCHAR())}},
+          context.get()),
+      "(-1 vs. 2147483643) Paimon rowkind column must have the field ID that "
+      "Paimon Java gives it");
 }
 
 // 'sequence.field' orders the rows of a key before sequence numbers do, field

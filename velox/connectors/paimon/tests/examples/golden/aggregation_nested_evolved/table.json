@@ -3,12 +3,14 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
+    "paimonType" : "BIGINT NOT NULL",
     "fieldId" : {
       "id" : 0
     }
   }, {
     "name" : "s",
     "type" : "struct<x:int,y:int,z:string>",
+    "paimonType" : "ROW<`x` INT, `y` INT, `z` STRING>",
     "fieldId" : {
       "id" : 1,
       "children" : [ {
@@ -22,6 +24,7 @@
   }, {
     "name" : "a",
     "type" : "array<struct<p:int,q2:int>>",
+    "paimonType" : "ARRAY<ROW<`p` INT, `q2` INT>>",
     "fieldId" : {
       "id" : 4,
       "children" : [ {
@@ -36,6 +39,7 @@
   }, {
     "name" : "total",
     "type" : "int",
+    "paimonType" : "INT",
     "fieldId" : {
       "id" : 7
     }
@@ -55,12 +59,14 @@
     "columns" : [ {
       "name" : "id",
       "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
       "fieldId" : {
         "id" : 0
       }
     }, {
       "name" : "s",
       "type" : "struct<x:int,z:string>",
+      "paimonType" : "ROW<`x` INT, `z` STRING>",
       "fieldId" : {
         "id" : 1,
         "children" : [ {
@@ -72,6 +78,7 @@
     }, {
       "name" : "a",
       "type" : "array<struct<p:int,q:int>>",
+      "paimonType" : "ARRAY<ROW<`p` INT, `q` INT>>",
       "fieldId" : {
         "id" : 4,
         "children" : [ {
@@ -86,6 +93,7 @@
     }, {
       "name" : "total",
       "type" : "int",
+      "paimonType" : "INT",
       "fieldId" : {
         "id" : 7
       }
@@ -95,12 +103,14 @@
     "columns" : [ {
       "name" : "id",
       "type" : "bigint",
+      "paimonType" : "BIGINT NOT NULL",
       "fieldId" : {
         "id" : 0
       }
     }, {
       "name" : "s",
       "type" : "struct<x:int,y:int,z:string>",
+      "paimonType" : "ROW<`x` INT, `y` INT, `z` STRING>",
       "fieldId" : {
         "id" : 1,
         "children" : [ {
@@ -114,6 +124,7 @@
     }, {
       "name" : "a",
       "type" : "array<struct<p:int,q2:int>>",
+      "paimonType" : "ARRAY<ROW<`p` INT, `q2` INT>>",
       "fieldId" : {
         "id" : 4,
         "children" : [ {
@@ -128,6 +139,7 @@
     }, {
       "name" : "total",
       "type" : "int",
+      "paimonType" : "INT",
       "fieldId" : {
         "id" : 7
       }

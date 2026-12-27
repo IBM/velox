@@ -330,7 +330,10 @@ class PaimonTableHandle final : public connector::FileTableHandle {
   /// rowType includes partition columns; fieldIds follow its column order, one
   /// tree per column with the IDs of the fields nested in it.
   /// dataColumns() is the complete rowType because Paimon data files store
-  /// partition columns too. options are resolved by the caller. primaryKeys
+  /// partition columns too, and then the rowkind and _SEQUENCE_NUMBER columns
+  /// of filterColumnHandles, for filters on them when a scan does not return
+  /// them. A scan that reads either column reads the rows of Paimon Java's
+  /// audit_log table. options are resolved by the caller. primaryKeys
   /// are the primary key columns of a primary-key table, which merge-on-read
   /// needs. schemas are the table schemas by ID that data files were written
   /// with: empty when every file has schema schemaId, or else schema schemaId,
