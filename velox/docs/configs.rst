@@ -285,8 +285,8 @@ Generic Configuration
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
    * - prefixsort_packed_prefix_enabled
      - boolean
-     - false
-     - Rollout switch enabling variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
+     - true
+     - Enables variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
    * - shuffle_compression_codec
      - string
      - none

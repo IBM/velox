@@ -2750,6 +2750,7 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
               .config(
                   QueryConfig::kSpillPrefixSortEnabled,
                   testData.prefixSortSpillEnabled)
+              .config(QueryConfig::kPrefixSortPackedPrefixEnabled, false)
               .config(QueryConfig::kPrefixSortMinRows, testData.minNumRows)
               .config(
                   QueryConfig::kPrefixSortNormalizedKeyMaxBytes,
@@ -2793,6 +2794,43 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
     testPlan(
         plan,
         "SELECT c8, c2, c1, c0, c4, c3, max(c8), max(c2), sum(c1), sum(c0), min(c4), max(c3) FROM tmp GROUP BY 1, 2, 3, 4, 5, 6");
+  }
+
+  // Verify default packed mode normalizes all 6 keys (including both VARCHAR
+  // columns and TINYINT) when spill prefix sort is enabled.
+  {
+    auto spillDirectory = TempDirectoryPath::create();
+    core::PlanNodeId aggrNodeId;
+    auto plan = PlanBuilder()
+                    .values(vectors)
+                    .singleAggregation(
+                        {"c8", "c2", "c1", "c0", "c4", "c3"},
+                        {"max(c8)",
+                         "max(c2)",
+                         "sum(c1)",
+                         "sum(c0)",
+                         "min(c4)",
+                         "max(c3)"},
+                        {})
+                    .capturePlanNodeId(aggrNodeId)
+                    .planNode();
+    TestScopedSpillInjection scopedSpillInjection(100);
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .spillDirectory(spillDirectory->getPath())
+            .config(QueryConfig::kSpillEnabled, true)
+            .config(QueryConfig::kAggregationSpillEnabled, true)
+            .config(QueryConfig::kSpillPrefixSortEnabled, true)
+            .config(QueryConfig::kPrefixSortMinRows, 0)
+            .config(QueryConfig::kPrefixSortNormalizedKeyMaxBytes, 1'000'000)
+            .plan(plan)
+            .assertResults(
+                "SELECT c8, c2, c1, c0, c4, c3, max(c8), max(c2), sum(c1), sum(c0), min(c4), max(c3) FROM tmp GROUP BY 1, 2, 3, 4, 5, 6");
+    auto stats = exec::PlanNodeStats::extract(task->taskStats(), aggrNodeId);
+    checkSpillStats(stats, true);
+    ASSERT_EQ(stats.customStat(RowSorter::kNumPrefixSortKeys).max, 6);
+    ASSERT_EQ(stats.customStat(RowSorter::kNumPrefixSortKeys).min, 6);
+    OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
   }
 }
 

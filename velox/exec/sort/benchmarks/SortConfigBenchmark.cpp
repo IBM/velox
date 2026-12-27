@@ -275,8 +275,11 @@ void addMixesSection() {
 // caps.
 void addPackedSection() {
   const std::vector<NamedConfig> configs{
-      {"fixed-default", {}},
+      {"fixed-default", config([](auto& fixedConfig) {
+         fixedConfig.packedPrefixEnabled = false;
+       })},
       {"fixed-56", config([](auto& fixedConfig) {
+         fixedConfig.packedPrefixEnabled = false;
          fixedConfig.maxNormalizedKeyBytes = 56;
        })},
       {"packed-56", config([](auto& packedConfig) {
