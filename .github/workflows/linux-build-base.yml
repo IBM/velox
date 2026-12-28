@@ -133,6 +133,7 @@ jobs:
     outputs:
       cudf-changes: ${{ steps.changes.outputs.cudf }}
       wave-nimble-changes: ${{ steps.wave-nimble-changes.outputs.wave-nimble }}
+      openzl-changes: ${{ steps.openzl-changes.outputs.openzl }}
       build-outcome: ${{ steps.build.outcome }}
       build-failure-details: ${{ steps.build-errors.outputs.build-failure-details }}
       test-outcome: ${{ steps.retry-tests.outcome != 'skipped' && steps.retry-tests.outcome || steps.tests.outcome }}
@@ -479,6 +480,47 @@ jobs:
             _build/release/velox/experimental/wave/exec/tests/wave-libs.tar
           retention-days: ${{ env.RETENTION }}
 
+      - name: Check OpenZL GPU Changes
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: openzl-changes
+        # The GPU OpenZL decoder test needs a GPU; the openzl-gpu-tests job
+        # runs it on the binary this build uploads.
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && always() }}
+        with:
+          filters: |
+            openzl:
+              - 'velox/experimental/openzl/**'
+              - 'CMake/resolve_dependency_modules/openzl.cmake'
+              - 'CMake/resolve_dependency_modules/openzl/**'
+              - '.github/scripts/check-gpu-test-log.sh'
+
+      - name: Copy Shared Libraries for the OpenZL GPU Test
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.openzl-changes.outputs.openzl == 'true' && always() }}
+        env:
+          OPENZL_DIR: _build/release/velox/experimental/openzl
+        run: |
+          mkdir -p "$OPENZL_DIR/openzl-libs"
+          # The libraries of the test except those of the C runtime and the
+          # CUDA driver, which the GPU runner has.
+          ldd "$OPENZL_DIR/tests/velox_openzl_gpu_test" |
+            sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
+            grep -vE '^/(lib|usr/lib|lib64)/(libcuda|librt\.so|libm\.so|libstdc\+\+\.so|ld-linux-x86-64\.so|libc\.so)' |
+            sort -u |
+            xargs -r -I {} cp -L {} "$OPENZL_DIR/openzl-libs/"
+          tar -cvf "$OPENZL_DIR/openzl-libs.tar" -C "$OPENZL_DIR" openzl-libs
+
+      - name: Upload the OpenZL GPU Test
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ inputs.is-full-mode && ! inputs.use-clang && steps.openzl-changes.outputs.openzl == 'true' && always() }}
+        with:
+          name: openzlgputest
+          path: |
+            velox/experimental/openzl/tests/CMakeLists.txt
+            _build/release/velox/experimental/openzl/tests/velox_openzl_gpu_test
+            _build/release/velox/experimental/openzl/tests/CTestTestfile.cmake
+            _build/release/velox/experimental/openzl/openzl-libs.tar
+          retention-days: ${{ env.RETENTION }}
+
   adapters-build-status:
     if: always()
     needs: adapters
@@ -683,6 +725,54 @@ jobs:
             tee /tmp/wave-gpu-tests.log
           "$GITHUB_WORKSPACE/.github/scripts/check-gpu-test-log.sh" \
             /tmp/wave-gpu-tests.log "Wave GPU" "Wave GPU kernel launches in "
+
+  openzl-gpu-tests:
+    # Runs the GPU OpenZL decoder test, which needs a GPU, on the binary of
+    # the adapters build. The adapters build compiles CUDA for sm_70, which
+    # the T4 (sm_75) runs.
+    runs-on: 4-core-ubuntu-gpu-t4
+    needs: adapters
+    if: ${{ inputs.is-full-mode && ! inputs.use-clang && needs.adapters.outputs.openzl-changes == 'true' && needs.adapters.result == 'success' && always() }}
+    timeout-minutes: 30
+    env:
+      OPENZL_DIR: _build/release/velox/experimental/openzl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Install Packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake patchelf
+
+      - name: Check NVIDIA Driver Version
+        run: |
+          nvidia-smi
+
+      - name: Download the OpenZL GPU Test
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openzlgputest
+
+      - name: Adapt Downloaded Files
+        run: |
+          # The test file names the build container's workspace.
+          sed -i "s|/__w/velox/velox|${GITHUB_WORKSPACE}|g" "$OPENZL_DIR/tests/CTestTestfile.cmake"
+          (cd "$OPENZL_DIR" && tar -xf openzl-libs.tar)
+          exe="$OPENZL_DIR/tests/velox_openzl_gpu_test"
+          patchelf --force-rpath --set-rpath '$ORIGIN/../openzl-libs' "$exe"
+          chmod +x "$exe"
+
+      - name: Run the OpenZL GPU Test
+        run: |
+          set -o pipefail
+          cd "$OPENZL_DIR/tests"
+          # Verbose, so that the log shows the GPU and the frames each test
+          # decoded on it.
+          ctest -V --no-tests=error 2>&1 | tee /tmp/openzl-gpu-test.log
+          "$GITHUB_WORKSPACE/.github/scripts/check-gpu-test-log.sh" \
+            /tmp/openzl-gpu-test.log "OpenZL GPU" "OpenZL GPU frames in "
 
   faiss-gpu:
     # Builds FAISS GPU with cuVS, which the adapters build leaves out.

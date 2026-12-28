@@ -92,6 +92,7 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
   if(${VELOX_ENABLE_WAVE})
     add_subdirectory(experimental/wave)
     add_subdirectory(external/jitify)
+    add_subdirectory(experimental/openzl)
   endif()
 endif()
 
