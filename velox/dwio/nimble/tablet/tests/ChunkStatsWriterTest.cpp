@@ -426,14 +426,9 @@ TEST_P(ChunkStatsReaderVersionTest, readerContract) {
   EXPECT_EQ(finalLocation.chunkSize, firstLocation.chunkSize);
   EXPECT_EQ(finalLocation.rowOffset, firstLocation.rowOffset);
   NIMBLE_ASSERT_THROW(firstStream->lookupChunk(30), "beyond the last chunk");
-  if (GetParam() == ChunkStatsVersion::kV2) {
-    EXPECT_EQ(firstStream->chunkRange(), std::make_pair(0U, 2U));
-    EXPECT_EQ(firstStream->chunkEndRow(0), 10);
-    EXPECT_EQ(firstStream->chunkEndRow(1), 30);
-  } else {
-    NIMBLE_ASSERT_THROW(
-        firstStream->chunkRange(), "Chunk iteration is not supported");
-  }
+  EXPECT_EQ(firstStream->chunkRange(), std::make_pair(0U, 2U));
+  EXPECT_EQ(firstStream->chunkEndRow(0), 10);
+  EXPECT_EQ(firstStream->chunkEndRow(1), 30);
 
   auto firstStripeSecondStream = chunkStats->createStreamIndex(
       /*stripe=*/5, /*streamId=*/1, /*streamSize=*/5);
@@ -483,12 +478,10 @@ TEST_P(ChunkStatsReaderVersionTest, readerContract) {
   EXPECT_EQ(secondStream->chunkNullCount(secondLocation.chunkIndex), 1);
   EXPECT_EQ(secondStream->rowCount(), 40);
   NIMBLE_ASSERT_THROW(secondStream->lookupChunk(40), "beyond the last chunk");
-  if (GetParam() == ChunkStatsVersion::kV2) {
-    EXPECT_EQ(secondStream->chunkRange(), std::make_pair(4U, 7U));
-    EXPECT_EQ(secondStream->chunkEndRow(4), 10);
-    EXPECT_EQ(secondStream->chunkEndRow(5), 25);
-    EXPECT_EQ(secondStream->chunkEndRow(6), 40);
-  }
+  EXPECT_EQ(secondStream->chunkRange(), std::make_pair(4U, 7U));
+  EXPECT_EQ(secondStream->chunkEndRow(4), 10);
+  EXPECT_EQ(secondStream->chunkEndRow(5), 25);
+  EXPECT_EQ(secondStream->chunkEndRow(6), 40);
 }
 
 TEST_P(ChunkStatsReaderVersionTest, multipleGroupsRoundTrip) {

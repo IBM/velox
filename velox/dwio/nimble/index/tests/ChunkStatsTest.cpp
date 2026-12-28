@@ -292,7 +292,17 @@ TEST_F(ChunkStatsTest, createStreamIndex) {
 
   // Multi-chunk streams return non-null StreamIndex.
   EXPECT_NE(chunkStats->createStreamIndex(0, 0, /*streamSize=*/1000), nullptr);
-  EXPECT_NE(chunkStats->createStreamIndex(0, 1, /*streamSize=*/1000), nullptr);
+  const auto stream = chunkStats->createStreamIndex(0, 1, /*streamSize=*/1000);
+  ASSERT_NE(stream, nullptr);
+
+  // Use group-wide chunk indices, but count rows from the start of this stream.
+  EXPECT_EQ(stream->chunkRange(), std::make_pair(3U, 5U));
+  EXPECT_EQ(stream->chunkEndRow(3), 150);
+  EXPECT_EQ(stream->chunkEndRow(4), 450);
+  NIMBLE_ASSERT_THROW(
+      stream->chunkEndRow(2), "Chunk index is before this stream's range");
+  NIMBLE_ASSERT_THROW(
+      stream->chunkEndRow(5), "Chunk index is beyond this stream's range");
 }
 
 TEST_F(ChunkStatsTest, singleChunkStreamReturnsNullptr) {

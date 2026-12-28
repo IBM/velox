@@ -3667,6 +3667,120 @@ TEST_F(ClusterIndexTest, preloadIndexDecodesEveryPartition) {
   EXPECT_EQ(keyStreamIoStats_->rawBytesRead(), bytesAfterPreload);
 }
 
+TEST_F(ClusterIndexTest, loadedKeyChunkBounds) {
+  auto encoded0 = encodeKeyStream({{"ccc"}});
+  auto encoded1 = encodeKeyStream({{"fff"}});
+  auto encoded2 = encodeKeyStream({{"iii"}});
+  const auto size0 = static_cast<uint32_t>(encoded0.data.size());
+  const auto size1 = static_cast<uint32_t>(encoded1.data.size());
+  const auto size2 = static_cast<uint32_t>(encoded2.data.size());
+  const std::vector<Stripe> stripes = {
+      createStripeWithKeys(
+          {.streamOffset = 0,
+           .streamSize = size0,
+           .stream = {.numChunks = 1, .chunkRows = {1}, .chunkOffsets = {0}},
+           .chunkKeys = {"ccc"}}),
+      createStripeWithKeys(
+          {.streamOffset = size0,
+           .streamSize = size1,
+           .stream = {.numChunks = 1, .chunkRows = {1}, .chunkOffsets = {0}},
+           .chunkKeys = {"fff"}}),
+      createStripeWithKeys(
+          {.streamOffset = size0 + size1,
+           .streamSize = size2,
+           .stream = {.numChunks = 1, .chunkRows = {1}, .chunkOffsets = {0}},
+           .chunkKeys = {"iii"}})};
+  // Partition 0 holds stripes 0 and 1, and partition 1 holds stripe 2.
+  const auto indexBuffers = createTestClusterIndex(
+      {"key_col"}, "aaa", stripes, /*stripeGroups=*/{2, 1});
+  const auto keyStreamData = encoded0.data + encoded1.data + encoded2.data;
+
+  for (const auto& [pinIndex, preloadIndex] :
+       {std::pair{false, false},
+        std::pair{true, false},
+        std::pair{true, true}}) {
+    SCOPED_TRACE(
+        ::testing::Message()
+        << "pinIndex=" << pinIndex << ", preloadIndex=" << preloadIndex);
+    const auto index = createClusterIndex(
+        indexBuffers,
+        createKeyStreamFile(keyStreamData),
+        pinIndex,
+        preloadIndex);
+    const auto readBounds = [&] {
+      const auto metadataBytes = ioStats_->rawBytesRead();
+      const auto keyBytes = keyStreamIoStats_->rawBytesRead();
+      auto bounds = index->loadedKeyChunkBounds();
+      EXPECT_EQ(ioStats_->rawBytesRead(), metadataBytes);
+      EXPECT_EQ(keyStreamIoStats_->rawBytesRead(), keyBytes);
+      return bounds;
+    };
+
+    // Preload both partitions at construction only with preloadIndex. Pinning
+    // alone leaves them unloaded until the first lookup in each partition.
+    if (!preloadIndex) {
+      EXPECT_EQ(readBounds(), std::nullopt);
+
+      // Load only partition 0, leaving partition 1 unloaded.
+      index->lookup(*IndexLookup::LookupRequest::pointLookup({"ccc"}));
+      EXPECT_EQ(readBounds(), std::nullopt);
+      index->lookup(*IndexLookup::LookupRequest::pointLookup({"iii"}));
+    }
+
+    // Expect every key chunk in order once both partitions are loaded.
+    const auto bounds = readBounds();
+    ASSERT_TRUE(bounds.has_value());
+    ASSERT_EQ(bounds->size(), 3);
+    EXPECT_EQ((*bounds)[0].lastKey, "ccc");
+    EXPECT_EQ((*bounds)[0].endRow, 1);
+    EXPECT_EQ((*bounds)[1].lastKey, "fff");
+    EXPECT_EQ((*bounds)[1].endRow, 2);
+    EXPECT_EQ((*bounds)[2].lastKey, "iii");
+    EXPECT_EQ((*bounds)[2].endRow, 3);
+  }
+}
+
+TEST_F(ClusterIndexTest, loadedKeyChunkBoundsRowLimit) {
+  // Load only metadata so the row limit needs no large key stream.
+  const auto stripe = [&](uint32_t offset,
+                          int32_t rows,
+                          const std::string& key) {
+    return createStripeWithKeys(
+        {.streamOffset = offset,
+         .streamSize = 1,
+         .stream = {.numChunks = 1, .chunkRows = {rows}, .chunkOffsets = {0}},
+         .chunkKeys = {key}});
+  };
+  const auto makeIndex = [&](int32_t lastRows) {
+    const std::vector<Stripe> stripes = {
+        stripe(0, INT32_MAX, "a"),
+        stripe(1, INT32_MAX, "b"),
+        stripe(2, lastRows, "c")};
+    const auto indexBuffers = createTestClusterIndex(
+        {"key_col"},
+        "a",
+        stripes,
+        /*stripeGroups=*/{2, 1},
+        KeyStreamLayout::kStripe);
+    auto index = createClusterIndex(indexBuffers);
+    index->layout(/*detail=*/true);
+    return index;
+  };
+  {
+    const auto index = makeIndex(/*lastRows=*/1);
+    const auto bounds = index->loadedKeyChunkBounds();
+    ASSERT_TRUE(bounds.has_value());
+    ASSERT_EQ(bounds->size(), 3);
+    EXPECT_EQ(bounds->back().endRow, UINT32_MAX);
+  }
+  {
+    const auto index = makeIndex(/*lastRows=*/2);
+    NIMBLE_ASSERT_FILE_THROW(
+        index->loadedKeyChunkBounds(),
+        "Key chunk extends beyond its partition");
+  }
+}
+
 TEST_F(ClusterIndexTest, preloadIndexRequiresPinIndex) {
   // IndexLookup::Options::validate() must reject preloadIndex=true when
   // pinIndex=false, because non-pinned chunks would be evicted on first

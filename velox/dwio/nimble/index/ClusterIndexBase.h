@@ -160,6 +160,25 @@ class ClusterIndexBase : public IndexLookup {
     return numPartitions_;
   }
 
+  /// Describes a key chunk's upper bounds in key and row order.
+  struct KeyChunkBound {
+    /// Holds the last encoded key in the chunk. Valid while the index lives.
+    std::string_view lastKey;
+
+    /// Gives the exclusive end row in the file. A chunk covering rows 0 to 9
+    /// has endRow 10.
+    uint32_t endRow;
+  };
+
+  /// Returns bounds for all key chunks in key order, or std::nullopt if any
+  /// partition metadata is missing. Never returns a partial list.
+  /// Performs no metadata or key-stream I/O. Only preloadIndex loads all
+  /// partitions up front. With pinIndex alone, the index loads partitions on
+  /// demand and retains decoded key chunks after loading them.
+  /// Scan planners can split a file into key ranges or map sorted probe keys
+  /// to their enclosing chunks.
+  std::optional<std::vector<KeyChunkBound>> loadedKeyChunkBounds() const;
+
   /// Returns the sort orders for each index column.
   const std::vector<SortOrder>& sortOrders() const {
     return sortOrders_;

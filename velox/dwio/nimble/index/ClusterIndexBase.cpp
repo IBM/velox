@@ -951,6 +951,34 @@ void ClusterIndexBase::initializePartition(
   partitions_[partitionId] = std::move(group);
 }
 
+std::optional<std::vector<ClusterIndexBase::KeyChunkBound>>
+ClusterIndexBase::loadedKeyChunkBounds() const {
+  std::shared_lock l(mutex_);
+  std::vector<KeyChunkBound> bounds;
+  for (uint32_t partitionId = 0; partitionId < numPartitions_; ++partitionId) {
+    const auto* partition = partitions_[partitionId].get();
+
+    // Avoid loadPartition(): even a pinned index may still need metadata I/O.
+    if (partition == nullptr) {
+      return std::nullopt;
+    }
+    const auto& chunkKeys = partition->chunkKeys();
+    const auto chunkRows = partition->chunkRows();
+    for (uint32_t chunkIdx = 0; chunkIdx < chunkKeys.size(); ++chunkIdx) {
+      const auto endRow =
+          uint64_t{partitionRows_[partitionId]} + chunkRows[chunkIdx];
+      NIMBLE_CHECK_FILE_LE(
+          endRow,
+          partitionRows_[partitionId + 1],
+          "Key chunk extends beyond its partition");
+      bounds.push_back(
+          {chunkKeys.Get(chunkIdx)->string_view(),
+           static_cast<uint32_t>(endRow)});
+    }
+  }
+  return bounds;
+}
+
 const ClusterIndexBase::IndexPartitionBase* ClusterIndexBase::loadPartition(
     uint32_t partitionId) const {
   NIMBLE_CHECK_LT(partitionId, numPartitions_);
