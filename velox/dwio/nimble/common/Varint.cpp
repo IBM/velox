@@ -40,6 +40,20 @@
 namespace facebook::nimble::varint {
 
 const char* bulkVarintSkip(uint64_t n, const char* pos) {
+  // Each varint takes at least one byte, so 64 varints or more fill the block
+  // that this reads. Moves the end bits of each word, the top bit of each byte,
+  // to another bit position, so that one popcount counts those of the block.
+  constexpr uint32_t kBlockWords{8};
+  while (n >= kBlockWords * sizeof(uint64_t)) {
+    uint64_t block[kBlockWords];
+    std::memcpy(block, pos, sizeof(block));
+    uint64_t endBits{0};
+    for (uint32_t i = 0; i < kBlockWords; ++i) {
+      endBits |= (~block[i] & 0x8080808080808080ULL) >> i;
+    }
+    n -= __builtin_popcountll(endBits);
+    pos += sizeof(block);
+  }
   const uint64_t* word = reinterpret_cast<const uint64_t*>(pos);
   while (n >= 8) {
     // Zeros in the 8 * ith bits indicate termination of a varint.

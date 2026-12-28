@@ -99,7 +99,7 @@ Output columns:
 | `delta_benchmark` | Delta, and the DeltaBlock view: create, reads and `lowerBound` | Integer |
 | `constant_benchmark` | Constant | All |
 | `mainly_constant_benchmark` | MainlyConstant | All except bool |
-| `varint_benchmark` | Varint | 32/64-bit numeric |
+| `varint_benchmark` | Varint, and its view: create, reads and `lowerBound` | 32/64-bit numeric |
 | `sparse_bool_benchmark` | SparseBool | bool |
 | `for_benchmark` | FOR (Frame of Reference) | Integer |
 | `frequency_partition_benchmark` | FrequencyPartition | All hashable |

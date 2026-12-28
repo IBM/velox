@@ -111,6 +111,33 @@ TEST(VarintTests, boundedSkipReadsUnalignedMixedWidthValues) {
   EXPECT_EQ(nimble::varint::bulkVarintSkip(0, end, end) - begin, size);
 }
 
+TEST(VarintTests, skipPassesEveryCountOfMixedWidthValues) {
+  // Skips of 64 values or more count the varint ends 64 bytes at a time.
+  // One-byte values make the skip of 64 values end at the end of such a block.
+  for (const uint32_t numWidths : {1u, 3u, 10u}) {
+    SCOPED_TRACE(numWidths);
+    constexpr uint32_t kNumValues{300};
+    std::vector<char> encoded(kNumValues * 10);
+    std::vector<size_t> offsets{0};
+    char* pos = encoded.data();
+    for (uint32_t i = 0; i < kNumValues; ++i) {
+      const uint32_t width = i * 7 % numWidths;
+      nimble::varint::writeVarint(uint64_t{1} << (7 * width), &pos);
+      offsets.push_back(pos - encoded.data());
+    }
+    // Lets ASan catch a read past the last value.
+    const std::vector<char> data(encoded.data(), pos);
+    for (const uint32_t begin : {0u, 1u, 5u}) {
+      for (uint32_t count = 0; begin + count <= kNumValues; ++count) {
+        const char* skipped =
+            nimble::varint::bulkVarintSkip(count, data.data() + offsets[begin]);
+        ASSERT_EQ(skipped - data.data(), offsets[begin + count])
+            << "begin " << begin << ", count " << count;
+      }
+    }
+  }
+}
+
 TEST(VarintTests, boundedSkipRejectsEveryTruncation) {
   const std::vector<uint64_t> values{
       std::numeric_limits<uint64_t>::max(),

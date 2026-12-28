@@ -149,6 +149,17 @@ if(VELOX_ENABLE_BENCHMARKS AND NIMBLE_BUILD_TESTING)
     velox_memory
   )
 
+  add_executable(nimble_varint_encoding_benchmark VarintBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_varint_encoding_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
+  )
+
   add_executable(nimble_encoding_view_benchmark EncodingViewBenchmark.cpp)
 
   target_link_libraries(

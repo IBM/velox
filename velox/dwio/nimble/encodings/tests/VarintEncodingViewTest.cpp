@@ -70,6 +70,25 @@ TEST_P(VarintEncodingViewTest, readAtRejectsOutOfRangeIndex) {
       "Read index out of range");
 }
 
+TEST_P(VarintEncodingViewTest, lowerBound) {
+  {
+    // Ranges longer than a block of the uncached search, which decodes 64
+    // rows at a time.
+    std::vector<LowerBoundRange> ranges;
+    const auto values = sortedRuns<uint32_t>(
+        /*seed=*/71, /*numRuns=*/40, /*maxRunRows=*/200, 0, 1u << 30, ranges);
+    addSubRanges(/*numRanges=*/1, ranges);
+    expectLowerBounds<nimble::VarintEncoding<uint32_t>>(values, ranges);
+  }
+  {
+    // Signed values compare by the signed order, not by their physical values.
+    std::vector<LowerBoundRange> ranges;
+    const auto values = sortedRuns<int64_t>(
+        /*seed=*/72, /*numRuns=*/40, /*maxRunRows=*/100, -1'000, 1'000, ranges);
+    expectLowerBounds<nimble::VarintEncoding<int64_t>>(values, ranges);
+  }
+}
+
 TEST_P(VarintEncodingViewTest, concurrent) {
   expectConcurrentReads<nimble::VarintEncoding<uint32_t>>(
       randomNarrowUnsigned<uint32_t>(/*seed=*/43),

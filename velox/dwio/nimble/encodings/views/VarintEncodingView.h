@@ -16,18 +16,21 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <span>
 
+#include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
-#include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/views/EncodingView.h"
 
 namespace facebook::nimble {
 
-/// Reads a Varint stream through the default Varint decoder, which only reads
-/// forward. With Encoding::Options::cacheEncodingView, the view decodes every
-/// value at construction. Otherwise each read decodes up to its row with a new
-/// decoder, which skips the preceding values without decoding them.
+/// Reads a Varint stream. With Encoding::Options::cacheEncodingView, the view
+/// decodes every value when it is created, 4 or 8 bytes per row. Otherwise each
+/// read skips the varints of the rows before its first one, without decoding
+/// them, and decodes its rows in place, and lowerBound() decodes its range once
+/// in order.
 template <typename T>
 class VarintEncodingView final : public TypedEncodingView<T> {
  public:
@@ -74,29 +77,46 @@ class VarintEncodingView final : public TypedEncodingView<T> {
           0,
           "Varint payload is truncated");
     }
+    std::memcpy(&baseline_, data.data() + this->dataOffset_, sizeof(baseline_));
+    varints_ = data.data() + this->dataOffset_ + sizeof(baseline_);
     if (!this->options_.cacheEncodingView) {
       values_.clear();
       return;
     }
-    auto encoding = createDecoder();
     values_.resize(this->rowCount_);
-    encoding->materialize(this->rowCount_, values_.data());
+    decode(varints_, this->rowCount_, values_.data());
   }
 
-  std::unique_ptr<Encoding> createDecoder() const {
-    auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
-    auto encoding = EncodingFactory().create(
-        *this->pool_, this->data_, noStringBufferFactory, this->options_);
-    NIMBLE_CHECK_NOT_NULL(encoding);
-    return encoding;
+  // Decodes 'numRows' values from 'pos' and returns the position past them.
+  const char* decode(const char* pos, uint32_t numRows, physicalType* output)
+      const {
+    if constexpr (isFourByteIntegralType<physicalType>()) {
+      pos = varint::bulkVarintDecode32(numRows, pos, output);
+    } else {
+      pos = varint::bulkVarintDecode64(numRows, pos, output);
+    }
+    if (baseline_ != 0) {
+      for (uint32_t i = 0; i < numRows; ++i) {
+        output[i] += baseline_;
+      }
+    }
+    return pos;
+  }
+
+  // Decodes the value at 'pos' and moves 'pos' past it.
+  physicalType decodeNext(const char*& pos) const {
+    if constexpr (isFourByteIntegralType<physicalType>()) {
+      return baseline_ + varint::readVarint32(&pos);
+    } else {
+      return baseline_ + varint::readVarint64(&pos);
+    }
   }
 
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     if (!this->options_.cacheEncodingView) {
-      physicalType value;
-      readPhysical(index, 1, &value);
-      return detail::castFromPhysicalType<T>(value);
+      const char* pos = varint::bulkVarintSkip(index, varints_);
+      return detail::castFromPhysicalType<T>(decodeNext(pos));
     }
     return detail::castFromPhysicalType<T>(values_[index]);
   }
@@ -105,9 +125,7 @@ class VarintEncodingView final : public TypedEncodingView<T> {
       const final {
     this->checkReadRange(offset, length);
     if (!this->options_.cacheEncodingView) {
-      auto encoding = createDecoder();
-      encoding->skip(offset);
-      encoding->materialize(length, output);
+      decode(varint::bulkVarintSkip(offset, varints_), length, output);
       return;
     }
     std::copy(
@@ -135,12 +153,65 @@ class VarintEncodingView final : public TypedEncodingView<T> {
     }
     ScopedVector<physicalType> decoded{
         maxIndex + 1, this->pool_, this->options_.bufferPool};
-    createDecoder()->materialize(maxIndex + 1, decoded.data());
+    decode(varints_, maxIndex + 1, decoded.data());
     for (size_t i{0}; i < indices.size(); ++i) {
       output[i] = decoded[indices[i]];
     }
   }
 
+  // Searches the decoded values with cacheEncodingView. Otherwise skips to
+  // 'begin' and decodes the range once in order up to the first value at least
+  // 'value', instead of skipping from the first row for each probe of a binary
+  // search.
+  uint32_t typedLowerBound(uint32_t begin, uint32_t end, T value, T& found)
+      const final {
+    const auto below = [&](physicalType rowValue) {
+      return detail::castFromPhysicalType<T>(rowValue) < value;
+    };
+    if (this->options_.cacheEncodingView) {
+      const auto* it = std::partition_point(
+          values_.data() + begin, values_.data() + end, below);
+      if (it != values_.data() + end) {
+        found = detail::castFromPhysicalType<T>(*it);
+      }
+      return static_cast<uint32_t>(it - values_.data());
+    }
+    const char* pos = varint::bulkVarintSkip(begin, varints_);
+    uint32_t row{begin};
+    // Decodes the first rows one at a time, which finds the row of a short
+    // search sooner than the decode of a block.
+    constexpr uint32_t kSingleRows{8};
+    for (const uint32_t singleEnd = begin + std::min(kSingleRows, end - begin);
+         row < singleEnd;
+         ++row) {
+      const auto rowValue = decodeNext(pos);
+      if (!below(rowValue)) {
+        found = detail::castFromPhysicalType<T>(rowValue);
+        return row;
+      }
+    }
+    constexpr uint32_t kBlockRows{64};
+    // decode() fills each block before it is searched.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<physicalType, kBlockRows> block;
+    while (row < end) {
+      const auto numRows = std::min(kBlockRows, end - row);
+      pos = decode(pos, numRows, block.data());
+      if (!below(block[numRows - 1])) {
+        const auto* it =
+            std::partition_point(block.data(), block.data() + numRows, below);
+        found = detail::castFromPhysicalType<T>(*it);
+        return row + static_cast<uint32_t>(it - block.data());
+      }
+      row += numRows;
+    }
+    return end;
+  }
+
+  // The smallest value, which the varints store the distance from.
+  physicalType baseline_{0};
+  // The varints of all rows, in row order.
+  const char* varints_{nullptr};
   // Holds every decoded value. Empty without cacheEncodingView.
   Vector<physicalType> values_;
 };

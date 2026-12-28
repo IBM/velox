@@ -14,9 +14,17 @@
  * limitations under the License.
  */
 
+#include <cstdint>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "folly/Benchmark.h"
 #include "velox/dwio/nimble/encodings/VarintEncoding.h"
 #include "velox/dwio/nimble/encodings/benchmarks/BenchmarkUtils.h"
+#include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 
 using namespace facebook::nimble;
 using namespace facebook::nimble::benchmarks;
@@ -51,7 +59,168 @@ VARINT_BENCH(LowCardinality, makeLowCardinality<uint32_t>(64));
 
 #undef VARINT_BENCH
 
-int main() {
+namespace {
+
+// Rows of a view, about as many as one trie key chunk holds.
+constexpr uint32_t kViewRows{8'192};
+
+// Rows of one range read.
+constexpr uint32_t kReadRows{1'024};
+
+// Random positions that a benchmark cycles through, a power of 2. There are
+// enough of them that the branch predictor does not learn the sequence.
+constexpr uint32_t kNumProbes{64 << 10};
+
+// Returns ascending values, with a fixed seed. Each is up to 'maxStep' above
+// the one before.
+template <typename T>
+Vector<T> makeAscending(uint64_t maxStep) {
+  std::mt19937_64 rng{11};
+  Vector<T> values{benchmarkPool().get()};
+  values.resize(kViewRows);
+  T value{0};
+  for (auto& next : values) {
+    next = value;
+    value += static_cast<T>(rng() % (maxStep + 1));
+  }
+  return values;
+}
+
+// Holds the plain values of a view with the view and its encoded bytes.
+template <typename T>
+struct VarintView {
+  // Encodes makeAscending(maxStep) and creates its view.
+  VarintView(uint64_t maxStep, bool cached)
+      : options{.cacheEncodingView = cached},
+        values{makeAscending<T>(maxStep)},
+        encoded{encodeData<VarintEncoding<T>>(EncodingType::Varint, values)},
+        view{detail::createTypedEncodingView<T>(
+            encoded,
+            benchmarkPool().get(),
+            options)} {}
+
+  const Encoding::Options options;
+  const Vector<T> values;
+  const std::string encoded;
+  const std::unique_ptr<TypedEncodingView<T>> view;
+};
+
+// A lowerBound() search: the first row of a range and a value in the range.
+template <typename T>
+struct Probe {
+  uint32_t begin;
+  T value;
+};
+
+// Returns kNumProbes random ranges of 'rangeRows' rows of 'values', with a
+// fixed seed.
+template <typename T>
+std::shared_ptr<const std::vector<Probe<T>>> makeProbes(
+    const Vector<T>& values,
+    uint32_t rangeRows) {
+  std::mt19937 rng{7};
+  auto probes = std::make_shared<std::vector<Probe<T>>>(kNumProbes);
+  for (auto& probe : *probes) {
+    probe.begin = static_cast<uint32_t>(rng() % (kViewRows - rangeRows + 1));
+    probe.value = values[probe.begin + rng() % rangeRows];
+  }
+  return probes;
+}
+
+// Adds the benchmarks of a view of ascending values that are up to 'maxStep'
+// apart, with or without cacheEncodingView. Each reports the time of one
+// operation: the creation of a view, a read of one random row, reads of a
+// random row and the next one, as of the child offsets of a trie level, a read
+// of kReadRows rows, or a search of a random range for a value in it. Returns
+// the view, which must outlive the benchmark runs. The registered benchmarks do
+// not own it, as folly destroys those after the memory manager.
+template <typename T>
+[[nodiscard]] std::unique_ptr<const VarintView<T>> addViewBenchmarks(
+    const std::string& valuesName,
+    uint64_t maxStep,
+    bool cached) {
+  auto owned = std::make_unique<const VarintView<T>>(maxStep, cached);
+  const auto* view = owned.get();
+  const auto add = [&](const std::string& operation, const auto& benchmark) {
+    std::string name{"Varint_View_"};
+    name.append(operation)
+        .append("_")
+        .append(valuesName)
+        .append(cached ? "_Cached" : "_Uncached");
+    folly::addBenchmark(__FILE__, std::move(name), benchmark);
+  };
+
+  add("Create", [view](unsigned iterations) {
+    for (unsigned i = 0; i < iterations; ++i) {
+      folly::doNotOptimizeAway(
+          detail::createTypedEncodingView<T>(
+              view->encoded, benchmarkPool().get(), view->options));
+    }
+    return iterations;
+  });
+
+  add("ReadAt",
+      [view, probes = makeProbes(view->values, /*rangeRows=*/1)](
+          unsigned iterations) {
+        for (unsigned i = 0; i < iterations; ++i) {
+          folly::doNotOptimizeAway(
+              view->view->readAt((*probes)[i % kNumProbes].begin));
+        }
+        return iterations;
+      });
+
+  add("ReadAtPair",
+      [view, probes = makeProbes(view->values, /*rangeRows=*/2)](
+          unsigned iterations) {
+        for (unsigned i = 0; i < iterations; ++i) {
+          const uint32_t row = (*probes)[i % kNumProbes].begin;
+          folly::doNotOptimizeAway(view->view->readAt(row));
+          folly::doNotOptimizeAway(view->view->readAt(row + 1));
+        }
+        return iterations;
+      });
+
+  add("Read" + std::to_string(kReadRows), [view](unsigned iterations) {
+    std::vector<typename TypeTraits<T>::physicalType> output(kReadRows);
+    for (unsigned i = 0; i < iterations; ++i) {
+      view->view->read((i * kReadRows) % kViewRows, kReadRows, output.data());
+      folly::doNotOptimizeAway(output.data());
+    }
+    return iterations;
+  });
+
+  for (const uint32_t rangeRows : {1u, 8u, 64u, 512u, kViewRows}) {
+    add("LowerBound" + std::to_string(rangeRows),
+        [view, rangeRows, probes = makeProbes(view->values, rangeRows)](
+            unsigned iterations) {
+          for (unsigned i = 0; i < iterations; ++i) {
+            const auto& probe = (*probes)[i % kNumProbes];
+            T found{};
+            folly::doNotOptimizeAway(view->view->lowerBound(
+                probe.begin, probe.begin + rangeRows, probe.value, found));
+            folly::doNotOptimizeAway(found);
+          }
+          return iterations;
+        });
+  }
+  folly::addBenchmark(__FILE__, "-", []() -> unsigned { return 0; });
+  return owned;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  gflags::ParseCommandLineFlags(&argc, &argv, /*remove_flags=*/true);
   facebook::velox::memory::MemoryManager::initialize({});
+  std::vector<std::unique_ptr<const VarintView<uint32_t>>> narrowViews;
+  std::vector<std::unique_ptr<const VarintView<int64_t>>> wideViews;
+  // Named after the bytes that most varints of the view take.
+  for (const bool cached : {false, true}) {
+    narrowViews.emplace_back(addViewBenchmarks<uint32_t>("2bytes", 3, cached));
+    narrowViews.emplace_back(
+        addViewBenchmarks<uint32_t>("5bytes", (1u << 18) - 1, cached));
+    wideViews.emplace_back(
+        addViewBenchmarks<int64_t>("7bytes", (uint64_t{1} << 36) - 1, cached));
+  }
   folly::runBenchmarks();
 }
