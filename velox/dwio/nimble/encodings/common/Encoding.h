@@ -255,7 +255,7 @@ class Encoding {
     /// Only the writer reads this option.
     // TODO: This option could be temporary. Typed encoding selection, which
     // picks candidates and read factors per value type, would cover it.
-    RleCandidateTypes rleCandidateTypes;
+    RleCandidateTypes rleCandidateTypes{};
 
     /// When true, FixedBitWidthEncoding stores eligible integer chunks as
     /// typed lanes: values in whole 16-, 32- or type-width lanes, handed to
