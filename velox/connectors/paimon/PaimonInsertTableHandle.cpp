@@ -260,7 +260,7 @@ std::vector<ColumnStatsMode> statsModes(
 // key 'keys', as Paimon Java's StatsCollectorFactories picks them for the
 // columns of the files: _KEY_<key>... unless 'thinMode', _SEQUENCE_NUMBER,
 // _VALUE_KIND and the columns of the table. See
-// WriteOptions::PrimaryKey::keyStatsModes.
+// WriteOptions::PrimaryKeyOptions::keyStatsModes.
 std::pair<std::vector<ColumnStatsMode>, std::vector<ColumnStatsMode>>
 statsModesWithPrimaryKey(
     const RowType& rowType,
@@ -307,14 +307,14 @@ void setStatsModes(
     const RowType& rowType,
     const Options& options,
     PaimonInsertTableHandle::WriteOptions& writeOptions) {
-  if (!writeOptions.primaryKey.has_value()) {
+  if (!writeOptions.primaryKeyOptions.has_value()) {
     writeOptions.statsModes = statsModes(rowType, options);
     return;
   }
-  auto& primaryKey = writeOptions.primaryKey.value();
+  auto& primaryKeyOptions = writeOptions.primaryKeyOptions.value();
   auto [keyStatsModes, valueStatsModes] = statsModesWithPrimaryKey(
-      rowType, primaryKey.keys, primaryKey.thinMode, options);
-  primaryKey.keyStatsModes = std::move(keyStatsModes);
+      rowType, primaryKeyOptions.keys, primaryKeyOptions.thinMode, options);
+  primaryKeyOptions.keyStatsModes = std::move(keyStatsModes);
   writeOptions.statsModes = std::move(valueStatsModes);
 }
 
@@ -335,8 +335,8 @@ const std::vector<std::string_view>& systemColumns() {
 // Parses the compaction settings of a primary-key table from the table options
 // 'options'. Leaves checks of the settings to the writes that compact, as
 // Paimon Java does.
-PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction parseCompaction(
-    const Options& options) {
+PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction
+parseCompaction(const Options& options) {
   const auto intOption = [&](const std::string& key, int32_t defaultValue) {
     const auto* value = findOption(options, key);
     return value == nullptr ? defaultValue
@@ -350,7 +350,8 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction parseCompaction(
     }
     return PaimonTableOptions::parseMemorySize(key, *value);
   };
-  PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction compaction;
+  PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction
+      compaction;
   compaction.numSortedRunCompactionTrigger =
       intOption(PaimonTableOptions::kNumSortedRunCompactionTrigger, 5);
   // Paimon Java's MathUtils.incrementSafely() does not overflow.
@@ -386,7 +387,7 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction parseCompaction(
 // Parses the write settings of a primary-key table of the columns 'rowType'
 // with the primary key 'primaryKeys' and the partition columns
 // 'partitionKeys' from the table options 'options'.
-PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
+PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
     const RowTypePtr& rowType,
     const std::vector<std::string>& partitionKeys,
     const std::vector<std::string>& primaryKeys,
@@ -403,7 +404,7 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
         "Paimon column name must not be a system column name: {}",
         name);
   }
-  PaimonInsertTableHandle::WriteOptions::PrimaryKey primaryKey;
+  PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions primaryKeyOptions;
   std::unordered_set<std::string> seen;
   for (const auto& key : primaryKeys) {
     VELOX_USER_CHECK(
@@ -421,14 +422,14 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
     // which need not even include all of them.
     if (std::find(partitionKeys.begin(), partitionKeys.end(), key) ==
         partitionKeys.end()) {
-      primaryKey.keys.push_back(key);
+      primaryKeyOptions.keys.push_back(key);
     }
   }
   VELOX_USER_CHECK(
-      !primaryKey.keys.empty(),
+      !primaryKeyOptions.keys.empty(),
       "Paimon primary keys must not all be partition columns: [{}]",
       fmt::join(primaryKeys, ", "));
-  primaryKey.mergeOptions =
+  primaryKeyOptions.mergeOptions =
       PaimonTableHandle::MergeOptions::parse(rowType, primaryKeys, options);
   if (const auto* producerOpts =
           findOption(options, PaimonTableOptions::kChangelogProducer)) {
@@ -451,19 +452,19 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
         TypeKind::VARCHAR,
         "Paimon table option 'rowkind.field' must name a VARCHAR column: {}",
         *fieldOpts);
-    primaryKey.rowKindField = *fieldOpts;
+    primaryKeyOptions.rowKindField = *fieldOpts;
   }
-  primaryKey.ignoreUpdateBefore =
+  primaryKeyOptions.ignoreUpdateBefore =
       booleanOption(options, PaimonTableOptions::kIgnoreUpdateBefore, false);
-  primaryKey.thinMode =
+  primaryKeyOptions.thinMode =
       booleanOption(options, PaimonTableOptions::kDataFileThinMode, false);
   if (const auto* sizeOpts =
           findOption(options, PaimonTableOptions::kWriteBufferSize)) {
-    primaryKey.writeBufferSize = PaimonTableOptions::parseMemorySize(
+    primaryKeyOptions.writeBufferSize = PaimonTableOptions::parseMemorySize(
         PaimonTableOptions::kWriteBufferSize, *sizeOpts);
   }
-  primaryKey.compaction = parseCompaction(options);
-  return primaryKey;
+  primaryKeyOptions.compaction = parseCompaction(options);
+  return primaryKeyOptions;
 }
 
 // Returns whether writes leave compaction to a dedicated job, as the table
@@ -478,18 +479,20 @@ bool isWriteOnly(const Options& options) {
 }
 
 // Returns the table option that makes a primary-key table with the settings
-// 'primaryKey' and the table options 'options' need compaction after writes,
-// or nullopt if none does. Paimon Java and paimon-cpp batch scans skip the
-// level-0 files of deletion-vector and first-row tables. The lookup and
+// 'primaryKeyOptions' and the table options 'options' need compaction after
+// writes, or nullopt if none does. Paimon Java and paimon-cpp batch scans skip
+// the level-0 files of deletion-vector and first-row tables. The lookup and
 // full-compaction changelog producers write changelog files only when they
 // compact. 'force-lookup' asks writes to compact level 0 before each commit.
 std::optional<std::string> optionRequiringCompaction(
-    const PaimonInsertTableHandle::WriteOptions::PrimaryKey& primaryKey,
+    const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
+        primaryKeyOptions,
     const Options& options) {
   if (booleanOption(options, "deletion-vectors.enabled", false)) {
     return "'deletion-vectors.enabled' = true";
   }
-  if (primaryKey.mergeOptions.mergeEngine == PaimonMergeEngine::kFirstRow) {
+  if (primaryKeyOptions.mergeOptions.mergeEngine ==
+      PaimonMergeEngine::kFirstRow) {
     return "'merge-engine' = first-row";
   }
   if (const auto* producer = findOption(options, "changelog-producer")) {
@@ -862,8 +865,8 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   PaimonInsertTableHandle::WriteOptions writeOptions;
   const bool primaryKeyTable = !primaryKeys.empty();
   if (primaryKeyTable) {
-    writeOptions.primaryKey =
-        parsePrimaryKey(rowType, partitionKeys, primaryKeys, options);
+    writeOptions.primaryKeyOptions =
+        parsePrimaryKeyOptions(rowType, partitionKeys, primaryKeys, options);
   } else if (
       findOption(options, PaimonTableOptions::kRowKindField) != nullptr) {
     VELOX_NYI(
@@ -920,8 +923,8 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   }
   // Writes do not compact.
   if (primaryKeyTable && !isWriteOnly(options)) {
-    if (const auto errorMsg =
-            optionRequiringCompaction(*writeOptions.primaryKey, options)) {
+    if (const auto errorMsg = optionRequiringCompaction(
+            *writeOptions.primaryKeyOptions, options)) {
       VELOX_USER_FAIL(
           "Paimon writes do not compact, so table option 'write-only' must be "
           "true for a primary-key table with: {}",

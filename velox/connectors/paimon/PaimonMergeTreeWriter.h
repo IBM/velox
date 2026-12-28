@@ -155,7 +155,8 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
 
   const std::shared_ptr<const PaimonInsertTableHandle> handle_;
   // Write settings of the primary-key table of 'handle_'.
-  const PaimonInsertTableHandle::WriteOptions::PrimaryKey& primaryKey_;
+  const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
+      primaryKeyOptions_;
   // Columns of the data files, as keyValueType() gives them.
   const RowTypePtr keyValueType_;
   // Columns of the buffered rows: the columns of the table, _SEQUENCE_NUMBER
@@ -167,7 +168,7 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   // Channels of the columns of the table that are primary key columns, in
   // the order of the primary key, partition columns included.
   const std::vector<column_index_t> primaryKeyChannels_;
-  // Channels of 'primaryKey_.keys'.
+  // Channels of 'primaryKeyOptions_.keys'.
   const std::vector<column_index_t> keyChannels_;
   // Channel of the 'rowkind.field' column, if the table has the option.
   const std::optional<column_index_t> rowKindChannel_;

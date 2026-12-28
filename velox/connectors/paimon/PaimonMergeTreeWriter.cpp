@@ -66,9 +66,10 @@ RowTypePtr makeBufferRowType(const RowType& rowType) {
 std::vector<column_index_t> makeSortChannels(
     const PaimonInsertTableHandle& handle) {
   const auto& rowType = *handle.rowType();
-  const auto& primaryKey = handle.writeOptions().primaryKey.value();
-  auto channels = columnChannels(rowType, primaryKey.keys);
-  for (const auto& field : primaryKey.mergeOptions.sequenceFields) {
+  const auto& primaryKeyOptions =
+      handle.writeOptions().primaryKeyOptions.value();
+  auto channels = columnChannels(rowType, primaryKeyOptions.keys);
+  for (const auto& field : primaryKeyOptions.mergeOptions.sequenceFields) {
     channels.emplace_back(rowType.getChildIdx(field));
   }
   channels.emplace_back(rowType.size());
@@ -113,13 +114,14 @@ void mergeRuntimeStats(
 RowTypePtr PaimonMergeTreeWriter::keyValueType(
     const PaimonInsertTableHandle& handle) {
   const auto& rowType = *handle.rowType();
-  const auto& primaryKey = handle.writeOptions().primaryKey.value();
+  const auto& primaryKeyOptions =
+      handle.writeOptions().primaryKeyOptions.value();
   std::vector<std::string> names;
   std::vector<TypePtr> types;
   // In thin mode, the data files leave out the _KEY_<column> copies of the key
   // columns, and readers take the keys from the columns of the table.
-  if (!primaryKey.thinMode) {
-    for (const auto& key : primaryKey.keys) {
+  if (!primaryKeyOptions.thinMode) {
+    for (const auto& key : primaryKeyOptions.keys) {
       names.emplace_back(
           fmt::format("{}{}", PaimonSpecialFields::kKeyColumnPrefix, key));
       types.emplace_back(rowType.findChild(key));
@@ -140,10 +142,11 @@ RowTypePtr PaimonMergeTreeWriter::keyValueType(
 std::vector<PaimonFieldId> PaimonMergeTreeWriter::keyValueFieldIds(
     const PaimonInsertTableHandle& handle) {
   const auto& rowType = *handle.rowType();
-  const auto& primaryKey = handle.writeOptions().primaryKey.value();
+  const auto& primaryKeyOptions =
+      handle.writeOptions().primaryKeyOptions.value();
   std::vector<PaimonFieldId> fieldIds;
-  if (!primaryKey.thinMode) {
-    for (const auto& key : primaryKey.keys) {
+  if (!primaryKeyOptions.thinMode) {
+    for (const auto& key : primaryKeyOptions.keys) {
       fieldIds.push_back(
           {.id = PaimonSpecialFields::keyFieldId(
                handle.fieldIds()[rowType.getChildIdx(key)].id),
@@ -169,18 +172,19 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
     std::function<std::unique_ptr<dwio::common::Writer>()> newDataFile,
     std::function<uint64_t()> dataFileBytes)
     : handle_(std::move(handle)),
-      primaryKey_(handle_->writeOptions().primaryKey.value()),
+      primaryKeyOptions_(handle_->writeOptions().primaryKeyOptions.value()),
       keyValueType_(keyValueType(*handle_)),
       bufferType_(makeBufferRowType(*handle_->rowType())),
       sequenceNumberChannel_(handle_->rowType()->size()),
       valueKindChannel_(handle_->rowType()->size() + 1),
       primaryKeyChannels_(
           columnChannels(*handle_->rowType(), handle_->primaryKeys())),
-      keyChannels_(columnChannels(*handle_->rowType(), primaryKey_.keys)),
+      keyChannels_(
+          columnChannels(*handle_->rowType(), primaryKeyOptions_.keys)),
       rowKindChannel_(
-          primaryKey_.rowKindField.has_value()
-              ? std::optional<column_index_t>(
-                    handle_->rowType()->getChildIdx(*primaryKey_.rowKindField))
+          primaryKeyOptions_.rowKindField.has_value()
+              ? std::optional<column_index_t>(handle_->rowType()->getChildIdx(
+                    *primaryKeyOptions_.rowKindField))
               : std::nullopt),
       sortChannels_(makeSortChannels(*handle_)),
       // Rolls over after each batch if 'target-file-size' is 0, as Paimon Java
@@ -195,7 +199,7 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       newDataFile_(std::move(newDataFile)),
       dataFileBytes_(std::move(dataFileBytes)),
       mergeFunction_(makeMergeFunction(
-          primaryKey_.mergeOptions,
+          primaryKeyOptions_.mergeOptions,
           bufferType_,
           handle_->rowType()->size())),
       nextSequenceNumber_(firstSequenceNumber) {
@@ -253,9 +257,9 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
 
   // Paimon Java drops the rows that the table ignores before they take
   // sequence numbers.
-  const bool ignoreDelete = primaryKey_.mergeOptions.ignoreDelete;
+  const bool ignoreDelete = primaryKeyOptions_.mergeOptions.ignoreDelete;
   const bool ignoreUpdateBefore =
-      ignoreDelete || primaryKey_.ignoreUpdateBefore;
+      ignoreDelete || primaryKeyOptions_.ignoreUpdateBefore;
   vector_size_t numKeptRows{numRows};
   if (ignoreUpdateBefore) {
     const auto numBytes = numRows * sizeof(vector_size_t);
@@ -303,7 +307,7 @@ void PaimonMergeTreeWriter::write(const VectorPtr& data) {
   ensureSortBuffer().addInput(
       std::make_shared<RowVector>(
           pool_, bufferType_, nullptr, numKeptRows, std::move(columns)));
-  if (sortPool_->usedBytes() >= primaryKey_.writeBufferSize) {
+  if (sortPool_->usedBytes() >= primaryKeyOptions_.writeBufferSize) {
     writeBuffer();
   }
 }
@@ -408,7 +412,8 @@ void PaimonMergeTreeWriter::finishKey() {
             numOutputRows_, static_cast<int8_t>(mergeFunction_->resultKind()));
     ++numOutputRows_;
   } else if (
-      primaryKey_.mergeOptions.mergeEngine == PaimonMergeEngine::kFirstRow) {
+      primaryKeyOptions_.mergeOptions.mergeEngine ==
+      PaimonMergeEngine::kFirstRow) {
     for (const auto& keyRow : keyRows_) {
       VELOX_USER_CHECK(
           !isRetract(rowKind(*keyRow.batch, valueKindChannel_, keyRow.row)),
@@ -441,7 +446,7 @@ void PaimonMergeTreeWriter::writeOutput() {
   // as _KEY_ columns and as columns of the table.
   std::vector<VectorPtr> columns;
   columns.reserve(keyValueType_->size());
-  if (!primaryKey_.thinMode) {
+  if (!primaryKeyOptions_.thinMode) {
     for (const auto channel : keyChannels_) {
       columns.emplace_back(output_->childAt(channel));
     }

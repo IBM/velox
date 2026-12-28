@@ -230,7 +230,7 @@ std::optional<TimestampPrecision> parquetTimestampUnit(
 
 // Returns the columns of the data files of the table of 'handle'.
 RowTypePtr dataFileType(const PaimonInsertTableHandle& handle) {
-  return handle.writeOptions().primaryKey.has_value()
+  return handle.writeOptions().primaryKeyOptions.has_value()
       ? PaimonMergeTreeWriter::keyValueType(handle)
       : handle.rowType();
 }
@@ -238,7 +238,7 @@ RowTypePtr dataFileType(const PaimonInsertTableHandle& handle) {
 // Returns the field IDs of the columns of dataFileType('handle').
 std::vector<PaimonFieldId> dataFileFieldIds(
     const PaimonInsertTableHandle& handle) {
-  return handle.writeOptions().primaryKey.has_value()
+  return handle.writeOptions().primaryKeyOptions.has_value()
       ? PaimonMergeTreeWriter::keyValueFieldIds(handle)
       : handle.fieldIds();
 }
@@ -708,7 +708,7 @@ std::vector<column_index_t> keyChannels(
     const PaimonInsertTableHandle& handle,
     column_index_t valueKindChannel) {
   std::vector<column_index_t> channels;
-  for (const auto& key : handle.writeOptions().primaryKey->keys) {
+  for (const auto& key : handle.writeOptions().primaryKeyOptions->keys) {
     channels.emplace_back(
         valueKindChannel + 1 + handle.rowType()->getChildIdx(key));
   }
@@ -720,7 +720,7 @@ std::vector<column_index_t> keyChannels(
 std::vector<int32_t> keyTimestampPrecisions(
     const PaimonInsertTableHandle& handle) {
   std::vector<int32_t> precisions;
-  for (const auto& key : handle.writeOptions().primaryKey->keys) {
+  for (const auto& key : handle.writeOptions().primaryKeyOptions->keys) {
     precisions.emplace_back(
         handle.rowType()->findChild(key)->kind() == TypeKind::TIMESTAMP
             ? handle.timestampPrecision(key)
@@ -780,7 +780,7 @@ PaimonDataSink::KeyStatsCollector::KeyStatsCollector(
     dwio::common::FileFormat format)
     : keyType_(selectColumns(
           *handle.rowType(),
-          handle.writeOptions().primaryKey->keys)),
+          handle.writeOptions().primaryKeyOptions->keys)),
       sequenceNumberChannel_(
           PaimonMergeTreeWriter::keyValueType(handle)->getChildIdx(
               PaimonSpecialFields::kSequenceNumberColumn)),
@@ -790,8 +790,8 @@ PaimonDataSink::KeyStatsCollector::KeyStatsCollector(
       stats_(
           handle,
           format,
-          handle.writeOptions().primaryKey->keys,
-          handle.writeOptions().primaryKey->keyStatsModes,
+          handle.writeOptions().primaryKeyOptions->keys,
+          handle.writeOptions().primaryKeyOptions->keyStatsModes,
           /*denseStore=*/false) {}
 
 void PaimonDataSink::KeyStatsCollector::add(const RowVector& rows) {
@@ -888,7 +888,7 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
                 ? nullptr
                 : std::make_unique<PaimonFileIndexWriter>(handle, pool)),
         keyCollector_(
-            handle.writeOptions().primaryKey.has_value()
+            handle.writeOptions().primaryKeyOptions.has_value()
                 ? std::make_unique<KeyStatsCollector>(handle, format)
                 : nullptr),
         collector_(
@@ -1062,7 +1062,7 @@ PaimonDataSink::PaimonDataSink(
     }
   }
   // The writer of a bucket of a primary-key table sorts its rows by key.
-  sortWrite_ = insertTableHandle_->writeOptions().primaryKey.has_value();
+  sortWrite_ = insertTableHandle_->writeOptions().primaryKeyOptions.has_value();
 }
 
 void PaimonDataSink::appendData(RowVectorPtr input) {
@@ -1230,7 +1230,7 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
   VELOX_CHECK_LT(writerIndex, writerInfo_.size());
   VELOX_CHECK_LT(writerIndex, ioStats_.size());
   VELOX_CHECK_LT(writerIndex, bucketWriters_.size());
-  if (!insertTableHandle_->writeOptions().primaryKey.has_value()) {
+  if (!insertTableHandle_->writeOptions().primaryKeyOptions.has_value()) {
     return createDataFileWriter(writerIndex);
   }
   const auto& info = *writerInfo_[writerIndex];
@@ -1423,7 +1423,7 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
 }
 
 bool PaimonDataSink::canRotate() const {
-  return !insertTableHandle_->writeOptions().primaryKey.has_value();
+  return !insertTableHandle_->writeOptions().primaryKeyOptions.has_value();
 }
 
 } // namespace facebook::velox::connector::paimon

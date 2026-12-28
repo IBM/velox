@@ -165,13 +165,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// first 'metadata.stats-keep-first-n-columns' columns unless that option
     /// is -1, or else the 'metadata.stats-mode' option, which defaults to
     /// 'truncate(16)'. The data files of a primary-key table have other
-    /// columns before those of the table, which PrimaryKey::keyStatsModes
-    /// tells about.
+    /// columns before those of the table, which
+    /// PrimaryKeyOptions::keyStatsModes tells about.
     std::vector<ColumnStatsMode> statsModes;
 
     /// Write settings of a primary-key table, parsed from the table options
     /// as Paimon Java's CoreOptions does.
-    struct PrimaryKey {
+    struct PrimaryKeyOptions {
       /// The primary key columns but the partition columns, in the order of
       /// the primary key. They are columns of the table, never the
       /// _SEQUENCE_NUMBER and _VALUE_KIND columns that data files add. The
@@ -309,7 +309,7 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     };
 
     /// Write settings of a primary-key table, unset for an append-only table.
-    std::optional<PrimaryKey> primaryKey;
+    std::optional<PrimaryKeyOptions> primaryKeyOptions;
 
     /// An index of the values of a column of a data file, which a
     /// 'file-index.<type>.columns' option asks for, and the

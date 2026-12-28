@@ -707,16 +707,17 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
   {
     const auto handle = makeHandle(primaryKeyTableArgs({}));
     const auto& options = handle->writeOptions();
-    ASSERT_TRUE(options.primaryKey.has_value());
-    const auto& primaryKey = options.primaryKey.value();
+    ASSERT_TRUE(options.primaryKeyOptions.has_value());
+    const auto& primaryKeyOptions = options.primaryKeyOptions.value();
     // The data files leave the partition columns out of the keys.
-    EXPECT_THAT(primaryKey.keys, testing::ElementsAre("name", "id"));
+    EXPECT_THAT(primaryKeyOptions.keys, testing::ElementsAre("name", "id"));
     EXPECT_EQ(
-        primaryKey.mergeOptions.mergeEngine, PaimonMergeEngine::kDeduplicate);
-    EXPECT_EQ(primaryKey.rowKindField, std::nullopt);
-    EXPECT_FALSE(primaryKey.ignoreUpdateBefore);
-    EXPECT_FALSE(primaryKey.thinMode);
-    EXPECT_EQ(primaryKey.writeBufferSize, 256 << 20);
+        primaryKeyOptions.mergeOptions.mergeEngine,
+        PaimonMergeEngine::kDeduplicate);
+    EXPECT_EQ(primaryKeyOptions.rowKindField, std::nullopt);
+    EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_FALSE(primaryKeyOptions.thinMode);
+    EXPECT_EQ(primaryKeyOptions.writeBufferSize, 256 << 20);
     EXPECT_THAT(options.bucketKeys, testing::ElementsAre("name", "id"));
     EXPECT_EQ(options.targetFileSize, 128 << 20);
     EXPECT_TRUE(options.restoreBuckets);
@@ -734,13 +735,14 @@ TEST_F(PaimonInsertTableHandleTest, primaryKey) {
         {"write-only", "true"},
     }));
     const auto& options = handle->writeOptions();
-    const auto& primaryKey = options.primaryKey.value();
+    const auto& primaryKeyOptions = options.primaryKeyOptions.value();
     EXPECT_EQ(
-        primaryKey.mergeOptions.mergeEngine, PaimonMergeEngine::kFirstRow);
-    EXPECT_EQ(primaryKey.rowKindField, "kind");
-    EXPECT_TRUE(primaryKey.ignoreUpdateBefore);
-    EXPECT_TRUE(primaryKey.thinMode);
-    EXPECT_EQ(primaryKey.writeBufferSize, 64 << 20);
+        primaryKeyOptions.mergeOptions.mergeEngine,
+        PaimonMergeEngine::kFirstRow);
+    EXPECT_EQ(primaryKeyOptions.rowKindField, "kind");
+    EXPECT_TRUE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_TRUE(primaryKeyOptions.thinMode);
+    EXPECT_EQ(primaryKeyOptions.writeBufferSize, 64 << 20);
     EXPECT_EQ(options.targetFileSize, 1 << 20);
     EXPECT_TRUE(options.restoreBuckets);
 
@@ -800,12 +802,12 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
 
 TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
   using Compaction =
-      PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction;
+      PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction;
   const auto compaction =
       [&](std::unordered_map<std::string, std::string> options) {
         return makeHandle(primaryKeyTableArgs(std::move(options)))
             ->writeOptions()
-            .primaryKey->compaction;
+            .primaryKeyOptions->compaction;
       };
   EXPECT_EQ(compaction({}), Compaction{});
   // The number of levels is one more than the trigger unless set.
@@ -912,7 +914,7 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
     SCOPED_TRACE(testData.debugString());
     const auto handle = makeHandle(primaryKeyTableArgs(testData.options));
     const auto& options = handle->writeOptions();
-    EXPECT_EQ(options.primaryKey->keyStatsModes, testData.keyStatsModes);
+    EXPECT_EQ(options.primaryKeyOptions->keyStatsModes, testData.keyStatsModes);
     EXPECT_EQ(options.statsModes, testData.statsModes);
   }
 }
