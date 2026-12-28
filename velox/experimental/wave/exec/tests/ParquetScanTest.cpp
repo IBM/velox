@@ -886,14 +886,14 @@ TEST_F(ParquetScanTest, nanNotPruned) {
   pushdown.subfieldFiltersMap[common::Subfield("d")] =
       std::make_shared<common::DoubleRange>(
           0, false, true, 0, true, false, false);
-  auto result = AssertQueryBuilder(PlanBuilder(pool_.get())
-                                       .tableScanWithPushDown(type, pushdown)
-                                       .project({"rn"})
-                                       .planNode())
-                    .split(wave::test::copySplit(split))
-                    .copyResults(pool_.get());
-  facebook::velox::test::assertEqualVectors(
-      makeFlatVector<int64_t>(expected), result->childAt(0));
+  // Wave returns the row groups in the order in which they finish.
+  AssertQueryBuilder(PlanBuilder(pool_.get())
+                         .tableScanWithPushDown(type, pushdown)
+                         .project({"rn"})
+                         .planNode())
+      .split(wave::test::copySplit(split))
+      .assertResults(
+          makeRowVector({"rn"}, {makeFlatVector<int64_t>(expected)}));
 }
 
 // Reads uncompressed column chunks from the file directly to pinned memory
