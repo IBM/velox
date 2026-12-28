@@ -79,14 +79,17 @@ std::vector<SortOrder> getSortOrders(const ClusterIndexConfig& config) {
 // Candidate encodings of every key sequence. PartitionedEliasFano stores a
 // level's concatenated runs, which are no longer monotone as a whole. Sequence
 // stores a sequence that grows by a constant step, such as the child offsets of
-// a level whose values each have one child.
-constexpr std::array<EncodingType, 6> kLevelEncodings{
+// a level whose values each have one child. RLE stores a level that repeats a
+// value across consecutive parents, such as the version columns below a key
+// whose values each have one child.
+constexpr std::array<EncodingType, 7> kLevelEncodings{
     EncodingType::Constant,
     EncodingType::EliasFano,
     EncodingType::FixedBitWidth,
     EncodingType::Trivial,
     EncodingType::PartitionedEliasFano,
     EncodingType::Sequence,
+    EncodingType::RLE,
 };
 
 // Returns kLevelEncodings, each at read factor 1.0.

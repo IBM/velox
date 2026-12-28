@@ -875,6 +875,38 @@ TEST_F(TrieKeyReaderTest, picksPartitionedEliasFanoForLongRuns) {
   }
 }
 
+TEST_F(TrieKeyReaderTest, picksRleForRepeatedValuesByDefault) {
+  // Each level-0 value has one child, and level 1 repeats each of its values
+  // across 100 consecutive parents, as a version column below a unique key
+  // does. Read factors without RLE leave the default candidates' choice.
+  constexpr uint64_t kNumRows{1'000};
+  std::vector<std::vector<uint64_t>> columns(2);
+  for (uint64_t row = 0; row < kNumRows; ++row) {
+    columns[0].push_back(row);
+    columns[1].push_back(1'000'000'000'000 + row / 100);
+  }
+  const auto index = build(columns);
+  EXPECT_EQ(index->testingValuesEncodingType(1), EncodingType::RLE);
+  const auto expected = packRows(columns);
+  checkReads(*index, expected);
+  for (const auto& probe :
+       {makeKey({0, 0}),
+        makeKey({250, 1'000'000'000'002}),
+        makeKey({250, 1'000'000'000'003}),
+        makeKey({999, 1'000'000'000'009}),
+        makeKey({1'000, 0})}) {
+    for (const bool inclusive : {true, false}) {
+      EXPECT_EQ(
+          index->seek(probe, inclusive),
+          expectedSeek(expected, probe, inclusive));
+    }
+  }
+  EXPECT_NE(
+      build(columns, {{EncodingType::FixedBitWidth, 1.0}})
+          ->testingValuesEncodingType(1),
+      EncodingType::RLE);
+}
+
 TEST_F(TrieKeyReaderTest, picksSequenceForArithmeticSequences) {
   // Each level-0 value has one child, so the child offsets above level 1 are
   // 0, 1, 2, ..., 100. Level 1 holds one value per parent, which grow by a
