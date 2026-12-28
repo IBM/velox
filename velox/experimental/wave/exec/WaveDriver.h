@@ -336,7 +336,7 @@ class WaveDriver : public exec::SourceOperator {
   std::shared_ptr<WaveBarrier> barrier_;
 
   std::shared_ptr<GpuArena> arena_;
-  std::unique_ptr<GpuArena> deviceArena_;
+  std::shared_ptr<GpuArena> deviceArena_;
 
   // States of 'this' that are not shared with other WaveDrivers, e.g. a
   // partial group by. Destructed after the streams in 'pipelines_'.

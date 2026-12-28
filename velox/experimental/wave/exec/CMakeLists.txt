@@ -12,9 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_wave_stream OperandSet.cpp Wave.cpp)
+add_library(
+  velox_wave_stream
+  ExprKernel.cu
+  Instruction.cpp
+  OperandSet.cpp
+  Vectors.cpp
+  Wave.cpp
+)
 
-target_link_libraries(velox_wave_stream Folly::folly fmt::fmt xsimd)
+target_compile_options(velox_wave_stream PRIVATE ${VELOX_CUDA_DEBUG_FLAGS})
+
+target_link_libraries(
+  velox_wave_stream
+  velox_wave_vector
+  velox_wave_common
+  velox_common_base
+  velox_exec
+  velox_expression
+  velox_type
+  velox_vector
+  Folly::folly
+  fmt::fmt
+  gflags::gflags
+  xsimd
+  CUDA::cudart
+)
 
 add_library(
   velox_wave_exec
@@ -23,8 +46,6 @@ add_library(
   JoinGen.cpp
   LambdaGen.cpp
   HashGen.cpp
-  ExprKernel.cu
-  Instruction.cpp
   RegisterFunctions.cpp
   VarlenFunctions.cpp
   WaveRegistry.cpp
@@ -34,7 +55,6 @@ add_library(
   WavePlan.cpp
   WaveGen.cpp
   WaveOperator.cpp
-  Vectors.cpp
   Values.cpp
   WaveDriver.cpp
   Project.cpp
@@ -42,8 +62,6 @@ add_library(
   WaveHiveDataSource.cpp
   WaveSplitReader.cpp
 )
-
-target_compile_options(velox_wave_exec PRIVATE ${VELOX_CUDA_DEBUG_FLAGS})
 
 target_link_libraries(
   velox_wave_exec

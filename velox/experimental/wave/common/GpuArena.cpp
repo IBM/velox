@@ -62,8 +62,8 @@ void* GpuSlab::allocate(uint64_t bytes) {
   }
   bytes = roundBytes(bytes);
 
-  // First match in the list that can give this many bytes
-  auto lookupItr = freeLookup_.lower_bound(bytes);
+  // The smallest free block that can give this many bytes.
+  auto lookupItr = freeLookup_.lower_bound({bytes, 0});
   if (lookupItr == freeLookup_.end()) {
     VELOX_WAVE_LOG_EVERY_MS(WARNING, 1000)
         << "Cannot find a free block that is large enough to allocate " << bytes
@@ -73,16 +73,14 @@ void* GpuSlab::allocate(uint64_t bytes) {
   }
 
   freeBytes_ -= bytes;
-  auto address = *(lookupItr->second.begin());
-  auto curFreeBytes = lookupItr->first;
-  void* result = reinterpret_cast<void*>(address);
+  const auto [curFreeBytes, address] = *lookupItr;
+  auto block = freeList_.find(address);
   if (curFreeBytes == bytes) {
-    removeFreeBlock(address, curFreeBytes);
-    return result;
+    removeFreeBlock(block);
+  } else {
+    changeFreeBlock(block, address + bytes, curFreeBytes - bytes);
   }
-  addFreeBlock(address + bytes, curFreeBytes - bytes);
-  removeFreeBlock(address, curFreeBytes);
-  return result;
+  return reinterpret_cast<void*>(address); // NOLINT(performance-no-int-to-ptr)
 }
 
 void GpuSlab::free(void* address, uint64_t bytes) {
@@ -90,106 +88,98 @@ void GpuSlab::free(void* address, uint64_t bytes) {
     return;
   }
   bytes = roundBytes(bytes);
-  freeBytes_ += bytes;
 
   const auto curAddr = reinterpret_cast<uint64_t>(address);
-  auto curIter = addFreeBlock(curAddr, bytes);
-  auto prevIter = freeList_.end();
-  uint64_t prevAddr;
-  uint64_t prevBytes;
-  bool mergePrev = false;
-  if (curIter != freeList_.begin()) {
-    prevIter = std::prev(curIter);
-    prevAddr = prevIter->first;
-    prevBytes = prevIter->second;
-    auto prevEndAddr = prevAddr + prevBytes;
+  const auto next = freeList_.lower_bound(curAddr);
+  bool mergeNext = false;
+  if (next != freeList_.end()) {
+    VELOX_CHECK_NE(
+        next->first,
+        curAddr,
+        "Trying to free a memory space that is already freed. Already in free list address {} size {}. Attempted to free address {} size {}",
+        next->first,
+        next->second,
+        curAddr,
+        bytes);
     VELOX_CHECK_LE(
-        prevEndAddr,
+        curAddr + bytes,
+        next->first,
+        "New free node (addr:{} size:{}) overlaps with next free node (addr:{} size:{}) in free list",
+        curAddr,
+        bytes,
+        next->first,
+        next->second);
+    mergeNext = curAddr + bytes == next->first;
+  }
+  auto prev = freeList_.end();
+  bool mergePrev = false;
+  if (next != freeList_.begin()) {
+    prev = std::prev(next);
+    VELOX_CHECK_LE(
+        prev->first + prev->second,
         curAddr,
         "New free node (addr:{} size:{}) overlaps with previous free node (addr:{} size:{}) in free list",
         curAddr,
         bytes,
-        prevAddr,
-        prevBytes);
-    mergePrev = prevEndAddr == curAddr;
+        prev->first,
+        prev->second);
+    mergePrev = prev->first + prev->second == curAddr;
   }
 
-  auto nextItr = std::next(curIter);
-  uint64_t nextAddr;
-  uint64_t nextBytes;
-  bool mergeNext = false;
-  if (nextItr != freeList_.end()) {
-    nextAddr = nextItr->first;
-    nextBytes = nextItr->second;
-    auto curEndAddr = curAddr + bytes;
-    VELOX_CHECK_LE(
-        curEndAddr,
-        nextAddr,
-        "New free node (addr:{} size:{}) overlaps with next free node (addr:{} size:{}) in free list",
-        curAddr,
-        bytes,
-        nextAddr,
-        nextBytes);
-    mergeNext = (curEndAddr == nextAddr);
-  }
-
-  if (!mergePrev && !mergeNext) {
-    return;
-  }
-
+  freeBytes_ += bytes;
   if (mergePrev) {
-    removeFreeBlock(curIter);
-    removeFromLookup(prevAddr, prevBytes);
-    auto newFreeSize = curAddr - prevAddr + bytes;
+    auto newFreeSize = prev->second + bytes;
     if (mergeNext) {
-      removeFreeBlock(nextItr);
-      newFreeSize = nextAddr - prevAddr + nextBytes;
+      newFreeSize += next->second;
+      removeFreeBlock(next);
     }
-    freeList_[prevIter->first] = newFreeSize;
-    freeLookup_[newFreeSize].emplace(prevAddr);
+    changeFreeBlock(prev, prev->first, newFreeSize);
+  } else if (mergeNext) {
+    changeFreeBlock(next, curAddr, bytes + next->second);
+  } else {
+    addFreeBlock(curAddr, bytes);
+  }
+}
+
+void GpuSlab::addFreeBlock(uint64_t address, uint64_t bytes) {
+  if (spareNodes_.empty()) {
+    freeList_.emplace(address, bytes);
+    freeLookup_.emplace(bytes, address);
     return;
   }
+  auto [listNode, lookupNode] = std::move(spareNodes_.back());
+  spareNodes_.pop_back();
+  listNode.key() = address;
+  listNode.mapped() = bytes;
+  freeList_.insert(std::move(listNode));
+  lookupNode.value() = {bytes, address};
+  freeLookup_.insert(std::move(lookupNode));
+}
 
-  if (mergeNext) {
-    VELOX_DCHECK(!mergePrev);
-    removeFreeBlock(nextItr);
-    removeFromLookup(curAddr, bytes);
-    const auto newFreeSize = nextAddr - curAddr + nextBytes;
-    freeList_[curIter->first] = newFreeSize;
-    freeLookup_[newFreeSize].emplace(curAddr);
+void GpuSlab::removeFreeBlock(FreeList::iterator block) {
+  auto lookupNode = freeLookup_.extract({block->second, block->first});
+  auto listNode = freeList_.extract(block);
+  if (spareNodes_.size() < kMaxSpareNodes) {
+    spareNodes_.emplace_back(std::move(listNode), std::move(lookupNode));
   }
 }
 
-void GpuSlab::removeFromLookup(uint64_t addr, uint64_t bytes) {
-  freeLookup_[bytes].erase(addr);
-  if (freeLookup_[bytes].empty()) {
-    freeLookup_.erase(bytes);
-  }
-}
-
-std::map<uint64_t, uint64_t>::iterator GpuSlab::addFreeBlock(
+void GpuSlab::changeFreeBlock(
+    FreeList::iterator block,
     uint64_t address,
     uint64_t bytes) {
-  auto insertResult = freeList_.emplace(address, bytes);
-  VELOX_CHECK(
-      insertResult.second,
-      "Trying to free a memory space that is already freed. Already in free list address {} size {}. Attempted to free address {} size {}",
-      address,
-      freeList_[address],
-      address,
-      bytes);
-  freeLookup_[bytes].emplace(address);
-  return insertResult.first;
-}
-
-void GpuSlab::removeFreeBlock(uint64_t addr, uint64_t bytes) {
-  freeList_.erase(addr);
-  removeFromLookup(addr, bytes);
-}
-
-void GpuSlab::removeFreeBlock(std::map<uint64_t, uint64_t>::iterator& iter) {
-  removeFromLookup(iter->first, iter->second);
-  freeList_.erase(iter);
+  auto lookupNode = freeLookup_.extract({block->second, block->first});
+  lookupNode.value() = {bytes, address};
+  freeLookup_.insert(std::move(lookupNode));
+  if (address == block->first) {
+    block->second = bytes;
+    return;
+  }
+  const auto next = std::next(block);
+  auto listNode = freeList_.extract(block);
+  listNode.key() = address;
+  listNode.mapped() = bytes;
+  freeList_.insert(next, std::move(listNode));
 }
 
 bool GpuSlab::checkConsistency() const {
@@ -200,10 +190,7 @@ bool GpuSlab::checkConsistency() const {
   int64_t freeListTotalBytes = 0;
   while (iter != end) {
     // Lookup list should contain the address
-    auto freeLookupIter = freeLookup_.find(iter->second);
-    if (freeLookupIter == freeLookup_.end() ||
-        freeLookupIter->second.find(iter->first) ==
-            freeLookupIter->second.end()) {
+    if (freeLookup_.count({iter->second, iter->first}) == 0) {
       LOG(WARNING)
           << "GpuSlab::checkConsistency(): freeLookup_ out of sync: Not "
              "containing item from freeList_ {addr:"
@@ -238,16 +225,8 @@ bool GpuSlab::checkConsistency() const {
 
   // Check consistency of lookup list
   int64_t freeLookupTotalBytes = 0;
-  for (auto freeIter = freeLookup_.begin(); freeIter != freeLookup_.end();
-       freeIter++) {
-    if (freeIter->second.empty()) {
-      LOG(ERROR)
-          << "GpuSlab::checkConsistency(): freeLookup_ out of sync: Empty "
-             "address list for size "
-          << freeIter->first;
-      numErrors++;
-    }
-    freeLookupTotalBytes += (freeIter->first * freeIter->second.size());
+  for (const auto& [bytes, address] : freeLookup_) {
+    freeLookupTotalBytes += static_cast<int64_t>(bytes);
   }
 
   // Check consistency of freeList_ and freeLookup_ in terms of bytes
@@ -268,11 +247,11 @@ bool GpuSlab::checkConsistency() const {
 
 std::string GpuSlab::freeLookupStr() {
   std::stringstream lookupStr;
-  for (auto itr = freeLookup_.begin(); itr != freeLookup_.end(); ++itr) {
-    lookupStr << "\n{" << itr->first << "->[";
-    for (auto itrInner = itr->second.begin(); itrInner != itr->second.end();
-         itrInner++) {
-      lookupStr << *itrInner << ", ";
+  for (auto itr = freeLookup_.begin(); itr != freeLookup_.end();) {
+    const auto bytes = itr->first;
+    lookupStr << "\n{" << bytes << "->[";
+    for (; itr != freeLookup_.end() && itr->first == bytes; ++itr) {
+      lookupStr << itr->second << ", ";
     }
     lookupStr << "]}\n";
   }
@@ -299,7 +278,9 @@ GpuArena::GpuArena(
     GpuAllocator* allocator,
     uint64_t standbyCapacity)
     : singleArenaCapacity_(singleArenaCapacity),
-      standbyCapacity_(standbyCapacity),
+      // Memory freed to a caching allocator is fast to get again, and others
+      // can use it meanwhile.
+      standbyCapacity_(allocator->isCaching() ? 0 : standbyCapacity),
       allocator_(allocator) {
   auto arena = std::make_shared<GpuSlab>(
       allocator_->allocate(singleArenaCapacity),
@@ -403,6 +384,13 @@ void GpuArena::free(Buffer* buffer) {
         iter->first + iter->second->byteSize(), addressU64 + buffer->size_);
   }
   iter->second->free(buffer->ptr_, buffer->size_);
+  if (iter->second->empty() && iter->second == currentArena_ &&
+      allocator_->isCaching() && arenas_.size() > 1) {
+    // Keeps a slab that is in use as the current one instead.
+    const auto other =
+        iter == arenas_.begin() ? std::next(iter) : arenas_.begin();
+    currentArena_ = other->second;
+  }
   if (iter->second->empty() && iter->second != currentArena_ &&
       capacity_ - iter->second->byteSize() >= standbyCapacity_) {
     capacity_ -= iter->second->byteSize();
@@ -435,7 +423,7 @@ ArenaStatus GpuArena::checkBuffers() {
       [](Buffer*& left, Buffer*& right) {
         return (uintptr_t)left->ptr_ < (uintptr_t)right->ptr_;
       });
-  for (auto i = 0; i < usedBuffers.size() - 1; ++i) {
+  for (auto i = 0; i + 1 < usedBuffers.size(); ++i) {
     void* end =
         reinterpret_cast<char*>(usedBuffers[i]->ptr_) + usedBuffers[i]->size_;
     if (end > usedBuffers[i + 1]->ptr_) {

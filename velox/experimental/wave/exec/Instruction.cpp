@@ -751,7 +751,8 @@ void runGiveUps(
     WaveStream& stream,
     Executable& exe,
     LaunchControl* control,
-    VarlenAllocator& allocator) {
+    const WaveVector& vector) {
+  auto& allocator = *vector.varlen();
   VELOX_CHECK_GE(
       inst.parallelEntryPoint,
       0,
@@ -808,6 +809,10 @@ void runGiveUps(
       deviceStream.get(),
       args);
   deviceStream->wait();
+  // The kernel wrote the error and counters of the vector's varlen headers on
+  // the device. The headers of other vectors in the block may have host
+  // changes that are not on the device yet.
+  control->refreshHost(*deviceStream, &allocator, vector.varlenHeaderBytes());
   WaveStream::releaseStream(std::move(deviceStream));
   stream.stats().numKernels++;
   if (allocator.giveUpError != 0) {
@@ -847,7 +852,7 @@ AdvanceResult AbstractVarlen::canAdvance(
   ++varlenRetryCounter;
   if (allocator.numGiveUp > 0) {
     ++varlenGiveUpCounter;
-    runGiveUps(*this, stream, *exe, control, allocator);
+    runGiveUps(*this, stream, *exe, control, *vector);
     allocator.numGiveUp = 0;
     allocator.giveUpElements = 0;
     vector->countVarlenUnits();

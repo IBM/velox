@@ -12,27 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_executable(velox_wave_vector_test VectorTest.cpp)
-
-add_test(veloxwave_vector_test velox_wave_vector_test)
+add_executable(velox_wave_vector_test ToVeloxTest.cpp)
 
 target_link_libraries(
   velox_wave_vector_test
   velox_wave_vector
-  velox_type
-  velox_vector
-  Boost::atomic
-  Boost::context
-  Boost::date_time
-  Boost::filesystem
-  Boost::program_options
-  Boost::thread
-  Boost::system
+  velox_wave_common
+  velox_vector_test_lib
   GTest::gtest
   GTest::gtest_main
-  GTest::gmock
   Folly::folly
-  gflags::gflags
-  glog::glog
   fmt::fmt
+  CUDA::cudart
 )
+
+add_test(velox_wave_vector_test velox_wave_vector_test)
+set_tests_properties(velox_wave_vector_test PROPERTIES LABELS cuda_driver)

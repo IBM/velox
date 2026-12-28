@@ -21,8 +21,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "velox/experimental/wave/common/Buffer.h"
 #include "velox/experimental/wave/common/Cuda.h"
@@ -59,7 +61,8 @@ class GpuSlab {
     return freeList_;
   }
 
-  const std::map<uint64_t, std::unordered_set<uint64_t>>& freeLookup() const {
+  /// The free blocks as (size, address).
+  const std::set<std::pair<uint64_t, uint64_t>>& freeLookup() const {
     return freeLookup_;
   }
 
@@ -85,15 +88,21 @@ class GpuSlab {
   static uint64_t roundBytes(uint64_t bytes);
 
  private:
-  std::map<uint64_t, uint64_t>::iterator addFreeBlock(
-      uint64_t addr,
-      uint64_t bytes);
+  using FreeList = std::map<uint64_t, uint64_t>;
+  using FreeLookup = std::set<std::pair<uint64_t, uint64_t>>;
 
-  void removeFromLookup(uint64_t addr, uint64_t bytes);
+  // Nodes kept for later free blocks, so that allocating and freeing do not
+  // malloc.
+  static constexpr size_t kMaxSpareNodes = 1024;
 
-  void removeFreeBlock(uint64_t addr, uint64_t bytes);
+  void addFreeBlock(uint64_t address, uint64_t bytes);
 
-  void removeFreeBlock(std::map<uint64_t, uint64_t>::iterator& itr);
+  void removeFreeBlock(FreeList::iterator block);
+
+  // Changes the address and size of 'block'. Its place in address order must
+  // stay the same.
+  void
+  changeFreeBlock(FreeList::iterator block, uint64_t address, uint64_t bytes);
 
   // Starting address of this slab.
   uint8_t* address_;
@@ -105,11 +114,14 @@ class GpuSlab {
 
   // A sorted list with each entry mapping from free block address to size of
   // the free block
-  std::map<uint64_t, uint64_t> freeList_;
+  FreeList freeList_;
 
-  // A sorted look up structure that stores the block size as key and a set of
-  // addresses of that size as value.
-  std::map<uint64_t, std::unordered_set<uint64_t>> freeLookup_;
+  // The size and address of the blocks in 'freeList_', ordered by size.
+  FreeLookup freeLookup_;
+
+  // Nodes of removed free blocks.
+  std::vector<std::pair<FreeList::node_type, FreeLookup::node_type>>
+      spareNodes_;
 
   GpuAllocator* const allocator_;
 };
@@ -173,7 +185,7 @@ class GpuArena {
 
   void setSizes(uint64_t arenaSize, uint64_t standbyCapacity) {
     singleArenaCapacity_ = arenaSize;
-    standbyCapacity_ = standbyCapacity;
+    standbyCapacity_ = allocator_->isCaching() ? 0 : standbyCapacity;
   }
 
   bool isDevice() const {

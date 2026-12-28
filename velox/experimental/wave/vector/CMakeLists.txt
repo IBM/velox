@@ -12,5 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_wave_vector WaveVector.cpp)
-target_link_libraries(velox_wave_vector velox_vector velox_common_base)
+add_library(velox_wave_vector ToVelox.cpp ToVelox.cu WaveVector.cpp)
+
+target_compile_options(velox_wave_vector PRIVATE ${VELOX_CUDA_DEBUG_FLAGS})
+
+target_link_libraries(
+  velox_wave_vector
+  velox_wave_common
+  velox_vector
+  velox_common_base
+  Folly::folly
+  CUDA::cudart
+)
+
+if(${VELOX_BUILD_TESTING})
+  add_subdirectory(tests)
+endif()

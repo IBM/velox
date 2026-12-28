@@ -944,11 +944,34 @@ void ReadStream::refreshNestedOperands(Stream& stream) {
     auto& host = operands[firstOutputOperandIdx + i];
     // The wrap of a later filter is the executable's, not the vector's.
     auto* indices = host.indices;
-    vector->toOperand(&host);
+    // The Operands of the children are in the control block after the
+    // Operands, sized for the type.
+    Operand* childBegin =
+        i < outputChildren.size() ? outputChildren[i] : nullptr;
+    Operand* childEnd = childBegin;
+    if (childBegin != nullptr) {
+      vector->toOperand(&host, &childEnd, operandDeviceOffset);
+      if (i + 1 < outputChildren.size()) {
+        VELOX_CHECK_LE(
+            childEnd - childBegin,
+            outputChildren[i + 1] - childBegin,
+            "Child Operands of an output must not overrun the next output's: {}, {}",
+            i,
+            vector->type()->toString());
+      }
+    } else {
+      vector->toOperand(&host);
+    }
     host.indices = indices;
     if (deviceOperands != operands) {
       stream.hostToDeviceAsync(
           &deviceOperands[firstOutputOperandIdx + i], &host, sizeof(Operand));
+      if (childEnd > childBegin) {
+        stream.hostToDeviceAsync(
+            reinterpret_cast<char*>(childBegin) + operandDeviceOffset,
+            childBegin,
+            (childEnd - childBegin) * sizeof(Operand));
+      }
     }
   }
 }
@@ -965,7 +988,7 @@ void ReadStream::makeControl() {
   statusBytes_ = bits::roundUp(sizeof(BlockStatus) * numBlocks_, 8);
   auto deviceBytes = statusBytes_ + instructionBytes + info.totalBytes;
   auto control = std::make_unique<LaunchControl>(0, numRows);
-  control->allocate(deviceBytes, waveStream->deviceArena());
+  control->allocate(deviceBytes, waveStream->deviceArenaShared());
   control->params.status = control->deviceData->as<BlockStatus>();
   // The WaveStream may have read another stripe where the nulls differ.
   for (auto* reader : leaves_) {

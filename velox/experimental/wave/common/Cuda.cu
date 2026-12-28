@@ -23,6 +23,7 @@
 #include "velox/experimental/wave/common/HashTable.h"
 
 #include <assert.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -225,10 +226,22 @@ GpuAllocator* getAllocator(Device* /*device*/) {
   return allocator;
 }
 
+namespace {
+std::atomic<GpuAllocator*> deviceAllocatorOverride{nullptr};
+} // namespace
+
 GpuAllocator* getDeviceAllocator(Device* /*device*/) {
+  if (auto* allocator = deviceAllocatorOverride.load()) {
+    return allocator;
+  }
   static auto* allocator = new CudaDeviceAllocator();
   return allocator;
 }
+
+void setDeviceAllocator(GpuAllocator* allocator) {
+  deviceAllocatorOverride = allocator;
+}
+
 GpuAllocator* getHostAllocator(Device* /*device*/) {
   static auto* allocator = new CudaHostAllocator();
   return allocator;
@@ -490,6 +503,9 @@ KernelEntry kernelEntries[200];
 } // namespace
 
 void fillMemory(uint64_t* ptr, int32_t numWords, int32_t seed, bool isDevice) {
+  if (numWords <= 0) {
+    return;
+  }
   if (isDevice) {
     static std::unique_ptr<Stream> fillStream;
     static std::mutex initMutex;
@@ -499,9 +515,10 @@ void fillMemory(uint64_t* ptr, int32_t numWords, int32_t seed, bool isDevice) {
         fillStream = std::make_unique<Stream>();
       }
     }
-    int32_t numBlocks = std::min<int32_t>(numWords / 32, 200);
+    const int32_t numBlocks = std::clamp<int32_t>(numWords / 32, 1, 200);
     fillDevice<<<numBlocks, 256, 0, fillStream->stream()->stream>>>(
         ptr, numWords, seed);
+    CUDA_CHECK(cudaGetLastError());
     fillStream->wait();
   } else {
     for (auto i = 0; i < numWords; ++i) {

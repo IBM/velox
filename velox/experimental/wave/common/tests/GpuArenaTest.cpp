@@ -15,9 +15,14 @@
  */
 
 #include "velox/experimental/wave/common/GpuArena.h"
+#include <cuda_runtime.h> // @manual
 #include <folly/Random.h>
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 #include "velox/common/base/BitUtil.h"
+#include "velox/common/base/tests/GTestUtils.h"
+
+DECLARE_int32(wave_random_fill);
 
 using namespace facebook::velox;
 using namespace facebook::velox::wave;
@@ -130,6 +135,48 @@ TEST_F(GpuArenaTest, slab) {
   EXPECT_TRUE(arena->checkConsistency());
 }
 
+TEST_F(GpuArenaTest, slabMergesFreeBlocks) {
+  constexpr int64_t kBytes = 1024;
+  GpuSlab slab(
+      allocator_->allocate(kArenaCapacityBytes),
+      kArenaCapacityBytes,
+      allocator_.get());
+  // Repeated, so that the free blocks also use the nodes of removed ones.
+  for (auto i = 0; i < 3; ++i) {
+    std::vector<void*> blocks;
+    blocks.reserve(6);
+    for (auto j = 0; j < 6; ++j) {
+      blocks.push_back(slab.allocate(kBytes));
+    }
+    EXPECT_EQ(slab.freeList().size(), 1);
+    // No free neighbor.
+    slab.free(blocks[1], kBytes);
+    slab.free(blocks[3], kBytes);
+    EXPECT_EQ(slab.freeList().size(), 3);
+    EXPECT_TRUE(slab.checkConsistency());
+    VELOX_ASSERT_THROW(slab.free(blocks[1], kBytes), "already freed");
+    // The next one is free.
+    slab.free(blocks[0], kBytes);
+    EXPECT_EQ(slab.freeList().size(), 3);
+    EXPECT_EQ(slab.freeLookup().begin()->first, kBytes);
+    // Both are free.
+    slab.free(blocks[2], kBytes);
+    EXPECT_EQ(slab.freeList().size(), 2);
+    EXPECT_EQ(slab.freeLookup().begin()->first, 4 * kBytes);
+    EXPECT_TRUE(slab.checkConsistency());
+    // The smallest block that fits is split.
+    EXPECT_EQ(slab.allocate(2 * kBytes), blocks[0]);
+    slab.free(blocks[0], 2 * kBytes);
+    // The previous one is free, then both.
+    slab.free(blocks[4], kBytes);
+    EXPECT_EQ(slab.freeList().size(), 2);
+    slab.free(blocks[5], kBytes);
+    EXPECT_EQ(slab.freeList().size(), 1);
+    EXPECT_TRUE(slab.checkConsistency());
+    EXPECT_TRUE(slab.empty());
+  }
+}
+
 TEST_F(GpuArenaTest, buffers) {
   auto arena = std::make_unique<GpuArena>(1 << 20, allocator_.get());
   std::vector<WaveBufferPtr> buffers;
@@ -174,6 +221,80 @@ TEST_F(GpuArenaTest, oversizedSlabServesLaterAllocations) {
 
   second = nullptr;
   first = nullptr;
+}
+
+// Overwriting a small device buffer must not leave a CUDA error for the next
+// launch to report.
+TEST_F(GpuArenaTest, randomFillOfSmallBuffers) {
+  gflags::FlagSaver saver;
+  FLAGS_wave_random_fill = 1;
+  GpuArena arena(1 << 20, getDeviceAllocator(getDevice()));
+  for (const auto bytes : {1, 8, 100, 256, 10'000}) {
+    auto buffer = arena.allocateBytes(bytes);
+    EXPECT_NE(buffer, nullptr);
+    buffer = nullptr;
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess) << bytes;
+  }
+}
+
+TEST_F(GpuArenaTest, cachingAllocator) {
+  // Counts the bytes that are allocated from a caching allocator.
+  class CachingAllocator : public GpuAllocator {
+   public:
+    explicit CachingAllocator(GpuAllocator* base) : base_(base) {}
+
+    void* allocate(size_t bytes) override {
+      allocated += bytes;
+      return base_->allocate(bytes);
+    }
+
+    void free(void* ptr, size_t bytes) override {
+      allocated -= bytes;
+      base_->free(ptr, bytes);
+    }
+
+    bool isDevice() const override {
+      return true;
+    }
+
+    bool isCaching() const override {
+      return true;
+    }
+
+    size_t allocated{0};
+
+   private:
+    GpuAllocator* const base_;
+  };
+
+  constexpr size_t kSlab = 1 << 20;
+  auto* const original = getDeviceAllocator(getDevice());
+  CachingAllocator allocator(original);
+  setDeviceAllocator(&allocator);
+  EXPECT_EQ(getDeviceAllocator(getDevice()), &allocator);
+  setDeviceAllocator(nullptr);
+  EXPECT_EQ(getDeviceAllocator(getDevice()), original);
+  {
+    // Without a caching allocator, 10 slabs would stay.
+    GpuArena arena(kSlab, &allocator, 10 * kSlab);
+    std::vector<WaveBufferPtr> buffers;
+    buffers.reserve(5);
+    for (auto i = 0; i < 4; ++i) {
+      buffers.push_back(arena.allocateBytes(kSlab));
+    }
+    buffers.push_back(arena.allocateBytes(3 * kSlab));
+    EXPECT_EQ(allocator.allocated, 7 * kSlab);
+    // The current slab, the large one, goes too since another has buffers.
+    buffers.pop_back();
+    EXPECT_EQ(allocator.allocated, 4 * kSlab);
+    buffers.clear();
+    EXPECT_EQ(allocator.allocated, kSlab);
+    EXPECT_EQ(arena.retainedSize(), kSlab);
+    auto buffer = arena.allocateBytes(100);
+    EXPECT_NE(buffer, nullptr);
+    EXPECT_EQ(allocator.allocated, kSlab);
+  }
+  EXPECT_EQ(allocator.allocated, 0);
 }
 
 TEST_F(GpuArenaTest, views) {

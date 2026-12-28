@@ -15,15 +15,19 @@
  */
 
 #include "velox/experimental/wave/exec/Wave.h"
+
 #include <folly/stop_watch.h>
 #include <iostream>
+#include <optional>
 #include "velox/experimental/wave/exec/Vectors.h"
+#include "velox/experimental/wave/vector/ToVelox.h"
 
 DEFINE_int32(
     wave_rows_per_thread,
     4,
     "Number of rows per thread in generated kernels");
 DEFINE_bool(wave_timing, true, "Enable Wave perf timers");
+
 DEFINE_int32(
     wave_varlen_units_per_row,
     0,
@@ -437,15 +441,19 @@ void Executable::startTransfer(
     std::vector<WaveVectorPtr>&& outputVectors,
     std::vector<Transfer>&& transfers,
     WaveStream& waveStream) {
+  waveStream.releaseTransfer(outputOperands);
   auto exe = std::make_unique<Executable>();
+  exe->isTransfer = true;
   auto numBlocks = bits::roundUp(waveStream.numRows(), kBlockSize) / kBlockSize;
   exe->waveStream = &waveStream;
-  exe->outputOperands = outputOperands;
+  exe->outputOperands = std::move(outputOperands);
   WaveStream::ExeLaunchInfo info;
   waveStream.exeLaunchInfo(*exe, numBlocks, info);
   exe->output = std::move(outputVectors);
   exe->transfers = std::move(transfers);
   exe->deviceData.push_back(waveStream.arena().allocate<char>(info.totalBytes));
+  exe->operandBlock = std::make_shared<OperandBlock>(
+      exe->deviceData[0], waveStream.arenaShared());
   waveStream.fillOperands(*exe, exe->deviceData[0]->as<char>(), 0, info);
   copyData(exe->transfers);
   auto* device = waveStream.device();
@@ -458,6 +466,23 @@ void Executable::startTransfer(
         }
         waveStream.markLaunch(*stream, *executables[0]);
       });
+}
+
+void WaveStream::releaseTransfer(const OperandSet& operands) {
+  for (auto i = 0; i < executables_.size(); ++i) {
+    auto& exe = executables_[i];
+    if (exe->isTransfer &&
+        OperandSetComparer()(exe->outputOperands, operands)) {
+      operands.forEach([&](int32_t id) {
+        auto it = operandToExecutable_.find(id);
+        if (it != operandToExecutable_.end() && it->second == exe.get()) {
+          operandToExecutable_.erase(it);
+        }
+      });
+      executables_.erase(executables_.begin() + i);
+      return;
+    }
+  }
 }
 
 std::unique_ptr<Executable> WaveStream::recycleExecutable(
@@ -635,12 +660,26 @@ void WaveStream::ensureVector(
            FLAGS_wave_varlen_units_per_row > 0 ? FLAGS_wave_varlen_units_per_row
                                                : allocation.unitsPerRow});
     }
+    // In a launch's control block if one is being prepared.
+    WaveVector::VarlenHeaders headers;
+    const bool inBlock = varlenCursor_ != nullptr;
+    if (inBlock) {
+      const auto numHeaders =
+          WaveVector::numVarlenHeaders(op.varlenLevels, body);
+      VELOX_CHECK_LE(
+          numHeaders,
+          varlenEnd_ - varlenCursor_,
+          "Varlen headers must fit in the control block of the launch");
+      headers = {varlenCursor_, varlenDeviceOffset_, varlenBlock_};
+      varlenCursor_ += numHeaders;
+    }
     vector->prepareVarlen(
         FLAGS_wave_varlen_units_per_row > 0 ? FLAGS_wave_varlen_units_per_row
                                             : op.varlenUnitsPerRow,
         isRetryLaunch_,
         op.varlenLevels,
-        body);
+        body,
+        inBlock ? &headers : nullptr);
   }
 }
 
@@ -740,14 +779,31 @@ void WaveStream::exeLaunchInfo(
     });
   }
   info.numLocalOps = exe.localOperands.size() + exe.outputOperands.size();
-  info.totalBytes =
+  // The Operands of the children of nested local and output vectors follow
+  // the wrap indices, and their varlen headers go to the control block.
+  auto addChildrenAndVarlen = [&](int32_t id) {
+    auto op = operandAt(id);
+    info.childBytes +=
+        sizeof(Operand) * WaveVector::numChildOperands(*op->type);
+    if (op->varlenAllocates || op->varlenMayGiveUp) {
+      int32_t levels = op->varlenLevels;
+      for (const auto& allocation : op->lambdaAllocations) {
+        levels += allocation.levels;
+      }
+      info.numVarlenHeaders += levels;
+    }
+  };
+  exe.localOperands.forEach(addChildrenAndVarlen);
+  exe.outputOperands.forEach(addChildrenAndVarlen);
+  info.totalBytes = static_cast<int32_t>(
+      info.childBytes +
       // Pointer to Operand for input and local Operands and extra wraps.
       sizeof(void*) *
           (info.numLocalOps + exe.inputOperands.size() + info.numExtraWrap) +
       // Flat array of Operand for all but input and extra wrap.
       sizeof(Operand) * info.numLocalOps +
       // Space for the 'indices' for each distinct wrappedAt.
-      (info.localWrap.size() * numBlocks * sizeof(void*));
+      (info.localWrap.size() * numBlocks * sizeof(void*)));
   if (exe.programShared) {
     exe.programShared->getOperatorStates(*this, info.operatorStates);
   }
@@ -757,6 +813,42 @@ namespace {
 template <typename T>
 T* offsetAddress(T* address, int64_t offset) {
   return reinterpret_cast<T*>(reinterpret_cast<char*>(address) + offset);
+}
+
+// Writes 'vector' to 'operand' and its children from 'children' on. Advances
+// 'children' past the Operands that 'type' needs, which may be more than
+// 'vector' has now, e.g. a reader's array before its elements are decoded.
+// The children are rewritten in place when the vector is complete.
+void reserveChildren(
+    const WaveVector& vector,
+    const Type& type,
+    Operand* operand,
+    Operand*& children,
+    int64_t deviceOffset) {
+  auto* begin = children;
+  vector.toOperand(operand, &children, deviceOffset);
+  const auto numReserved = WaveVector::numChildOperands(type);
+  VELOX_CHECK_LE(
+      children - begin,
+      numReserved,
+      "Child Operands of a vector must fit in those of the result type: {}, {}",
+      vector.type()->toString(),
+      type.toString());
+  children = begin + numReserved;
+}
+
+// True if values of 'type' have Operand pointers, e.g. the elements of an
+// array row in Operand::childOverride.
+bool mayReferenceOperands(const Type& type) {
+  if (type.isArray() || type.isMap()) {
+    return true;
+  }
+  for (auto i = 0; i < type.size(); ++i) {
+    if (mayReferenceOperands(*type.childAt(i))) {
+      return true;
+    }
+  }
+  return false;
 }
 } // namespace
 
@@ -782,6 +874,14 @@ void WaveStream::fillOperands(
   exe.deviceOperands = offsetAddress(operandBegin, deviceOffset);
   int32_t* indicesBegin =
       addBytes<int32_t*>(operandBegin, info.numLocalOps * sizeof(Operand));
+  // The Operands of the children of nested vectors follow the wrap indices.
+  Operand* children = addBytes<Operand*>(
+      indicesBegin,
+      static_cast<int32_t>(
+          info.localWrap.size() * info.numBlocks * sizeof(void*)));
+  Operand* childrenEnd = addBytes<Operand*>(children, info.childBytes);
+  exe.outputChildren.clear();
+  exe.operandDeviceOffset = deviceOffset;
   for (auto& [id, ptr] : info.localWrap) {
     info.localWrap[id] = offsetAddress(
         addBytes<int32_t**>(
@@ -800,7 +900,7 @@ void WaveStream::fillOperands(
     ensureVector(*op, exe.intermediates[fill]);
     auto vec = exe.intermediates[fill].get();
     ++fill;
-    vec->toOperand(operandBegin);
+    reserveChildren(*vec, *op->type, operandBegin, children, deviceOffset);
     if (op->wrappedAt != AbstractOperand::kNoWrap) {
       operandBegin->indices = exe.wraps[op->wrappedAt];
       VELOX_CHECK_NOT_NULL(operandBegin->indices);
@@ -812,12 +912,22 @@ void WaveStream::fillOperands(
   exe.firstOutputOperandIdx = exe.intermediates.size();
   exe.output.resize(exe.outputOperands.size());
   fill = 0;
+  // An array result may reference the Operands of input arrays, which are in
+  // the blocks of this or earlier launches of the stream.
+  std::optional<std::vector<OperandBlockPtr>> blocks;
   exe.outputOperands.forEach([&](auto id) {
     auto op = operandAt(id);
     ensureVector(*op, exe.output[fill]);
     auto vec = exe.output[fill].get();
     ++fill;
-    vec->toOperand(operandBegin);
+    exe.outputChildren.push_back(children);
+    reserveChildren(*vec, *op->type, operandBegin, children, deviceOffset);
+    if (mayReferenceOperands(*op->type)) {
+      if (!blocks.has_value()) {
+        blocks = operandBlocks();
+      }
+      vec->setOperandBlocks(*blocks);
+    }
     if (op->wrappedAt != AbstractOperand::kNoWrap) {
       operandBegin->indices = exe.wraps[op->wrappedAt];
       VELOX_CHECK_NOT_NULL(operandBegin->indices);
@@ -827,6 +937,10 @@ void WaveStream::fillOperands(
     ++operandBegin;
   });
 
+  VELOX_CHECK_LE(
+      children - childrenEnd,
+      0,
+      "Child Operands must fit in the space sized for them");
   info.firstExtraWrap = operandPtrBegin - initialOperandBegin;
   if (exe.programShared) {
     exe.programShared->extraWrap().forEach([&](int32_t id) {
@@ -949,6 +1063,18 @@ LaunchControl* WaveStream::prepareProgramLaunch(
         8);
     size += statusBytes;
   }
+  // The VarlenAllocator headers of the launch's variable length results
+  // follow the statuses: the host sets them in the host image, the copy of
+  // the block takes them to the device, and the host reads them back with
+  // the statuses.
+  int32_t numVarlenHeaders = 0;
+  for (const auto& exeInfo : info) {
+    numVarlenHeaders += exeInfo.numVarlenHeaders;
+  }
+  const int32_t varlenOffset = size;
+  const int32_t varlenBytes =
+      numVarlenHeaders * static_cast<int32_t>(sizeof(VarlenLevelHeader));
+  size += varlenBytes;
   // 1 pointer per exe and an exe-dependent data area.
   int32_t operatorStateOffset = size;
   size += exes.size() * sizeof(void*) + operatorStateBytes;
@@ -956,13 +1082,27 @@ LaunchControl* WaveStream::prepareProgramLaunch(
     // The retry continues with the statuses and wraps the device left.
     VELOX_CHECK_NOT_NULL(stream);
     VELOX_CHECK_LE(size, control.hostData->size());
+    // Since the launch, the host has given the varlen headers more space and
+    // cleared their outcome. These go to the device with the block.
+    std::string headers(
+        control.hostData->as<char>() + varlenOffset, varlenBytes);
     control.copyToHost(*stream);
+    memcpy(
+        control.hostData->as<char>() + varlenOffset,
+        headers.data(),
+        varlenBytes);
   } else {
     // Zero initialization is expected, for example for operands and arrays in
     // Operand::indices.
-    control.allocate(size, deviceArena_);
+    control.allocate(size, deviceArenaHolder_);
   }
   control.sharedMemorySize = shared;
+  control.varlenBegin = varlenOffset;
+  control.varlenEnd = varlenOffset + varlenBytes;
+  control.hostReadBegin =
+      varlenBytes == 0 ? 0 : (statusBytes > 0 ? statusOffset : varlenOffset);
+  control.hostReadEnd = varlenBytes == 0 ? 0 : varlenOffset + varlenBytes;
+  control.hostStale = varlenBytes > 0;
   control.params.retryPending = retryPending();
   control.params.launchSeq = ++launchSeq_;
   // Now we fill in the various arrays in the host image and put their device
@@ -1006,6 +1146,10 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   }
   char* operandStart = addBytes<char*>(start, operandOffset);
   VELOX_CHECK_EQ(0, reinterpret_cast<uintptr_t>(operandStart) & 7);
+  varlenCursor_ = addBytes<VarlenLevelHeader*>(start, varlenOffset);
+  varlenEnd_ = varlenCursor_ + numVarlenHeaders;
+  varlenDeviceOffset_ = control.deviceOffset();
+  varlenBlock_ = control.hostData;
   int32_t fill = 0;
   for (auto i = 0; i < exes.size(); ++i) {
     if (isContinue) {
@@ -1039,6 +1183,10 @@ LaunchControl* WaveStream::prepareProgramLaunch(
       ++fill;
     }
   }
+
+  varlenCursor_ = nullptr;
+  varlenEnd_ = nullptr;
+  varlenBlock_.reset();
 
   // Fill in operator states, e.g. hash tables.
   void** operatorStatePtrs = addBytes<void**>(start, operatorStateOffset);
@@ -1074,10 +1222,13 @@ LaunchControl* WaveStream::prepareProgramLaunch(
   return &control;
 }
 
-void LaunchControl::allocate(int32_t size, GpuArena& deviceArena) {
-  deviceData = deviceArena.allocate<char>(size);
+void LaunchControl::allocate(
+    int32_t size,
+    const std::shared_ptr<GpuArena>& deviceArena) {
+  deviceData = deviceArena->allocate<char>(size);
   hostData = getSmallTransferArena().allocate<char>(size);
   memset(hostData->as<char>(), 0, size);
+  block = std::make_shared<OperandBlock>(deviceData, deviceArena);
 }
 
 void LaunchControl::copyToDevice(Stream* stream) {
@@ -1090,6 +1241,66 @@ void LaunchControl::copyToDevice(Stream* stream) {
   copyStream.hostToDeviceAsync(
       deviceData->as<char>(), hostData->as<char>(), hostData->size());
   copyStream.wait();
+}
+
+void LaunchControl::refreshHost(Stream& stream) {
+  if (hostReadEnd > hostReadBegin) {
+    stream.deviceToHostAsync(
+        hostData->as<char>() + hostReadBegin,
+        deviceData->as<char>() + hostReadBegin,
+        hostReadEnd - hostReadBegin);
+    stream.wait();
+  }
+  hostStale = false;
+}
+
+void LaunchControl::refreshHost(
+    Stream& stream,
+    const void* host,
+    int64_t bytes) {
+  const auto offset =
+      reinterpret_cast<const char*>(host) - hostData->as<char>();
+  if (offset < 0 || offset + bytes > hostData->size()) {
+    return;
+  }
+  stream.deviceToHostAsync(
+      hostData->as<char>() + offset, deviceData->as<char>() + offset, bytes);
+  stream.wait();
+}
+
+std::vector<OperandBlockPtr> WaveStream::operandBlocks() const {
+  std::vector<OperandBlockPtr> blocks;
+  for (const auto& [key, controls] : launchControl_) {
+    for (const auto& control : controls) {
+      if (control != nullptr && control->block != nullptr) {
+        blocks.push_back(control->block);
+      }
+    }
+  }
+  for (const auto& exe : executables_) {
+    if (exe != nullptr && exe->operandBlock != nullptr) {
+      blocks.push_back(exe->operandBlock);
+    }
+  }
+  return blocks;
+}
+
+void WaveStream::refreshHostControls() {
+  std::unique_ptr<Stream> stream;
+  for (auto& [key, controls] : launchControl_) {
+    for (auto& control : controls) {
+      if (control == nullptr || !control->hostStale) {
+        continue;
+      }
+      if (stream == nullptr) {
+        stream = streamFromReserve();
+      }
+      control->refreshHost(*stream);
+    }
+  }
+  if (stream != nullptr) {
+    releaseStream(std::move(stream));
+  }
 }
 
 void LaunchControl::copyToDevice(Stream& stream, int64_t begin, int64_t end) {
@@ -1155,26 +1366,37 @@ int32_t WaveStream::getOutput(
     }
   }
   const auto status = copyToHost(control->params.status, numBlocks);
+  std::vector<TransferSource> sources;
+  std::vector<int32_t> transferred;
   for (auto i = 0; i < operands.size(); ++i) {
     auto id = operands[i];
-    // Converting turns the nulls into bits in place, so an operand that is
-    // many results is converted once.
+    // An operand that is many results is copied once.
     auto first = std::find(operands.begin(), operands.begin() + i, id);
     if (first != operands.begin() + i) {
-      vectors[i] = vectors[first - operands.begin()];
       continue;
     }
     auto exe = operandExecutable(id);
     auto ordinal = exe->outputOperands.ordinal(id);
     // The wraps are written on device.
-    Operand operand = exe->operands[exe->firstOutputOperandIdx + ordinal];
-    std::vector<int32_t*> indices;
-    if (operand.indices) {
-      indices = copyToHost(operand.indices, numBlocks);
-      operand.indices = indices.data();
+    sources.push_back(
+        {exe->output[ordinal].get(),
+         exe->operands[exe->firstOutputOperandIdx + ordinal].indices});
+    transferred.push_back(i);
+  }
+  auto results = VeloxTransfer::transfer(
+      sources,
+      numBlocks,
+      status.data(),
+      pool,
+      *operandExecutable(operands[0])->stream);
+  for (auto i = 0; i < transferred.size(); ++i) {
+    vectors[transferred[i]] = std::move(results.at(i));
+  }
+  for (auto i = 0; i < operands.size(); ++i) {
+    auto first = std::find(operands.begin(), operands.begin() + i, operands[i]);
+    if (first != operands.begin() + i) {
+      vectors[i] = vectors[first - operands.begin()];
     }
-    vectors[i] = exe->output[ordinal]->toVelox(
-        &pool, numBlocks, status.data(), &operand);
   }
   return vectors[0]->size();
 }

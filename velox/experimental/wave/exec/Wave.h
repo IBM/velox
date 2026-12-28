@@ -499,6 +499,14 @@ struct Executable {
   // unified memory.
   Operand* deviceOperands{nullptr};
 
+  // The Operands of the children of each output operand, in the host image
+  // of 'operands', and the offset of their device copy.
+  std::vector<Operand*> outputChildren;
+  int64_t operandDeviceOffset{0};
+
+  // The device memory of 'operands' if not in a LaunchControl.
+  OperandBlockPtr operandBlock;
+
   // Index of first output operand in 'operands'.
   int32_t firstOutputOperandIdx{-1};
 
@@ -518,6 +526,10 @@ struct Executable {
 
   // If this represents data transfer, the ranges to transfer.
   std::vector<Transfer> transfers;
+
+  // True for the executable of a transfer of host data (startTransfer()),
+  // which the next transfer into the same operands replaces.
+  bool isTransfer{false};
 
   // The stream on which this is enqueued. Set by
   // WaveStream::installExecutables(). Cleared after the kernel containing this
@@ -848,14 +860,15 @@ class WaveStream {
 
   WaveStream(
       std::shared_ptr<GpuArena> arena,
-      GpuArena& deviceArena,
+      std::shared_ptr<GpuArena> deviceArena,
       const std::vector<std::unique_ptr<AbstractOperand>>* operands,
       OperatorStateMap* stateMap,
       OperatorStateMap* driverStateMap,
       InstructionStatus state,
       int16_t streamIdx)
       : arena_(std::move(arena)),
-        deviceArena_(deviceArena),
+        deviceArenaHolder_(std::move(deviceArena)),
+        deviceArena_(*deviceArenaHolder_),
         operands_(operands),
         taskStateMap_(stateMap),
         driverStateMap_(driverStateMap),
@@ -1040,10 +1053,24 @@ class WaveStream {
     int32_t numExtraWrap{0};
     int32_t firstExtraWrap{0};
     std::vector<void*> operatorStates;
+    // Bytes of the Operands of the children of local and output operands, in
+    // 'totalBytes' after the wrap indices.
+    int32_t childBytes{0};
+    // VarlenAllocator headers of the local and output operands, which go to
+    // the varlen part of the launch's control block, not in 'totalBytes'.
+    int32_t numVarlenHeaders{0};
   };
 
   void
   exeLaunchInfo(Executable& exe, int32_t blocksPerExe, ExeLaunchInfo& info);
+
+  /// Copies the device side of the statuses and VarlenAllocator headers of
+  /// the launches since the last call to their host images. Call when the
+  /// launches are complete, before the host reads their varlen state.
+  void refreshHostControls();
+
+  /// The blocks of Operands of the stream's launches and executables.
+  std::vector<OperandBlockPtr> operandBlocks() const;
 
   /// Writes the Operand pointers, Operands and wrap indices of 'exe' at
   /// 'start'. 'deviceOffset' is added to addresses inside the written block,
@@ -1095,6 +1122,11 @@ class WaveStream {
   /// Initializes 'state' to the device side state for 'inst'. Returns after
   /// 'state' is ready to use on device.
   void makeHashBuild(AbstractHashBuild& inst, HashTableHolder& state);
+
+  /// Drops the executable of the previous transfer of host data into
+  /// 'operands' with its vectors, if 'this' has one. Called when a new transfer
+  /// replaces the vectors or when the results made from them are consumed.
+  void releaseTransfer(const OperandSet& operands);
 
   std::unique_ptr<Executable> recycleExecutable(
       Program* program,
@@ -1207,6 +1239,10 @@ class WaveStream {
     return arena_;
   }
 
+  const std::shared_ptr<GpuArena>& deviceArenaShared() const {
+    return deviceArenaHolder_;
+  }
+
  private:
   // true if 'op' is nullable in the context of 'this'.
   bool isNullable(const AbstractOperand& op) const;
@@ -1238,6 +1274,8 @@ class WaveStream {
   std::shared_ptr<GpuArena> arena_;
 
   // Device memory.
+  // Owns 'deviceArena_', which results may outlive the stream with.
+  std::shared_ptr<GpuArena> deviceArenaHolder_;
   GpuArena& deviceArena_;
 
   const std::vector<std::unique_ptr<AbstractOperand>>* const operands_;
@@ -1316,6 +1354,14 @@ class WaveStream {
   // previous launch. Variable length results then keep their state.
   bool isRetryLaunch_{false};
 
+  // The next free VarlenAllocator header slot of the launch being prepared,
+  // the end of its slots, the device offset and the host image of its control
+  // block. nullptr when not preparing a launch.
+  VarlenLevelHeader* varlenCursor_{nullptr};
+  VarlenLevelHeader* varlenEnd_{nullptr};
+  int64_t varlenDeviceOffset_{0};
+  WaveBufferPtr varlenBlock_;
+
   // Unified memory for retryPending().
   WaveBufferPtr retryPending_;
 
@@ -1374,7 +1420,7 @@ struct LaunchControl {
 
   /// Allocates 'deviceData' from 'deviceArena' and a zeroed pinned host image
   /// of the same size.
-  void allocate(int32_t size, GpuArena& deviceArena);
+  void allocate(int32_t size, const std::shared_ptr<GpuArena>& deviceArena);
 
   /// Returns the address in 'deviceData' for 'hostAddress' in 'hostData'.
   template <typename T>
@@ -1407,12 +1453,36 @@ struct LaunchControl {
   /// Copies 'deviceData' to 'hostData' after the work on 'stream' is done.
   void copyToHost(Stream& stream);
 
+  /// Copies bytes ['hostReadBegin', 'hostReadEnd') of 'deviceData' to
+  /// 'hostData' and waits. The launch's work must be complete.
+  void refreshHost(Stream& stream);
+
+  /// Copies the 'bytes' of 'deviceData' that correspond to 'host' in
+  /// 'hostData' and waits. Does nothing if 'host' is not in 'hostData'.
+  void refreshHost(Stream& stream, const void* host, int64_t bytes);
+
+  // The part of the block that the host reads after the launch: the
+  // statuses, if the launch has them, and the VarlenAllocator headers, which
+  // follow them. Empty if the launch has no headers.
+  int32_t hostReadBegin{0};
+  int32_t hostReadEnd{0};
+
+  // The VarlenAllocator headers of the launch.
+  int32_t varlenBegin{0};
+  int32_t varlenEnd{0};
+
+  // True if the host image of the read part is older than the device's.
+  bool hostStale{false};
+
   // Storage for all the above in contiguous device memory.
   WaveBufferPtr deviceData;
 
   // Pinned host image of 'deviceData'. The host writes the control info here,
   // with pointers to 'deviceData', and copies it to 'deviceData'.
   WaveBufferPtr hostData;
+
+  // 'deviceData' and 'hostData' for results that reference their Operands.
+  OperandBlockPtr block;
 
   /// Staging for device side temp storage.
   ResultStaging tempStaging;

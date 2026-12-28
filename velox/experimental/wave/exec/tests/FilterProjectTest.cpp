@@ -26,6 +26,7 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/Wave.h"
+#include "velox/experimental/wave/vector/ToVelox.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -423,7 +424,8 @@ TEST_F(FilterProjectTest, resumeKeepsEachProgramLabel) {
   auto* device = wave::getDevice();
   auto arena =
       std::make_shared<wave::GpuArena>(4'096, wave::getAllocator(device));
-  wave::GpuArena deviceArena(4'096, wave::getDeviceAllocator(device));
+  auto deviceArena =
+      std::make_shared<wave::GpuArena>(4'096, wave::getDeviceAllocator(device));
   const std::vector<std::unique_ptr<wave::AbstractOperand>> operands;
   wave::WaveStream stream(
       arena, deviceArena, &operands, nullptr, nullptr, {}, 0);
@@ -808,6 +810,90 @@ TEST_F(FilterProjectTest, arrayInstallments) {
     SCOPED_TRACE(elementType->toString());
     testArrayInstallments(elementType);
   }
+}
+
+// Results go to host through the transfer kernels, also for arrays written in
+// installments, maps, strings that are not inline, structs and rows that a
+// filter dropped.
+TEST_F(FilterProjectTest, pinnedOutput) {
+  constexpr int32_t kSize = 1'000;
+  auto data = makeRowVector({
+      makeArrays(ARRAY(BIGINT()), kSize, 6, 0),
+      makeArrays(
+          ROW({{"c0", BIGINT()}, {"c1", VARCHAR()}, {"c2", BIGINT()}}),
+          kSize,
+          5,
+          1),
+      makeMapVector<int64_t, int64_t>(
+          kSize,
+          [](auto row) { return row % 4; },
+          [](auto index) { return index; },
+          [](auto index) { return index * 2; },
+          nullEvery(9)),
+      makeFlatVector<std::string>(
+          kSize,
+          [](auto row) { return fmt::format("longer than an inline {}", row); },
+          nullEvery(5)),
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+  });
+  const std::vector<std::string> projections = {
+      "concat(c0, reverse(c0))",
+      "c1",
+      "map_keys(c2)",
+      "c2",
+      "c3",
+      "concat(c3, '/')",
+      "c4 * 2"};
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .filter("c4 % 3 <> 1")
+                  .project(projections)
+                  .planNode();
+  gflags::FlagSaver saver;
+  FLAGS_wave_varlen_units_per_row = 1;
+  const auto before = wave::VeloxTransfer::stats();
+  assertSameAsCpu(plan);
+  const auto after = wave::VeloxTransfer::stats();
+  const auto numTransfers = after.numTransfers - before.numTransfers;
+  EXPECT_GT(numTransfers, 0);
+  EXPECT_EQ(
+      after.numColumns - before.numColumns,
+      numTransfers * static_cast<int64_t>(projections.size()));
+}
+
+// The copy to host handles a level of nesting at a time, so the depth of a type
+// is not limited.
+TEST_F(FilterProjectTest, pinnedOutputDeepNesting) {
+  constexpr int32_t kSize = 600;
+  auto testLevels = [&](int32_t numLevels) {
+    SCOPED_TRACE(numLevels);
+    VectorPtr nested = makeFlatVector<std::string>(kSize, [](auto row) {
+      return fmt::format("longer than an inline {}", row);
+    });
+    // Two elements in every other array, none in the rest.
+    std::vector<vector_size_t> offsets(kSize);
+    for (auto row = 0; row < kSize; ++row) {
+      offsets[row] = 2 * ((row + 1) / 2);
+    }
+    for (auto level = 0; level < numLevels; ++level) {
+      if (level > 0) {
+        nested = makeRowVector({nested});
+      }
+      nested = makeArrayVector(offsets, nested);
+    }
+    auto data = makeRowVector(
+        {nested, makeFlatVector<int64_t>(kSize, [](auto row) { return row; })});
+    auto plan =
+        PlanBuilder().values({data}).project({"c0", "c1 + 1"}).planNode();
+    const auto before = wave::VeloxTransfer::stats();
+    assertSameAsCpu(plan);
+    const auto after = wave::VeloxTransfer::stats();
+    const auto numTransfers = after.numTransfers - before.numTransfers;
+    EXPECT_GT(numTransfers, 0);
+    EXPECT_EQ(after.numColumns - before.numColumns, numTransfers * 2);
+  };
+  testLevels(2);
+  testLevels(8);
 }
 
 // Functions registered with type variables, on nested types.

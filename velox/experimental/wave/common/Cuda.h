@@ -221,6 +221,12 @@ class GpuAllocator {
     return false;
   }
 
+  /// True if freed memory stays allocated in a cache that others allocate from
+  /// too. Users then need no cache of their own.
+  virtual bool isCaching() const {
+    return false;
+  }
+
   class Deleter;
 
   template <typename T>
@@ -240,6 +246,12 @@ GpuAllocator* getAllocator(Device* device);
 
 // Returns an allocator that produces device memory on current device.
 GpuAllocator* getDeviceAllocator(Device* device);
+
+/// Makes getDeviceAllocator() return 'allocator', e.g. one that shares its
+/// memory with another library in the process. nullptr restores the default.
+/// Call before the first use of Wave: arenas keep the allocator they were made
+/// with. 'allocator' must stay valid for the rest of the process.
+void setDeviceAllocator(GpuAllocator* allocator);
 
 /// Returns an allocator that produces pinned host memory.
 GpuAllocator* getHostAllocator(Device* device);

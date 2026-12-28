@@ -48,7 +48,8 @@ void destroyAfterDeviceFault() {
   spec.filePath = "/tmp/storeToInvalid.cu";
   auto module = CompiledModule::create(spec);
   auto arena = std::make_shared<GpuArena>(1 << 20, getAllocator(device));
-  GpuArena deviceArena(1 << 20, getDeviceAllocator(device));
+  auto deviceArena =
+      std::make_shared<GpuArena>(1 << 20, getDeviceAllocator(device));
   std::vector<std::unique_ptr<AbstractOperand>> operands;
   OperatorStateMap taskStates;
   OperatorStateMap driverStates;
@@ -75,6 +76,54 @@ TEST_F(WaveStreamTest, destroyAfterDeviceFault) {
       },
       testing::ExitedWithCode(0),
       "");
+}
+
+// The live bytes of 'arena': its slabs less their free bytes.
+int64_t liveBytes(GpuArena& arena) {
+  int64_t free = 0;
+  for (const auto& [address, slab] : arena.slabs()) {
+    free += static_cast<int64_t>(slab->freeBytes());
+  }
+  return static_cast<int64_t>(arena.retainedSize()) - free;
+}
+
+// Host data transferred into the same operand batch after batch, as a Wave
+// segment that resumes after Velox operators gets its input, is held only for
+// the batch that uses it.
+TEST_F(WaveStreamTest, repeatedTransferReleasesPrevious) {
+  auto* device = getDevice();
+  setDevice(device);
+  auto arena = std::make_shared<GpuArena>(1 << 28, getAllocator(device));
+  auto deviceArena =
+      std::make_shared<GpuArena>(1 << 20, getDeviceAllocator(device));
+  std::vector<std::unique_ptr<AbstractOperand>> operands;
+  operands.push_back(std::make_unique<AbstractOperand>(0, BIGINT(), "input"));
+  OperatorStateMap taskStates;
+  OperatorStateMap driverStates;
+  WaveStream stream(
+      arena,
+      deviceArena,
+      &operands,
+      &taskStates,
+      &driverStates,
+      InstructionStatus{},
+      0);
+  constexpr int32_t kNumRows = 1 << 19;
+  stream.setNumRows(kNumRows);
+  OperandSet input;
+  input.add(0);
+  int64_t afterFirst = 0;
+  for (int32_t batch = 0; batch < 20; ++batch) {
+    std::vector<WaveVectorPtr> vectors;
+    vectors.push_back(std::make_unique<WaveVector>(BIGINT(), *arena));
+    vectors.back()->resize(kNumRows, false);
+    Executable::startTransfer(input, std::move(vectors), {}, stream);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    if (batch == 0) {
+      afterFirst = liveBytes(*arena);
+    }
+  }
+  EXPECT_LT(liveBytes(*arena), 2 * afterFirst);
 }
 
 } // namespace

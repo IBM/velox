@@ -2647,6 +2647,46 @@ TEST_F(NimbleScanTest, arrayElementsInExpressions) {
                4 * kVectorSize, [](auto row) { return row; })}));
 }
 
+// Reads two array columns into one expression. Each array gets the Operand of
+// its elements only after the scan decodes them.
+TEST_F(NimbleScanTest, twoArraysInExpression) {
+  constexpr int32_t kVectorSize = 2'500;
+  for (auto i = 0; i < 2; ++i) {
+    const int64_t first = i * kVectorSize;
+    vectors_.push_back(makeRowVector(
+        {"a", "b"},
+        {makeArrayVector<int64_t>(
+             kVectorSize,
+             [&](auto row) { return (first + row) % 4; },
+             [&](auto row, auto index) { return (first + row) * 10 + index; }),
+         makeArrayVector<int64_t>(
+             kVectorSize,
+             [&](auto row) { return (first + row) % 3; },
+             [&](auto row, auto index) {
+               return -(first + row) * 10 - index;
+             })}));
+  }
+  auto split = writeFile(
+      vectors_, {openLayout(ARRAY(BIGINT())), openLayout(ARRAY(BIGINT()))}, 2);
+  std::vector<std::vector<int64_t>> expected;
+  for (int64_t row = 0; row < 2 * kVectorSize; ++row) {
+    auto& values = expected.emplace_back();
+    for (auto index = 0; index < row % 4; ++index) {
+      values.push_back(row * 10 + index);
+    }
+    for (auto index = 0; index < row % 3; ++index) {
+      values.push_back(-row * 10 - index);
+    }
+  }
+  auto plan = PlanBuilder(pool_.get())
+                  .tableScan(asRowType(vectors_[0]->type()))
+                  .project({"concat(a, b)"})
+                  .planNode();
+  AssertQueryBuilder(plan)
+      .split(wave::test::copySplit(split))
+      .assertResults(makeRowVector({makeArrayVector<int64_t>(expected)}));
+}
+
 // Reads arrays with offsets (Nimble ArrayWithOffsets), which store a run of
 // equal arrays once: at the top level, in a nullable struct, as the values of
 // a map, and as the values of a flat map read as a struct.
