@@ -127,6 +127,17 @@ if(VELOX_ENABLE_BENCHMARKS AND NIMBLE_BUILD_TESTING)
     fsst
   )
 
+  add_executable(nimble_delta_benchmark DeltaBenchmark.cpp BenchmarkUtils.h)
+
+  target_link_libraries(
+    nimble_delta_benchmark
+    nimble_encodings
+    nimble_common
+    Folly::follybenchmark
+    Folly::folly
+    velox_memory
+  )
+
   add_executable(nimble_huffman_benchmark HuffmanBenchmark.cpp HuffmanBenchmarkData.h)
 
   target_link_libraries(

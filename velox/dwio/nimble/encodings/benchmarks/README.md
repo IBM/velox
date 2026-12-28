@@ -96,7 +96,7 @@ Output columns:
 | `rle_benchmark` | RLE, and its view: create, reads and `lowerBound` | All |
 | `huffman_benchmark` | Huffman, and its view: create, reads and `lowerBound` | 8 to 64-bit integers |
 | `dictionary_benchmark` | Dictionary | All except bool |
-| `delta_benchmark` | Delta | Integer |
+| `delta_benchmark` | Delta, and the DeltaBlock view: create, reads and `lowerBound` | Integer |
 | `constant_benchmark` | Constant | All |
 | `mainly_constant_benchmark` | MainlyConstant | All except bool |
 | `varint_benchmark` | Varint | 32/64-bit numeric |
