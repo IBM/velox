@@ -108,6 +108,78 @@ void WaveVector::resize(
   }
 }
 
+namespace {
+template <typename T>
+void copyValue(
+    const BaseVector& source,
+    vector_size_t row,
+    WaveVector& result) {
+  result.values<T>()[0] = source.as<SimpleVector<T>>()->valueAt(row);
+}
+} // namespace
+
+// static
+std::unique_ptr<WaveVector> WaveVector::createFromValue(
+    const BaseVector& source,
+    vector_size_t row,
+    GpuArena& arena) {
+  auto result = std::make_unique<WaveVector>(source.type(), arena);
+  const bool isNull = source.isNullAt(row);
+  result->resize(1, isNull);
+  if (isNull) {
+    result->nulls()[0] = kNull;
+    if (source.typeKind() == TypeKind::ROW) {
+      result->ensureFields(false);
+    }
+    return result;
+  }
+  switch (source.typeKind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::BOOLEAN:
+      copyValue<bool>(source, row, *result);
+      break;
+    case TypeKind::TINYINT:
+      copyValue<int8_t>(source, row, *result);
+      break;
+    case TypeKind::SMALLINT:
+      copyValue<int16_t>(source, row, *result);
+      break;
+    case TypeKind::INTEGER:
+      copyValue<int32_t>(source, row, *result);
+      break;
+    case TypeKind::BIGINT:
+      copyValue<int64_t>(source, row, *result);
+      break;
+    case TypeKind::HUGEINT:
+      copyValue<int128_t>(source, row, *result);
+      break;
+    case TypeKind::REAL:
+      copyValue<float>(source, row, *result);
+      break;
+    case TypeKind::DOUBLE:
+      copyValue<double>(source, row, *result);
+      break;
+    case TypeKind::TIMESTAMP:
+      copyValue<Timestamp>(source, row, *result);
+      break;
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY: {
+      const auto string =
+          source.as<SimpleVector<velox::StringView>>()->valueAt(row);
+      const auto size = static_cast<int32_t>(string.size());
+      auto bytes = arena.allocateBytes(std::max<int32_t>(size, 1));
+      std::memcpy(bytes->as<char>(), string.data(), size);
+      result->values<StringView>()[0].init(bytes->as<char>(), size);
+      result->addStringBuffer(std::move(bytes));
+      break;
+    }
+    default:
+      VELOX_USER_FAIL(
+          "Constant of a complex type not supported in a Wave vector: {}",
+          source.type()->toString());
+  }
+  return result;
+}
+
 void WaveVector::toOperand(Operand* operand) const {
   toOperand(operand, nullptr, 0);
 }

@@ -452,6 +452,63 @@ TEST_F(PageSerializationTest, rowsLargerThanChunkWithEmptyPool) {
   checkRows(input, destinations, 0, read(type, pages, 10'000));
 }
 
+// A page whose header or segment table would make the reader leave its buffers
+// is rejected.
+TEST_F(PageSerializationTest, invalidPages) {
+  const auto type = ROW({{"rowNumber", BIGINT()}, {"string", VARCHAR()}});
+  const auto input = makeInput(type, 100);
+  const auto makePage = [&]() {
+    PageWriter writer(type, 1, PageWriterOptions{}, *arena_);
+    append(writer, input, std::vector<int32_t>(100, 0), 0, 100);
+    writer.flush();
+    return writer.takePages(0)[0];
+  };
+  const auto expectRejected = [&](const std::string& message, auto corrupt) {
+    SCOPED_TRACE(message);
+    auto page = makePage();
+    corrupt(*page, *page->fixed->as<PageHeader>());
+    PageReader reader(type, *arena_);
+    // The first page gives the capacity of the pages.
+    reader.addPage(makePage());
+    VELOX_ASSERT_THROW(reader.addPage(page), message);
+    EXPECT_EQ(reader.numRowsLeft(), 100);
+  };
+  const auto entry = [](SerializedPage& page) {
+    return const_cast<uint32_t*>(page.segment(0));
+  };
+  expectRejected("Page of another row type", [](auto&, auto& header) {
+    ++header.typeFingerprint;
+  });
+  expectRejected(
+      "Wave page capacity", [](auto&, auto& header) { header.capacity *= 2; });
+  expectRejected("Wave page segment count", [](auto&, auto& header) {
+    header.maxSegments *= 2;
+  });
+  expectRejected("Wave page segment stride", [](auto&, auto& header) {
+    ++header.segmentStride;
+  });
+  expectRejected("Wave page segment table offset", [](auto&, auto& header) {
+    header.segmentTableOffset = 1 << 30;
+  });
+  expectRejected("Fixed part of a Wave page too small", [&](auto& page, auto&) {
+    auto fixed = arena_->allocateBytes(sizeof(PageHeader));
+    memcpy(
+        fixed->template as<char>(),
+        page.fixed->template as<char>(),
+        sizeof(PageHeader));
+    page.fixed = std::move(fixed);
+  });
+  expectRejected("Rows of a segment outside", [&](auto& page, auto&) {
+    entry(page)[kSegmentFirstRow] = ~0U;
+  });
+  expectRejected("Segment in a missing chunk", [&](auto& page, auto&) {
+    entry(page)[kSegmentChunk] = 1;
+  });
+  expectRejected("Stream outside of the chunk", [&](auto& page, auto&) {
+    entry(page)[kSegmentStreams] = ~0U;
+  });
+}
+
 TEST_F(PageSerializationTest, nextNeedsPositiveMaxRows) {
   const auto type = ROW({{"rowNumber", BIGINT()}});
   const auto input = makeInput(type, 10);
@@ -521,6 +578,105 @@ TEST_F(PageSerializationTest, rowsLargerThanChunk) {
         destination,
         read(type, writer.takePages(destination), 1'000));
   }
+}
+
+TEST_F(PageSerializationTest, wrappedColumns) {
+  const auto type = allTypes();
+  constexpr int32_t kNumRows = 1'000;
+  const auto input = makeInput(type, kNumRows);
+  auto batch = toWave(input);
+  Operand root{};
+  batch->toOperand(&root);
+  const auto numColumns = type->size();
+  auto columnBuffer = arena_->allocate<Operand>(numColumns);
+  auto* columns = columnBuffer->as<Operand>();
+  std::copy(root.children, root.children + numColumns, columns);
+
+  // The columns after the row number read the rows in reverse, with a null
+  // for every 13th row. The second block has no indices, so its rows are
+  // not wrapped.
+  constexpr int32_t kNumBlocks = (kNumRows + kBlockSize - 1) / kBlockSize;
+  auto indexBuffer = arena_->allocate<int32_t>(kNumBlocks * kBlockSize);
+  auto blockBuffer = arena_->allocate<int32_t*>(kNumBlocks);
+  auto* blocks = blockBuffer->as<int32_t*>();
+  auto expectedIndices = allocateIndices(kNumRows, pool());
+  auto* rawIndices = expectedIndices->asMutable<vector_size_t>();
+  auto expectedNulls = allocateNulls(kNumRows, pool());
+  auto* rawNulls = expectedNulls->asMutable<uint64_t>();
+  for (int32_t block = 0; block < kNumBlocks; ++block) {
+    blocks[block] =
+        block == 1 ? nullptr : indexBuffer->as<int32_t>() + block * kBlockSize;
+  }
+  for (int32_t row = 0; row < kNumRows; ++row) {
+    const int32_t block = row / kBlockSize;
+    if (block == 1) {
+      rawIndices[row] = row;
+      continue;
+    }
+    const bool isNull = row % 13 == 0;
+    const int32_t index = isNull ? kNullIndex : kNumRows - 1 - row;
+    blocks[block][row % kBlockSize] = index;
+    rawIndices[row] = isNull ? 0 : index;
+    bits::setNull(rawNulls, row, isNull);
+  }
+  std::vector<VectorPtr> expectedColumns{input->childAt(0)};
+  for (int32_t column = 1; column < numColumns; ++column) {
+    columns[column].indices = blocks;
+    expectedColumns.push_back(
+        BaseVector::wrapInDictionary(
+            expectedNulls, expectedIndices, kNumRows, input->childAt(column)));
+  }
+  const auto expected = makeRowVector(type->names(), expectedColumns);
+
+  std::vector<int32_t> destinations(kNumRows);
+  for (auto row = 0; row < kNumRows; ++row) {
+    destinations[row] = row % 2;
+  }
+  auto deviceDestinations = arena_->allocate<int32_t>(kNumRows);
+  std::copy(
+      destinations.begin(),
+      destinations.end(),
+      deviceDestinations->as<int32_t>());
+  PageWriter writer(type, 2, PageWriterOptions{}, *arena_);
+  writer.append(columns, kNumRows, deviceDestinations->as<int32_t>(), *stream_);
+  writer.flush();
+
+  for (int32_t destination = 0; destination < 2; ++destination) {
+    checkRows(
+        expected,
+        destinations,
+        destination,
+        read(type, writer.takePages(destination), 10'000));
+  }
+}
+
+TEST_F(PageSerializationTest, targetPageBytes) {
+  const auto type = allTypes();
+  const auto input = makeInput(type, 2'000);
+  const std::vector<int32_t> destinations(input->size(), 0);
+
+  auto writePages = [&](int64_t targetPageBytes) {
+    PageWriterOptions options;
+    options.targetPageBytes = targetPageBytes;
+    PageWriter writer(type, 1, options, *arena_);
+    for (int32_t begin = 0; begin < input->size(); begin += 50) {
+      append(writer, input, destinations, begin, begin + 50);
+    }
+    writer.flush();
+    return writer.takePages(0);
+  };
+
+  const auto unlimited = writePages(0);
+  ASSERT_EQ(unlimited.size(), 1);
+  constexpr int64_t kTargetBytes = 64 << 10;
+  const auto limited = writePages(kTargetBytes);
+  ASSERT_GT(limited.size(), 2);
+  for (int32_t i = 0; i + 1 < limited.size(); ++i) {
+    const auto& header = limited[i]->header();
+    PageLayout layout(type, header.capacity, header.maxSegments);
+    EXPECT_GE(limited[i]->numBytes(layout), kTargetBytes);
+  }
+  checkRows(input, destinations, 0, read(type, limited, 10'000));
 }
 
 } // namespace

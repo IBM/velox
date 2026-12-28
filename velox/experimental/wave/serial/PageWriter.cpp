@@ -121,6 +121,10 @@ void PageWriter::closePage(int32_t destination) {
 bool PageWriter::isNearlyFull(const SerializedPage& page) const {
   const auto& header = page.header();
   const auto chunk = static_cast<int32_t>(header.heapWord >> kHeapChunkShift);
+  if (options_.targetPageBytes > 0 &&
+      page.numBytes(layout_) >= options_.targetPageBytes) {
+    return true;
+  }
   return static_cast<double>(header.rowCounter) >=
       options_.closeFraction * static_cast<double>(header.capacity) ||
       static_cast<double>(header.segmentCounter) >=
@@ -164,7 +168,16 @@ void PageWriter::append(
     const int32_t* destinations,
     Stream& stream) {
   VELOX_CHECK(input.type()->equivalent(*layout_.type()));
-  const auto numRows = input.size();
+  Operand root{};
+  input.toOperand(&root);
+  append(root.children, input.size(), destinations, stream);
+}
+
+void PageWriter::append(
+    const Operand* columns,
+    int32_t numRows,
+    const int32_t* destinations,
+    Stream& stream) {
   if (numRows == 0) {
     return;
   }
@@ -173,15 +186,13 @@ void PageWriter::append(
       openPage(destination, 0);
     }
   }
-  Operand root{};
-  input.toOperand(&root);
   auto rowState = arena_.allocate<uint8_t>(numRows);
 
   PageWriteParams params{};
   params.nodes = layout_.deviceNodes(arena_);
   params.numNodes = static_cast<int32_t>(layout_.nodes().size());
   params.numStreams = layout_.numStreams();
-  params.columns = root.children;
+  params.columns = columns;
   params.destinations = destinations;
   params.rowState = rowState->as<uint8_t>();
   params.numRows = numRows;

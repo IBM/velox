@@ -35,7 +35,9 @@ class PageReader {
   PageReader(RowTypePtr type, GpuArena& arena);
 
   /// Adds 'page' after the pages added before. All pages have the capacity
-  /// and number of segments of the first.
+  /// and number of segments of the first. Throws if the page does not have
+  /// the row type of 'this' or its header or segments are not valid, see
+  /// PageLayout::checkPage().
   void addPage(SerializedPagePtr page);
 
   /// Rows of the added pages not yet returned by next().
@@ -63,11 +65,10 @@ class PageReader {
 
   std::vector<Range> takeRanges(int32_t maxRows);
 
-  const PageLayout& layoutFor(const std::vector<Range>& ranges);
-
   const RowTypePtr type_;
   GpuArena& arena_;
   std::deque<PendingPage> pages_;
+  // Layout of the pages, from the header of the first.
   std::unique_ptr<PageLayout> layout_;
 };
 

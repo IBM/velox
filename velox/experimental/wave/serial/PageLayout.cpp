@@ -194,9 +194,81 @@ void PageLayout::initHeader(PageHeader& header) const {
   header.segmentTableOffset = segmentTableOffset_;
 }
 
+void PageLayout::checkPage(const SerializedPage& page) const {
+  VELOX_CHECK_GE(
+      page.fixed->size(), sizeof(PageHeader), "Wave page without a header");
+  const auto& header = page.header();
+  VELOX_CHECK_EQ(header.magic, kPageMagic, "Not a Wave page");
+  VELOX_CHECK_EQ(header.version, kPageVersion, "Wave page version");
+  VELOX_CHECK_EQ(
+      header.typeFingerprint, fingerprint_, "Page of another row type");
+  VELOX_CHECK_EQ(header.capacity, capacity_, "Wave page capacity");
+  VELOX_CHECK_EQ(header.maxSegments, maxSegments_, "Wave page segment count");
+  VELOX_CHECK_EQ(header.numStreams, numStreams_, "Wave page stream count");
+  VELOX_CHECK_EQ(
+      header.segmentStride, segmentStride(), "Wave page segment stride");
+  VELOX_CHECK_EQ(
+      header.segmentTableOffset,
+      segmentTableOffset_,
+      "Wave page segment table offset");
+  VELOX_CHECK_GE(
+      static_cast<int64_t>(page.fixed->size()),
+      fixedBytes_,
+      "Fixed part of a Wave page too small");
+  for (int32_t index = 0; index < page.numSegments(); ++index) {
+    const auto* entry = page.segment(index);
+    const int64_t numRows = entry[kSegmentNumRows];
+    if (numRows == 0) {
+      continue;
+    }
+    VELOX_CHECK_LE(numRows, kPageBlockSize);
+    VELOX_CHECK_LE(
+        entry[kSegmentFirstRow] + numRows,
+        capacity_,
+        "Rows of a segment outside of the Wave page");
+    if (numStreams_ == 0) {
+      continue;
+    }
+    VELOX_CHECK_LT(
+        entry[kSegmentChunk],
+        page.chunks.size(),
+        "Segment in a missing chunk of a Wave page");
+    const auto chunkBytes = page.chunks[entry[kSegmentChunk]]->size();
+    for (int32_t stream = 0; stream < numStreams_; ++stream) {
+      VELOX_CHECK_LE(
+          entry[kSegmentStreams + stream],
+          chunkBytes,
+          "Stream outside of the chunk of a Wave page");
+    }
+  }
+}
+
 int32_t SerializedPage::numRows() const {
   return static_cast<int32_t>(std::min<unsigned long long>(
       header().rowCounter, static_cast<unsigned long long>(header().capacity)));
+}
+
+uint32_t SerializedPage::chunkFill(int32_t index) const {
+  const auto& pageHeader = header();
+  const auto current =
+      static_cast<int32_t>(pageHeader.heapWord >> kHeapChunkShift);
+  if (index < current) {
+    return pageHeader.chunkFill[index];
+  }
+  if (index > current) {
+    return 0;
+  }
+  // An append that did not fit may have reserved past the capacity.
+  return static_cast<uint32_t>(std::min<unsigned long long>(
+      pageHeader.heapWord & kHeapFillMask, pageHeader.chunkCapacity[index]));
+}
+
+int64_t SerializedPage::numBytes(const PageLayout& layout) const {
+  int64_t bytes = layout.fixedBytes() * numRows() / layout.capacity();
+  for (int32_t i = 0; i < chunks.size(); ++i) {
+    bytes += chunkFill(i);
+  }
+  return bytes;
 }
 
 int32_t SerializedPage::numSegments() const {

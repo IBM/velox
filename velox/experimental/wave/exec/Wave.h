@@ -844,6 +844,24 @@ class WaveSplitReader;
 struct LaunchControl;
 
 /// Represents consecutive data dependent kernel launches.
+/// The result of a Wave pipeline in device memory. The rows of the result are
+/// in blocks of kBlockSize. Block b has 'status'[b].numRows active rows. If
+/// 'indices'[i] has an entry for block b, its first numRows entries are the
+/// active rows of column i, as rows of 'vectors'[i]. Otherwise the active rows
+/// are the first numRows rows of the block. Valid until the stream runs again.
+struct WaveDeviceResult {
+  /// One vector per result column.
+  std::vector<WaveVector*> vectors;
+
+  /// Per result column, Operand::indices of its operand, or nullptr.
+  std::vector<const int32_t* const*> indices;
+
+  /// The BlockStatus of each block, in device memory.
+  const BlockStatus* status{nullptr};
+
+  int32_t numBlocks{0};
+};
+
 class WaveStream {
  public:
   /// Describes what 'this' is doing for purposes of stats collection.
@@ -939,6 +957,13 @@ class WaveStream {
       memory::MemoryPool& pool,
       folly::Range<const OperandId*> operands,
       VectorPtr* vectors);
+
+  /// Like getOutput() without a conversion to Velox: returns the device side
+  /// result of 'operands' of the last operator 'operatorId' after its
+  /// producers are done.
+  WaveDeviceResult getDeviceOutput(
+      int32_t operatorId,
+      folly::Range<const OperandId*> operands);
 
   Executable* operandExecutable(OperandId id) {
     auto it = operandToExecutable_.find(id);

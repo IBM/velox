@@ -25,6 +25,8 @@
 
 namespace facebook::velox::wave {
 
+struct SerializedPage;
+
 /// The nodes, streams and fixed part sections of pages of a row type with a
 /// given row capacity. See PageFormat.h.
 class PageLayout {
@@ -75,6 +77,11 @@ class PageLayout {
   /// Initializes the header at the start of the fixed part of a page.
   void initHeader(PageHeader& header) const;
 
+  /// Throws if the header, segment table or buffer sizes of 'page' do not fit
+  /// this layout, e.g. in a page from another process. Does not check the
+  /// values of the rows.
+  void checkPage(const SerializedPage& page) const;
+
  private:
   void addNodes();
   void assignStreams();
@@ -103,6 +110,11 @@ struct SerializedPage {
   }
 
   int32_t numRows() const;
+  /// Bytes of the rows of the page with 'layout': the fixed part's share of
+  /// the rows plus the used bytes of the heap chunks.
+  int64_t numBytes(const PageLayout& layout) const;
+  /// Used bytes of heap chunk 'index'.
+  uint32_t chunkFill(int32_t index) const;
 
   /// Number of entries in the segment table, including unused ones with 0
   /// rows.

@@ -20,6 +20,7 @@
 #include "velox/experimental/wave/exec/WaveDriver.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
 #include "velox/experimental/wave/exec/WaveRegistry.h"
+#include "velox/experimental/wave/exec/WaveTransport.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/SwitchExpr.h"
 
@@ -198,6 +199,12 @@ struct ValuesStep : public KernelStep {
 
   const core::ValuesNode* node;
   std::vector<AbstractOperand*> results;
+  // The Velox source operator whose batches the step takes, e.g. an
+  // Exchange, if not nullptr. 'node' is then nullptr.
+  WaveSourceProvider* provider{nullptr};
+  // Plan node id and output type of 'provider'.
+  std::string providerNodeId;
+  RowTypePtr providerType;
 };
 
 struct TableScanStep : public KernelStep {

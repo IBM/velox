@@ -21,6 +21,7 @@
 #include "velox/exec/Driver.h"
 #include "velox/exec/Operator.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
+#include "velox/experimental/wave/exec/WaveTransport.h"
 
 DECLARE_int32(max_streams_per_driver);
 
@@ -196,12 +197,12 @@ class WaveDriver : public exec::SourceOperator {
 
   RowVectorPtr getOutput() override;
 
-  exec::BlockingReason isBlocked(ContinueFuture* future) override {
-    if (blockingFuture_.valid()) {
-      *future = std::move(blockingFuture_);
-      return blockingReason_;
-    }
-    return exec::BlockingReason::kNotBlocked;
+  exec::BlockingReason isBlocked(ContinueFuture* future) override;
+
+  /// Makes the batches of the last pipeline go to 'sink' in place of the
+  /// Velox operators after 'this'. See WaveSinkProvider.
+  void setOutputSink(std::unique_ptr<WaveOutputSink> sink) {
+    outputSink_ = std::move(sink);
   }
 
   bool isFinished() override {
@@ -248,6 +249,10 @@ class WaveDriver : public exec::SourceOperator {
   // Makes a RowVector from the result buffers of the last stage of executables
   // in 'stream'.
   RowVectorPtr makeResult(WaveStream& stream, const OperandSet& outputIds);
+
+  // Adds the columns of 'constantResults_' to 'batch', which has the others.
+  void addConstantResults(WaveDeviceResult& batch);
+
   Advance advance(int pipelineIdx);
   exec::BlockingReason processArrived(Pipeline& pipeline);
 
@@ -269,6 +274,9 @@ class WaveDriver : public exec::SourceOperator {
   /// Drivers update a shared resource like a an aggregation where all
   /// have to be at end before the aggregation is read.
   bool maybeWaitForPeers();
+
+  // Calls finish() of 'outputSink_' once.
+  void finishSink();
 
   // Runs the pipelines from the last continuable one. Returns a result batch
   // or nullptr if blocked or at end.
@@ -350,6 +358,10 @@ class WaveDriver : public exec::SourceOperator {
   size_t getOutputTimeLimitMs_{0};
   bool finished_{false};
 
+  // Takes the batches of the last pipeline, if set.
+  std::unique_ptr<WaveOutputSink> outputSink_;
+  bool sinkFinished_{false};
+
   void incStats(WaveStats& stats) {
     waveStats_.add(stats);
     stats.clear();
@@ -364,6 +376,12 @@ class WaveDriver : public exec::SourceOperator {
   // Indices in 'resultOrder_' of the result columns that are constants, and
   // their values. These are not computed on device.
   std::vector<std::pair<int32_t, Variant>> constantResults_;
+
+  // For 'outputSink_': vectors of one row with the values of
+  // 'constantResults_', and indices that map every row of a batch to that row.
+  std::vector<std::unique_ptr<WaveVector>> constantVectors_;
+  WaveBufferPtr constantZeros_;
+  WaveBufferPtr constantIndices_;
 
   /// Owns 'subfields_', 'operands_' and 'states_'
   std::shared_ptr<WaveRuntimeObjects> runtime_;

@@ -169,9 +169,19 @@ __device__ void walkValue(
     const Operand* op,
     int32_t row,
     Visitor& visitor) {
+  // A top-level column may be wrapped: its value for 'row' is at its index
+  // for the row, and a wrap may add a null.
+  int32_t index = row;
+  if (op->indices != nullptr && op->indices[row / kBlockSize] != nullptr) {
+    index = op->indices[row / kBlockSize][row % kBlockSize];
+  }
+  const int32_t forcedNull = index == kNullIndex;
+  if (forcedNull) {
+    index = 0;
+  }
   WalkFrame stack[kMaxPageWalkFrames];
   int32_t top = 0;
-  stack[0] = {op, nodeIndex, row, row + 1, 0};
+  stack[0] = {op, nodeIndex, index, index + 1, forcedNull};
   while (top >= 0) {
     auto& frame = stack[top];
     if (frame.index == frame.end) {

@@ -214,6 +214,18 @@ bool CompileState::compile() {
       constantResults.emplace_back(i, op->constant->variantAt(0));
     }
   }
+  // A last operator that takes device batches, e.g. the PartitionedOutput of
+  // a Wave shuffle, is replaced by a sink of the WaveDriver.
+  std::unique_ptr<WaveOutputSink> outputSink;
+  if (operatorIndex + 1 == operators.size()) {
+    if (auto* provider =
+            dynamic_cast<WaveSinkProvider*>(operators[operatorIndex])) {
+      outputSink = provider->makeWaveSink();
+      if (outputSink != nullptr) {
+        ++operatorIndex;
+      }
+    }
+  }
   auto waveOpUnique = std::make_unique<WaveDriver>(
       driver_.driverCtx(),
       outputType,
@@ -225,6 +237,7 @@ bool CompileState::compile() {
       std::move(constantResults),
       runtime_);
   auto waveOp = waveOpUnique.get();
+  waveOp->setOutputSink(std::move(outputSink));
   waveOp->initialize();
   std::vector<std::unique_ptr<exec::Operator>> added;
   added.push_back(std::move(waveOpUnique));

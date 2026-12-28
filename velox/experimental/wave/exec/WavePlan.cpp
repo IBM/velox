@@ -948,7 +948,21 @@ bool CompileState::tryPlanOperator(
     int32_t& nodeIndex,
     RowTypePtr& outputType) {
   auto& name = op->operatorType();
-  if (name == "Values" || name == "TableScan") {
+  if (auto* provider = dynamic_cast<WaveSourceProvider*>(op)) {
+    // A source whose batches come to the device, e.g. an exchange.
+    if (!segments_.empty()) {
+      return false;
+    }
+    outputType = driverFactory_.planNodes[nodeIndex]->outputType();
+    addSegment(BoundaryType::kSource, nullptr, outputType);
+    auto step = makeStep<ValuesStep>();
+    step->node = nullptr;
+    step->provider = provider;
+    step->providerNodeId = op->planNodeId();
+    step->providerType = outputType;
+    step->results = rowTypeToOperands(outputType);
+    segments_.back().steps.push_back(step);
+  } else if (name == "Values" || name == "TableScan") {
     auto node = driverFactory_.planNodes[nodeIndex];
     outputType = driverFactory_.planNodes[nodeIndex]->outputType();
     addSegment(BoundaryType::kSource, node.get(), outputType);
@@ -1945,7 +1959,10 @@ void CompileState::planSegment(
       if (dynamic_cast<const core::TableScanNode*>(node)) {
         candidate.currentBox->steps.push_back(segment.steps[0]);
         needNewKernel = true;
-      } else if (dynamic_cast<const core::ValuesNode*>(node)) {
+      } else if (
+          dynamic_cast<const core::ValuesNode*>(node) ||
+          (node == nullptr && !segment.steps.empty() &&
+           segment.steps[0]->kind() == StepKind::kValues)) {
         candidate.currentBox->steps.push_back(segment.steps[0]);
         needNewKernel = true;
       } else if (dynamic_cast<const core::AggregationNode*>(node)) {

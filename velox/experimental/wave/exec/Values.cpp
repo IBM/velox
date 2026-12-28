@@ -82,4 +82,76 @@ std::string Values::toString() const {
   return "Values";
 }
 
+ProvidedSource::ProvidedSource(
+    CompileState& state,
+    const RowTypePtr& outputType,
+    const std::string& planNodeId,
+    std::unique_ptr<WaveBatchSource> source)
+    : WaveSourceOperator(state, outputType, planNodeId),
+      source_(std::move(source)) {}
+
+exec::BlockingReason ProvidedSource::isBlocked(
+    WaveStream& stream,
+    ContinueFuture* future) {
+  if (batch_ != nullptr || atEnd_) {
+    return exec::BlockingReason::kNotBlocked;
+  }
+  if (!stream_) {
+    stream_ = std::make_unique<Stream>();
+  }
+  batch_ =
+      source_->next(kMaxBatchRows, stream.arena(), *stream_, atEnd_, future);
+  if (batch_ != nullptr || atEnd_) {
+    return exec::BlockingReason::kNotBlocked;
+  }
+  return exec::BlockingReason::kWaitForProducer;
+}
+
+std::vector<AdvanceResult> ProvidedSource::canAdvance(WaveStream& /*stream*/) {
+  std::vector<AdvanceResult> results;
+  if (batch_ != nullptr) {
+    results.emplace_back().numRows = batch_->size();
+  }
+  return results;
+}
+
+void ProvidedSource::schedule(WaveStream& stream, int32_t maxRows) {
+  auto batch = std::move(batch_);
+  VELOX_CHECK_NOT_NULL(batch);
+  const auto numRows = batch->size();
+  VELOX_CHECK_LE(numRows, maxRows);
+  // The output operands are the columns used downstream, in operand id order,
+  // named after their columns.
+  auto columns = batch->takeChildren();
+  std::vector<WaveVectorPtr> onDevice;
+  outputIds_.forEach([&](auto id) {
+    const auto& name = driver_->operands()[id]->label;
+    const auto column = outputType_->getChildIdxIfExists(name);
+    VELOX_CHECK(
+        column.has_value(),
+        "A Wave batch source gives only top-level columns: {}",
+        name);
+    VELOX_CHECK_NOT_NULL(
+        columns[*column], "A column of a Wave batch used twice: {}", name);
+    onDevice.push_back(std::move(columns[*column]));
+  });
+  int32_t counter = 0;
+  outputIds_.forEach([&](auto id) {
+    stream.setNullable(
+        *stream.operandAt(static_cast<int32_t>(id)),
+        onDevice[counter]->nulls() != nullptr);
+    ++counter;
+  });
+  folly::Range<Executable**> empty(nullptr, nullptr);
+  const auto numBlocks = bits::roundUp(numRows, kBlockSize) / kBlockSize;
+  stream.setNumRows(numRows);
+  stream.prepareProgramLaunch(
+      id_, 0, numRows, empty, numBlocks, nullptr, nullptr);
+  Executable::startTransfer(outputIds_, std::move(onDevice), {}, stream);
+}
+
+std::string ProvidedSource::toString() const {
+  return "ProvidedSource";
+}
+
 } // namespace facebook::velox::wave

@@ -94,6 +94,12 @@ class WaveVector {
   }
 
   // Constructs a vector. Resize can be used to create buffers for a given size.
+  /// Returns a vector of one row with the value of 'row' of 'source'. The
+  /// value must be a null or of a scalar type. 'arena' must be host
+  /// addressable.
+  static std::unique_ptr<WaveVector>
+  createFromValue(const BaseVector& source, vector_size_t row, GpuArena& arena);
+
   WaveVector(const TypePtr& type, GpuArena& arena, bool notNull = false)
       : type_(type),
         kind_(type_->kind()),
@@ -150,6 +156,11 @@ class WaveVector {
 
   int32_t numChildren() const {
     return static_cast<int32_t>(children_.size());
+  }
+
+  /// Returns the children and leaves 'this' without children.
+  std::vector<std::unique_ptr<WaveVector>> takeChildren() {
+    return std::exchange(children_, {});
   }
 
   /// Sets the elements of an array, the keys and values of a map or the

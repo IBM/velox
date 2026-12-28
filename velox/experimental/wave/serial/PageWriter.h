@@ -39,6 +39,9 @@ struct PageWriterOptions {
   /// A page is closed after an append when its rows or segments pass this
   /// fraction of capacity.
   double closeFraction{0.9};
+  /// A page is also closed after an append when its bytes, see
+  /// SerializedPage::numBytes(), reach this. 0 means no limit.
+  int64_t targetPageBytes{0};
 };
 
 /// Appends selected rows of Wave batches to pages, one open page per
@@ -60,6 +63,16 @@ class PageWriter {
   /// to a new page. Waits for 'stream'.
   void
   append(const WaveVector& input, const int32_t* destinations, Stream& stream);
+
+  /// Like append() of a vector, for the columns of a batch of 'numRows' rows
+  /// as operands in device accessible memory, one per column of the type. A
+  /// column may have top-level 'indices': the value of row r is then at
+  /// indices[r / kBlockSize][r % kBlockSize], kNullIndex for a null.
+  void append(
+      const Operand* columns,
+      int32_t numRows,
+      const int32_t* destinations,
+      Stream& stream);
 
   /// Closes the open pages that have rows.
   void flush();

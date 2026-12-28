@@ -2160,8 +2160,19 @@ void CompileState::generatePrograms() {
     // The error status is first after the BlockStatus array.
     instructionStatus_.gridState = sizeof(KernelError);
     if (firstStep->kind() == StepKind::kValues) {
-      operators_.push_back(
-          std::make_unique<Values>(*this, *firstStep->as<ValuesStep>().node));
+      auto& valuesStep = firstStep->as<ValuesStep>();
+      if (valuesStep.provider != nullptr) {
+        auto source = valuesStep.provider->makeWaveSource();
+        VELOX_CHECK_NOT_NULL(source);
+        operators_.push_back(
+            std::make_unique<ProvidedSource>(
+                *this,
+                valuesStep.providerType,
+                valuesStep.providerNodeId,
+                std::move(source)));
+      } else {
+        operators_.push_back(std::make_unique<Values>(*this, *valuesStep.node));
+      }
       start = 1;
     }
 

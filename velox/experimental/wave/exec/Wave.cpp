@@ -1401,6 +1401,39 @@ int32_t WaveStream::getOutput(
   return vectors[0]->size();
 }
 
+WaveDeviceResult WaveStream::getDeviceOutput(
+    int32_t operatorId,
+    folly::Range<const OperandId*> operands) {
+  checkExecutables();
+  auto it = launchControl_.find(operatorId);
+  VELOX_CHECK(it != launchControl_.end());
+  auto* control = it->second[0].get();
+  WaveDeviceResult result{
+      .status = control->params.status,
+      .numBlocks = static_cast<int32_t>(
+          bits::roundUp(numRows_, kBlockSize) / kBlockSize)};
+  for (auto id : operands) {
+    auto exe = operandExecutable(id);
+    VELOX_CHECK_NOT_NULL(exe);
+    exe->stream->wait();
+    if (!exe->output[exe->outputOperands.ordinal(id)]) {
+      exe->ensureLazyArrived(operands);
+      VELOX_CHECK_NOT_NULL(
+          exe->output[exe->outputOperands.ordinal(id)].get(),
+          "Lazy load should have filled in the result");
+      exe->stream->wait();
+    }
+  }
+  for (auto id : operands) {
+    auto exe = operandExecutable(id);
+    const auto ordinal = exe->outputOperands.ordinal(id);
+    result.vectors.push_back(exe->output[ordinal].get());
+    result.indices.push_back(
+        exe->operands[exe->firstOutputOperandIdx + ordinal].indices);
+  }
+  return result;
+}
+
 void AggregateOperatorState::allocateHeader(int32_t size) {
   VELOX_CHECK_NULL(deviceHead);
   headSize = size;

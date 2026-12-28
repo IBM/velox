@@ -100,8 +100,14 @@ PageReader::PageReader(RowTypePtr type, GpuArena& arena)
     : type_(std::move(type)), arena_(arena) {}
 
 void PageReader::addPage(SerializedPagePtr page) {
-  VELOX_CHECK_EQ(page->header().magic, kPageMagic);
-  VELOX_CHECK_EQ(page->header().version, kPageVersion);
+  VELOX_CHECK_GE(
+      page->fixed->size(), sizeof(PageHeader), "Wave page without a header");
+  if (!layout_) {
+    const auto& header = page->header();
+    layout_ = std::make_unique<PageLayout>(
+        type_, header.capacity, header.maxSegments);
+  }
+  layout_->checkPage(*page);
   pages_.push_back({std::move(page), 0});
 }
 
@@ -136,32 +142,13 @@ std::vector<PageReader::Range> PageReader::takeRanges(int32_t maxRows) {
   return ranges;
 }
 
-const PageLayout& PageReader::layoutFor(const std::vector<Range>& ranges) {
-  const auto& first = ranges[0].page->header();
-  if (!layout_ || layout_->capacity() != first.capacity ||
-      layout_->maxSegments() != first.maxSegments) {
-    layout_ =
-        std::make_unique<PageLayout>(type_, first.capacity, first.maxSegments);
-  }
-  for (const auto& range : ranges) {
-    const auto& header = range.page->header();
-    VELOX_CHECK_EQ(
-        header.typeFingerprint,
-        layout_->fingerprint(),
-        "Page of another row type");
-    VELOX_CHECK_EQ(header.capacity, layout_->capacity());
-    VELOX_CHECK_EQ(header.maxSegments, layout_->maxSegments());
-  }
-  return *layout_;
-}
-
 std::unique_ptr<WaveVector> PageReader::next(int32_t maxRows, Stream& stream) {
   VELOX_CHECK_GT(maxRows, 0);
   const auto ranges = takeRanges(maxRows);
   if (ranges.empty()) {
     return nullptr;
   }
-  const auto& layout = layoutFor(ranges);
+  const auto& layout = *layout_;
   const auto& nodes = layout.nodes();
   const auto numNodes = static_cast<int32_t>(nodes.size());
   const int32_t numRows = ranges.back().outputBase + ranges.back().endRow;
