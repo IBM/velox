@@ -29,9 +29,27 @@
 
 namespace facebook::velox::wave {
 
-/// The bytes of the stream of a column in host memory. They are followed by
-/// HostStripe::kStreamPadding readable bytes.
+/// Where a range of the bytes of a stream is on the device when the stripe was
+/// decompressed on the device. The ranges of a stream cover it, in order of
+/// 'streamOffset'.
+struct DeviceRange {
+  /// First byte of the range in the stream.
+  int64_t streamOffset;
+  /// Bytes of the range in the stream.
+  int64_t size;
+  /// Device address of the first byte. For a compressed payload, the address
+  /// of its decompressed bytes.
+  const char* device;
+  /// True for a compressed payload. Its encoding refers to its first byte.
+  bool compressed;
+};
+
+/// The bytes of the stream of a column, in host memory or on the device.
 struct StreamBytes {
+  /// The bytes in host memory, followed by HostStripe::kStreamPadding readable
+  /// bytes. Empty for a stream of a stripe that was prepared on the device,
+  /// which has no bytes in host memory: its encoding trees are in 'encoded'
+  /// and its bytes in 'stripeBuffers'.
   std::string_view data;
   /// True if 'data' is in pinned host memory, from where it is copied to the
   /// device as is.
@@ -42,10 +60,15 @@ struct StreamBytes {
   std::shared_ptr<StagedBuffers> stripeBuffers;
   /// Offset of 'data' in the buffer of 'stripeBuffers'.
   int64_t stripeOffset{0};
-  /// The chunks and encoding trees of 'data' if the producer made them, e.g.
-  /// for the pages of a Parquet column chunk. nullptr if the reader of the
-  /// format makes them from 'data'.
+  /// The chunks and encoding trees of the stream if the producer made them,
+  /// e.g. for the pages of a Parquet column chunk, or the nodes of a Nimble
+  /// stream that the walk of the stripe on the device found. nullptr if the
+  /// reader of the format makes them from 'data'.
   std::shared_ptr<const EncodedStream> encoded;
+  /// The device ranges of a Nimble stream of a stripe prepared on the device.
+  /// The format reader completes the trees in 'encoded' and points their
+  /// nodes at the ranges. nullptr for a stream that is not of such a stripe.
+  std::shared_ptr<const std::vector<DeviceRange>> deviceRanges;
 };
 
 /// The streams of a stripe that a scan reads, in host memory, e.g. of a

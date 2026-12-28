@@ -24,10 +24,19 @@
 #include "velox/connectors/common/BufferedInputBuilder.h"
 #include "velox/connectors/common/FileSplitReader.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
+#include "velox/experimental/wave/dwio/nimble/NimbleDeviceStripe.h"
 #include "velox/experimental/wave/exec/Wave.h"
 
 // NOLINTNEXTLINE(facebook-hte-PreventUseOfDeclareGflag)
 DECLARE_int32(staging_bytes_per_thread);
+
+DEFINE_bool(
+    wave_nimble_device_decompress,
+    false,
+    "Copy Nimble stripes to the device when prefetched, find their encodings "
+    "and decompress their zstd and OpenZL payloads there instead of on the "
+    "host. A stripe with another codec or an encoding that the device does "
+    "not decode is rejected");
 
 namespace facebook::velox::wave {
 
@@ -223,6 +232,44 @@ std::unique_ptr<HostStripe> makeStripe(
 }
 } // namespace
 
+namespace {
+// Makes the HostStripe of 'copies' in 'pinned' after copying it to the device
+// and decompressing it there. 'pinned' is freed when the walk of the streams
+// on the device is done. The streams have no bytes in host memory: their
+// trees are what the walk returned and their bytes are in the buffers of the
+// DeviceStripe.
+std::unique_ptr<HostStripe> makeDeviceStripe(
+    int32_t numRows,
+    WaveBufferPtr pinned,
+    int64_t pinnedSize,
+    const std::vector<StreamCopy>& copies) {
+  std::vector<DeviceStripeInput> inputs;
+  inputs.reserve(copies.size());
+  for (const auto& copy : copies) {
+    inputs.push_back({copy.offset, copy.size});
+  }
+  auto device = decompressStripeOnDevice(std::move(pinned), pinnedSize, inputs);
+  auto stripeBuffers = std::make_shared<StagedBuffers>();
+  stripeBuffers->addResident(device.buffer->as<char>(), device.buffer);
+  if (device.decompressed != nullptr) {
+    stripeBuffers->addResident(
+        device.decompressed->as<char>(), device.decompressed);
+  }
+  auto result = std::make_unique<HostStripe>();
+  result->numRows = numRows;
+  for (auto i = 0; i < copies.size(); ++i) {
+    auto& stream = device.streams[i];
+    result->streams[copies[i].streamId] = StreamBytes{
+        .stripeBuffers = stripeBuffers,
+        .stripeOffset = stream.offset,
+        .encoded = std::move(stream.tree),
+        .deviceRanges = std::move(stream.ranges)};
+  }
+  return result;
+}
+
+} // namespace
+
 folly::Future<std::unique_ptr<HostStripe>> NimbleSplitReader::readStripe(
     int32_t index) {
   const auto stripe = stripes_[index];
@@ -285,6 +332,9 @@ folly::Future<std::unique_ptr<HostStripe>> NimbleSplitReader::readStripe(
     } else {
       input->load(dwio::common::LogType::STREAM);
       copyStreams(copies, pinned->as<char>());
+    }
+    if (FLAGS_wave_nimble_device_decompress) {
+      return makeDeviceStripe(numRows, std::move(pinned), pinnedSize, copies);
     }
     return makeStripe(numRows, std::move(pinned), pinnedSize, copies);
   };

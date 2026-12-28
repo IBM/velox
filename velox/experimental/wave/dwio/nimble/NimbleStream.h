@@ -34,12 +34,25 @@ struct NimbleStream {
   static EncodedStream
   parse(std::string_view data, memory::MemoryPool* pool, bool isNulls = false);
 
-  /// Same as parse() but into 'result', reusing the memory of its members.
+  /// Same as parse() but into 'result', reusing the memory of its members. If
+  /// 'deferDecompression' is true, compressed payloads are not decompressed
+  /// and their nodes get the offset of the payload in 'data'. The caller then
+  /// points these at the payloads decompressed on the device.
   static void parse(
       std::string_view data,
       memory::MemoryPool* pool,
       bool isNulls,
-      EncodedStream& result);
+      EncodedStream& result,
+      bool deferDecompression);
+
+  /// Completes 'stream', whose nodes and chunks the walk of a stripe on the
+  /// device made, to what parse() with deferred decompression makes: sets the
+  /// accessors, the shapes and first rows of the chunks, the prepare nodes,
+  /// the value types and 'hasNulls'. Reads no stream bytes. 'stream' has the
+  /// nodes of the chunks one after the other, with children and node indices
+  /// in 'extra' relative to the whole stream, and a chunk per root. Throws
+  /// like parse() if an encoding has no GPU implementation where it is.
+  static void finishDeviceTree(bool isNulls, EncodedStream& stream);
 };
 
 } // namespace facebook::velox::wave

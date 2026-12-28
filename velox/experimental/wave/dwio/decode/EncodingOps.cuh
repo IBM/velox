@@ -1118,10 +1118,29 @@ __device__ void prepareDelta(GpuDecode* op) {
   __syncthreads();
 }
 
+/// Reads the varint of up to 64 bits at 'bytes' and advances 'bytes'.
+inline __device__ uint64_t readUnsignedVarint(const uint8_t*& bytes) {
+  uint64_t value = 0;
+  for (int32_t shift = 0; shift < 70; shift += 7) {
+    const uint8_t byte = *bytes++;
+    value |= static_cast<uint64_t>(byte & 0x7f) << shift;
+    if ((byte & 0x80) == 0) {
+      break;
+    }
+  }
+  return value;
+}
+
 /// Writes the value of each row of a DeltaBlock node to its aux data. Each
 /// block of 'value' rows starts with the base of the block and the other
 /// rows add a delta of the block's bit width to the row before them. The
-/// aux data is the values, then a number per block.
+/// aux data is the values, a number per block, then a table with the base,
+/// the payload offset from the column data and the bit width of each block.
+/// The first thread reads the table from the block header at 'dataOffset':
+/// varint rows per block, varint number of blocks, the varint base of each
+/// block, the bit width of each block, the varint payload offset of each
+/// block from the end of the header. The walk of the stream checked that the
+/// header is inside the encoding.
 template <int32_t kBlockSize>
 __device__ void prepareDeltaBlock(GpuDecode* op) {
   const auto c = prepareContext(op);
@@ -1129,8 +1148,31 @@ __device__ void prepareDeltaBlock(GpuDecode* op) {
   auto* values =
       reinterpret_cast<uint64_t*>(op->data.encoded.column.aux + n.aux);
   const auto blockSize = static_cast<int32_t>(n.value);
-  // The base value, payload offset and bit width of each block.
-  const auto* blocks = reinterpret_cast<const uint64_t*>(c.base + n.dataOffset);
+  const int32_t numBlocks = n.extra;
+  auto* blocks = values + n.numRows + numBlocks;
+  if (threadIdx.x == 0) {
+    const uint64_t signBit = (n.flags & EncodingNodeFlags::kSignedBases)
+        ? uint64_t{1} << (n.bitWidth - 1)
+        : 0;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(c.base + n.dataOffset);
+    readUnsignedVarint(bytes);
+    readUnsignedVarint(bytes);
+    for (int32_t i = 0; i < numBlocks; ++i) {
+      blocks[3 * i] = readUnsignedVarint(bytes) ^ signBit;
+    }
+    for (int32_t i = 0; i < numBlocks; ++i) {
+      blocks[3 * i + 2] = bytes[i];
+    }
+    bytes += numBlocks;
+    for (int32_t i = 0; i < numBlocks; ++i) {
+      blocks[3 * i + 1] = readUnsignedVarint(bytes);
+    }
+    const uint64_t payloads = reinterpret_cast<const char*>(bytes) - c.base;
+    for (int32_t i = 0; i < numBlocks; ++i) {
+      blocks[3 * i + 1] += payloads;
+    }
+  }
+  __syncthreads();
   materializeDeltas<kBlockSize>(
       n.numRows,
       values,

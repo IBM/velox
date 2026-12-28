@@ -178,11 +178,13 @@ class TreeParser {
       std::string_view stream,
       memory::MemoryPool* pool,
       EncodedStream& result,
-      bool varintRowCount = false)
+      bool varintRowCount,
+      bool deferDecompression)
       : stream_(stream),
         pool_(pool),
         result_(result),
-        varintRowCount_(varintRowCount) {}
+        varintRowCount_(varintRowCount),
+        deferDecompression_(deferDecompression) {}
 
   // Parses the value encoding of 'size' bytes at 'offset' in the stream.
   // Returns the node index and the accessor type.
@@ -490,54 +492,46 @@ class TreeParser {
   // varint rows per block, varint number of blocks, the varint base of each
   // block in toOrdered() form, the bit width of each block, the varint
   // payload offset of each block, then the payloads. Each payload has the
-  // deltas of the rows of the block after the first at the bit width. Makes
-  // a table of the base, the payload offset in the stream and the bit width
-  // of each block in the decompressed area. The base is the physical value,
-  // which differs from the ordered one by a constant at the width of the
-  // type, so that the device adds the deltas to it.
+  // deltas of the rows of the block after the first at the bit width. The
+  // prepare op reads the header from 'dataOffset' into a table of the blocks
+  // in its aux data, so the node only has the sizes, and the walk of a
+  // stripe on the device makes the same node. Checks here that the header is
+  // inside the encoding.
   void setDeltaBlock(
       std::string_view data,
       int64_t offset,
       DataType dataType,
       EncodingNode& node) {
     const auto numBits = physicalBits(dataType);
-    int64_t pos = prefixSize(data);
+    const int64_t headerPos = prefixSize(data);
+    int64_t pos = headerPos;
     const auto blockSize = readVarint64At(data, pos);
     const auto numBlocks = readVarint64At(data, pos);
     VELOX_CHECK_GT(blockSize, 0);
     VELOX_CHECK_EQ(numBlocks, bits::divRoundUp(node.numRows, blockSize));
-    std::vector<uint64_t> table(3 * numBlocks);
-    const uint64_t signBit =
-        isSignedInteger(dataType) ? uint64_t{1} << (numBits - 1) : 0;
     for (auto i = 0; i < numBlocks; ++i) {
-      table[3 * i] = readVarint64At(data, pos) ^ signBit;
-    }
-    for (auto i = 0; i < numBlocks; ++i) {
-      table[3 * i + 2] = readAt<uint8_t>(data, pos + i);
+      readVarint64At(data, pos);
     }
     pos += static_cast<int64_t>(numBlocks);
-    std::vector<uint64_t> payloadOffsets(numBlocks);
-    for (auto& payloadOffset : payloadOffsets) {
-      payloadOffset = readVarint64At(data, pos);
-    }
     for (auto i = 0; i < numBlocks; ++i) {
-      table[3 * i + 1] = offset + pos + payloadOffsets[i];
+      readVarint64At(data, pos);
     }
-    auto& area = result_.decompressed;
-    area.resize(bits::roundUp(area.size(), sizeof(int64_t)));
-    const auto position = static_cast<int64_t>(area.size());
-    area.append(
-        reinterpret_cast<const char*>(table.data()),
-        table.size() * sizeof(uint64_t));
-    node.dataOffset = result_.decompressedOffset() + position;
+    VELOX_CHECK_LE(pos, data.size(), "Truncated Nimble encoding");
+    node.dataOffset = offset + headerPos;
     node.value = static_cast<int64_t>(blockSize);
     node.extra = static_cast<int32_t>(numBlocks);
+    node.bitWidth = static_cast<uint8_t>(numBits);
+    if (isSignedInteger(dataType)) {
+      node.flags |= EncodingNodeFlags::kSignedBases;
+    }
   }
 
   // Returns the offset of the payload of a leaf encoding at 'offset' in the
   // stream. The compression byte is at prefix end and the payload is from
   // 'payloadPos' to the end of 'data'. A compressed payload is decompressed
-  // and appended to the decompressed area, which follows the stream.
+  // and appended to the decompressed area, which follows the stream, unless
+  // decompression is deferred to the device. Then its offset in the stream is
+  // returned like for an uncompressed payload.
   int64_t payloadOffset(
       std::string_view data,
       int64_t offset,
@@ -545,7 +539,7 @@ class TreeParser {
       DataType dataType) {
     auto compression =
         static_cast<CompressionType>(readAt<uint8_t>(data, prefixSize(data)));
-    if (compression == CompressionType::Uncompressed) {
+    if (compression == CompressionType::Uncompressed || deferDecompression_) {
       return offset + payloadPos;
     }
     VELOX_CHECK_NOT_NULL(
@@ -661,6 +655,9 @@ class TreeParser {
   // True for serializer streams, whose encoding prefixes have a varint row
   // count. Tablet streams have a u32.
   const bool varintRowCount_;
+  // True if compressed payloads are decompressed on the device. Their nodes
+  // get their offsets in the stream.
+  const bool deferDecompression_;
 };
 
 // Gives the nodes that hold values of a column the type of the column.
@@ -698,6 +695,223 @@ void setValueType(
   }
 }
 
+// Sets the accessors and the prepare nodes of the nodes of a stream that the
+// walk of a stripe on the device made, as TreeParser sets them while it
+// parses. The node of each encoding is visited in the role that TreeParser
+// parses it in: parse(), parseBool() or parseLeaf(). A node's prepare op is
+// added after those of the nodes below it, as TreeParser adds them.
+class TreeFinisher {
+ public:
+  explicit TreeFinisher(EncodedStream& stream) : stream_(stream) {
+    stream_.nodeAccessors.assign(stream_.nodes.size(), std::string());
+  }
+
+  // As TreeParser::parse().
+  std::string value(int32_t nodeIdx) {
+    const auto& node = at(nodeIdx);
+    const auto encoding = static_cast<EncodingType>(node.encoding);
+    const auto dataType = static_cast<DataType>(node.dataType);
+    if (dataType == DataType::Bool && encoding != EncodingType::Nullable) {
+      // As parseBoolValues(): values read by row need the run ends.
+      auto accessor = boolean(nodeIdx);
+      if (encoding == EncodingType::RLE) {
+        stream_.prepareNodes.push_back(nodeIdx);
+      }
+      return accessor;
+    }
+    const bool isString = dataType == DataType::String;
+    std::string accessor;
+    if (isString &&
+        (encoding == EncodingType::Trivial ||
+         encoding == EncodingType::Constant)) {
+      if (encoding == EncodingType::Constant) {
+        accessor = "NConstantString";
+      } else {
+        value(node.children[0]);
+        stream_.prepareNodes.push_back(nodeIdx);
+        accessor = "NString";
+      }
+      return setAccessor(nodeIdx, std::move(accessor));
+    }
+    switch (encoding) { // NOLINT(clang-diagnostic-switch-enum)
+      case EncodingType::Trivial:
+      case EncodingType::FixedBitWidth:
+      case EncodingType::Constant:
+      case EncodingType::Varint:
+      case EncodingType::SimdForBitpack:
+      case EncodingType::BlockBitPacking:
+      case EncodingType::BlockBitPackingV2:
+        accessor = leafNode(nodeIdx);
+        break;
+      case EncodingType::Dictionary: {
+        checkValueType(dataType);
+        const auto alphabet = value(node.children[0]);
+        const auto indices = value(node.children[1]);
+        accessor = fmt::format("NDict<{}, {}>", indices, alphabet);
+        break;
+      }
+      case EncodingType::RLE: {
+        checkValueType(dataType);
+        value(node.children[0]);
+        accessor = fmt::format("NRle<{}>", value(node.children[1]));
+        stream_.prepareNodes.push_back(nodeIdx);
+        break;
+      }
+      case EncodingType::MainlyConstant: {
+        boolean(node.children[0]);
+        const auto others = value(node.children[1]);
+        if (isString) {
+          accessor = fmt::format("NMainlyConstantString<{}>", others);
+        } else {
+          physicalBits(dataType);
+          accessor = fmt::format("NMainlyConstant<{}>", others);
+        }
+        stream_.prepareNodes.push_back(nodeIdx);
+        break;
+      }
+      case EncodingType::Delta:
+        checkValueType(dataType);
+        value(node.children[0]);
+        value(node.children[1]);
+        boolean(node.extra);
+        accessor = "NDelta";
+        stream_.prepareNodes.push_back(nodeIdx);
+        break;
+      case EncodingType::DeltaBlock:
+        physicalBits(dataType);
+        accessor = "NDelta";
+        stream_.prepareNodes.push_back(nodeIdx);
+        break;
+      case EncodingType::Nullable: {
+        accessor = fmt::format("NNullable<{}>", value(node.children[0]));
+        boolean(node.children[1]);
+        stream_.prepareNodes.push_back(nodeIdx);
+        break;
+      }
+      default:
+        VELOX_NYI(
+            "Nimble encoding not supported on GPU: {}",
+            static_cast<int32_t>(encoding));
+    }
+    return setAccessor(nodeIdx, std::move(accessor));
+  }
+
+  // As TreeParser::parseBool().
+  std::string boolean(int32_t nodeIdx) {
+    const auto& node = at(nodeIdx);
+    VELOX_CHECK(
+        static_cast<DataType>(node.dataType) == DataType::Bool,
+        "Nimble nulls must be bool");
+    std::string accessor;
+    // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+    switch (static_cast<EncodingType>(node.encoding)) {
+      case EncodingType::Trivial:
+        accessor = "NBoolTrivial";
+        break;
+      case EncodingType::Constant:
+        accessor = "NBoolConstant";
+        break;
+      case EncodingType::SparseBool:
+        accessor = fmt::format(
+            "NSparseBool<{}>", leaf(node.children[0], /*allowBlockBits=*/true));
+        break;
+      case EncodingType::RLE:
+        accessor = fmt::format(
+            "NBoolRle<{}>", leaf(node.children[0], /*allowBlockBits=*/true));
+        break;
+      default:
+        VELOX_NYI(
+            "Nimble bool encoding not supported on GPU: {}",
+            static_cast<int32_t>(node.encoding));
+    }
+    return setAccessor(nodeIdx, std::move(accessor));
+  }
+
+  // As TreeParser::parseLeaf().
+  std::string leaf(int32_t nodeIdx, bool allowBlockBits) {
+    const auto& node = at(nodeIdx);
+    const auto encoding = static_cast<EncodingType>(node.encoding);
+    if (encoding == EncodingType::Dictionary) {
+      if (!allowBlockBits) {
+        VELOX_NYI(
+            "Nimble Dictionary encoding of block metadata not supported on GPU");
+      }
+      const auto alphabet = leaf(node.children[0], true);
+      const auto indices = leaf(node.children[1], true);
+      for (const auto child : node.children) {
+        if (at(child).encoding ==
+            static_cast<uint8_t>(EncodingType::Dictionary)) {
+          VELOX_NYI(
+              "Nimble Dictionary in a Dictionary of integers read by row number not supported on GPU");
+        }
+      }
+      return setAccessor(
+          nodeIdx, fmt::format("NDict<{}, {}>", indices, alphabet));
+    }
+    if (encoding == EncodingType::Delta ||
+        encoding == EncodingType::DeltaBlock ||
+        encoding == EncodingType::Varint) {
+      return value(nodeIdx);
+    }
+    if (!allowBlockBits && isBlockBitPacking(encoding)) {
+      VELOX_NYI(
+          "Nimble encoding of run lengths, positions or block metadata not supported on GPU: {}",
+          static_cast<int32_t>(encoding));
+    }
+    return setAccessor(nodeIdx, leafNode(nodeIdx));
+  }
+
+ private:
+  const EncodingNode& at(int32_t nodeIdx) const {
+    VELOX_CHECK_GE(nodeIdx, 0);
+    VELOX_CHECK_LT(nodeIdx, stream_.nodes.size());
+    return stream_.nodes[nodeIdx];
+  }
+
+  std::string setAccessor(int32_t nodeIdx, std::string accessor) {
+    stream_.nodeAccessors.at(nodeIdx) = accessor;
+    return accessor;
+  }
+
+  // As TreeParser::setLeaf(): the accessor of a node of integers read by row
+  // number. A Varint gets a prepare op. The block metadata of a
+  // BlockBitPacking are leaves without BlockBitPacking.
+  std::string leafNode(int32_t nodeIdx) {
+    const auto& node = at(nodeIdx);
+    const auto encoding = static_cast<EncodingType>(node.encoding);
+    const auto bits = physicalBits(static_cast<DataType>(node.dataType));
+    switch (encoding) { // NOLINT(clang-diagnostic-switch-enum)
+      case EncodingType::Trivial:
+      case EncodingType::FixedBitWidth:
+      case EncodingType::Constant:
+      case EncodingType::SimdForBitpack:
+        break;
+      case EncodingType::Varint:
+        stream_.prepareNodes.push_back(nodeIdx);
+        break;
+      case EncodingType::BlockBitPacking:
+      case EncodingType::BlockBitPackingV2:
+        leaf(node.children[0], /*allowBlockBits=*/false);
+        leaf(node.children[1], /*allowBlockBits=*/false);
+        leaf(node.extra, /*allowBlockBits=*/false);
+        break;
+      default:
+        VELOX_NYI(
+            "Nimble encoding of integers read by row number not supported on GPU: {}",
+            static_cast<int32_t>(encoding));
+    }
+    return TreeParser::leafAccessor(encoding, bits);
+  }
+
+  static void checkValueType(DataType dataType) {
+    if (dataType != DataType::String) {
+      physicalBits(dataType);
+    }
+  }
+
+  EncodedStream& stream_;
+};
+
 } // namespace
 
 // static
@@ -706,7 +920,7 @@ EncodedStream NimbleStream::parse(
     memory::MemoryPool* pool,
     bool isNulls) {
   EncodedStream result;
-  parse(data, pool, isNulls, result);
+  parse(data, pool, isNulls, result, /*deferDecompression=*/false);
   return result;
 }
 
@@ -715,7 +929,8 @@ void NimbleStream::parse(
     std::string_view data,
     memory::MemoryPool* pool,
     bool isNulls,
-    EncodedStream& result) {
+    EncodedStream& result,
+    bool deferDecompression) {
   result.chunks.clear();
   result.nodes.clear();
   result.accessors.clear();
@@ -725,7 +940,8 @@ void NimbleStream::parse(
   result.numRows = 0;
   result.hasNulls = false;
   result.streamSize = static_cast<int64_t>(data.size());
-  TreeParser parser(data, pool, result);
+  TreeParser parser(
+      data, pool, result, /*varintRowCount=*/false, deferDecompression);
   int64_t offset = 0;
   while (offset < data.size()) {
     const char* pos = data.data() + offset;
@@ -773,6 +989,47 @@ void NimbleStream::parse(
     result.numRows += result.nodes[root].numRows;
     offset += header.length;
   }
+}
+
+// static
+void NimbleStream::finishDeviceTree(bool isNulls, EncodedStream& stream) {
+  stream.accessors.clear();
+  stream.prepareNodes.clear();
+  stream.decompressed.clear();
+  stream.hasNulls = false;
+  TreeFinisher finisher(stream);
+  int32_t numRows = 0;
+  for (auto& chunk : stream.chunks) {
+    VELOX_CHECK_LT(chunk.root, stream.nodes.size());
+    std::string accessor;
+    if (isNulls) {
+      finisher.boolean(chunk.root);
+    } else {
+      accessor = finisher.value(chunk.root);
+      const auto columnType =
+          static_cast<DataType>(stream.nodes[chunk.root].dataType);
+      if (columnType == DataType::Int8 || columnType == DataType::Int16 ||
+          columnType == DataType::Int32 || columnType == DataType::Int64 ||
+          columnType == DataType::Float || columnType == DataType::Double) {
+        setValueType(stream.nodes, chunk.root, columnType);
+      }
+    }
+    stream.hasNulls |= isNulls ||
+        stream.nodes[chunk.root].encoding ==
+            static_cast<uint8_t>(EncodingType::Nullable);
+    chunk.shape = 0;
+    if (!isNulls) {
+      auto it =
+          std::find(stream.accessors.begin(), stream.accessors.end(), accessor);
+      if (it == stream.accessors.end()) {
+        it = stream.accessors.insert(it, accessor);
+      }
+      chunk.shape = static_cast<int32_t>(it - stream.accessors.begin());
+    }
+    chunk.firstRow = numRows;
+    numRows += stream.nodes[chunk.root].numRows;
+  }
+  stream.numRows = numRows;
 }
 
 } // namespace facebook::velox::wave

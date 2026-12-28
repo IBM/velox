@@ -25,14 +25,39 @@
 #include "velox/common/compression/Compression.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/wave/dwio/EncodedStream.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetDevicePages.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetSchema.h"
 
 namespace facebook::velox::wave {
 
+/// A page of a column chunk: the fields of its header and where its parts are
+/// in the bytes of the stream of the chunk.
+struct ParquetPage {
+  parquet_pages::PageRecord header{};
+  /// The repetition and definition levels of a data page. See 'levelsInBody'.
+  int64_t repetitionBegin{0};
+  int64_t repetitionEnd{0};
+  int64_t definitionBegin{0};
+  int64_t definitionEnd{0};
+  /// The values of a data page, or of a dictionary page.
+  int64_t valuesOffset{0};
+  int64_t pageEnd{0};
+  /// True for a data page v1 of a leaf with levels whose levels are not found
+  /// yet. The levels and the values are the body [valuesOffset, pageEnd): the
+  /// repetition levels if any, then the definition levels, each after its u32
+  /// byte length, then the values. The prepare ops on the device find where
+  /// each starts.
+  bool levelsInBody{false};
+  /// Entries with a value, counted by the check on the device. -1 if the page
+  /// was not checked on the device, so the host checks it.
+  int32_t numNonNulls{-1};
+};
+
 /// The column chunk of a leaf laid out for decoding on the device, and the
-/// encoding trees of its pages over these bytes. The host validates page
-/// headers and PLAIN string bounds. The device decodes values from the pages
-/// as written or, for compressed pages, from their decompressed bodies.
+/// encoding trees of its pages over these bytes. The pages are checked either
+/// on the host, from the bytes in host memory, or on the device. The device
+/// decodes values from the pages as written or, for compressed pages, from
+/// their decompressed bodies.
 struct ParquetDeviceChunk {
   /// The column chunk as read, not owned. The bytes of the stream are
   /// 'source', then 'appended' at appendedOffset(). The offsets in the nodes
@@ -106,6 +131,28 @@ ParquetDeviceChunk makeDeviceChunk(
     common::CompressionKind codec,
     bool readValues,
     memory::MemoryPool& pool);
+
+/// Makes the ParquetDeviceChunk of the column chunk of leaf 'column' with
+/// 'numEntries' values from 'pages', whose headers were read and whose bodies
+/// were decompressed and checked on the device. The offsets in 'pages' are in
+/// the 'streamSize' bytes of the stream on the device. The chunk has no bytes
+/// in host memory. 'readValues' is as for makeDeviceChunk().
+ParquetDeviceChunk makeCheckedDeviceChunk(
+    const ParquetColumn& column,
+    const std::vector<ParquetPage>& pages,
+    int64_t streamSize,
+    int64_t numEntries,
+    bool readValues);
+
+/// Returns the check on the device of 'page' of leaf 'column' in its stream
+/// at 'base' on the device. 'readValues' is as for makeDeviceChunk(). The
+/// check finds the levels of a page with ParquetPage::levelsInBody and counts
+/// the non-null values.
+parquet_pages::PageCheck makePageCheck(
+    const ParquetColumn& column,
+    bool readValues,
+    const ParquetPage& page,
+    const uint8_t* base);
 
 /// Makes the nulls of struct 'structColumn' from the definition levels of
 /// 'leaf', a leaf below it, whose ParquetDeviceChunk is 'leafChunk'. The

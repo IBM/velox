@@ -130,6 +130,7 @@ void EncodedFormatData::clear() {
     arrayLengths_->clear();
   }
   arrayLengthsAux_ = 0;
+  nullBelowArray_ = false;
 }
 
 void EncodedFormatData::bind(

@@ -36,6 +36,15 @@ add_library(
 
 target_link_libraries(velox_wave_split_reader velox_wave_dwio velox_wave_exec)
 
+add_library(velox_wave_device_decompression DeviceDecompression.cpp)
+
+target_link_libraries(
+  velox_wave_device_decompression
+  velox_openzl_gpu
+  velox_wave_common
+  CUDA::cudart
+)
+
 if(${VELOX_ENABLE_NIMBLE})
   add_subdirectory(nimble)
 endif()

@@ -192,8 +192,11 @@ class NimbleFuzzerTest : public ScanFuzzer {
 
   void randomizeFormat(FileSpec& /*file*/) override {
     chunksPerStripe_ = static_cast<int32_t>(randomInt(1, 4));
-    compression_ =
-        coin(0.2) ? CompressionType::Zstd : CompressionType::Uncompressed;
+    compression_ = CompressionType::Uncompressed;
+    if (coin(0.2)) {
+      compression_ =
+          coin(0.5) ? CompressionType::Zstd : CompressionType::OpenZL;
+    }
   }
 
   std::string describeFormat(const FileSpec& /*file*/) const override {

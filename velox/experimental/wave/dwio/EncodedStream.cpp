@@ -205,8 +205,11 @@ int32_t EncodedStream::auxBytes(const EncodingNode& node) const {
         sizeof(uint64_t));
   }
   if (isEncoding(node, WaveEncoding::kDeltaBlock)) {
-    // The values and a number per block.
-    return static_cast<int32_t>((node.numRows + node.extra) * sizeof(uint64_t));
+    // The values, a number per block, then the base, payload offset and bit
+    // width of each block.
+    return static_cast<int32_t>(
+        (node.numRows + 4 * static_cast<int64_t>(node.extra)) *
+        sizeof(uint64_t));
   }
   if (isEncoding(node, WaveEncoding::kDictionary)) {
     // A bit per alphabet entry, written 32 bits per warp.

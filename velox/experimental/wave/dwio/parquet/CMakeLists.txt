@@ -14,6 +14,8 @@
 
 add_library(
   velox_wave_parquet
+  ParquetDevicePages.cu
+  ParquetDeviceRowGroup.cpp
   ParquetFormatReader.cpp
   ParquetPageStream.cpp
   ParquetSplitReader.cpp
@@ -23,6 +25,7 @@ add_library(
 target_link_libraries(
   velox_wave_parquet
   velox_wave_split_reader
+  velox_wave_device_decompression
   velox_wave_dwio
   velox_wave_decode
   velox_wave_exec
@@ -31,4 +34,6 @@ target_link_libraries(
   velox_hive_connector
   Folly::folly
   fmt::fmt
+  gflags::gflags
+  CUDA::cudart
 )

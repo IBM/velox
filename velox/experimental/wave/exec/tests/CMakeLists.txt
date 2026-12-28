@@ -272,6 +272,7 @@ if(${VELOX_ENABLE_NIMBLE})
       velox_wave_decode_benchmark
       velox_wave_training_data_generator
       velox_wave_nimble
+      nimble_velox_selective
       velox_wave_parquet
       velox_wave_exec
       velox_wave_common

@@ -284,6 +284,12 @@ class ReadStream : public Executable {
   /// launch of 'this'.
   int32_t* allocateTotals(int32_t count);
 
+  /// Makes the elements of 'op' null without decoding them, for a column
+  /// with FormatData::nullBelowArray(). If 'isLengths', the arrays or maps
+  /// of 'op' are also empty. The fills run on the device before the next
+  /// nested launch.
+  void fillNullElements(const NestedOp& op, bool isLengths);
+
   /// Returns 'bytes' of device memory for the prepare ops of the griddize of
   /// the stripe. The memory is in one buffer per stripe, sized by the
   /// auxBytes() of all FormatData, and lives as long as the stripe's
@@ -447,6 +453,16 @@ class ReadStream : public Executable {
   // Element rows of arrays and maps. Live until the kernels that read them
   // complete.
   std::vector<WaveBufferPtr> nestedBuffers_;
+  // A fill of 'bytes' bytes at 'address' with 'value'.
+  struct Fill {
+    void* address;
+    int32_t value;
+    size_t bytes;
+  };
+  // Fills from fillNullElements() not yet enqueued.
+  std::vector<Fill> pendingFills_;
+  // Enqueues 'pendingFills_' on 'stream'.
+  void flushFills(Stream& stream);
 
   // Memory for allocateTotals(). Reused by each launch.
   std::vector<WaveBufferPtr> totalsBuffers_;

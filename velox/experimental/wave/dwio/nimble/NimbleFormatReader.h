@@ -47,17 +47,17 @@ class NimbleFormatData : public EncodedFormatData {
 
   void clear() override;
 
-  /// Returns the sum of the lengths of an array or map, i.e. the number of
-  /// rows of its elements. For an array with offsets, these are the elements
-  /// of the distinct arrays. Decodes the lengths on the host.
-  int64_t sumOfLengths(memory::MemoryPool& pool) const override;
-
  protected:
   /// Parses the Nimble stream. The decompressed payloads of compressed
-  /// leaves follow the stream in the bytes copied to device.
+  /// leaves follow the stream in the bytes copied to device, unless the
+  /// stripe was decompressed on the device.
   void encode(memory::MemoryPool& pool) override;
 
  private:
+  // Points the nodes of a stream decompressed on the device at its device
+  // ranges. The nodes are relative to the device address of the stream.
+  void relocateToDevice();
+
   // The stream followed by the decompressed payloads of compressed leaves.
   std::string withDecompressed_;
 };
@@ -135,31 +135,23 @@ class NimbleFormatParams : public FormatParams {
       OperandId operand) override;
 
  private:
-  // Returns the stream of 'slot' in the stripe, or the stream made on the
-  // host for a stripe without it.
+  // Returns the stream of 'slot' in the stripe, or for a column that is not
+  // below an array or map ('isNested' false), the stream made on the host for
+  // a stripe without it. A column below an array or map without a stream has
+  // no stream and is null, see FormatData::nullBelowArray().
   std::optional<StreamBytes> stripeStream(
       const NimbleSlot& slot,
-      const FormatData* nestedLengths);
+      bool isNested);
 
-  // Returns a stream made on the host where all rows are null, for a column
-  // without a stream in the stripe. The number of rows is rowBound(). If
-  // 'isNulls' is true, the stream is the bool nulls of a struct.
-  StreamBytes nullStream(
-      WaveDataType dataType,
-      bool isNulls,
-      const FormatData* nestedLengths);
-
-  // Returns an upper bound for the number of rows of the stream of a column:
-  // the rows of the stripe, or below an array or map with 'nestedLengths', the
-  // number of elements.
-  int32_t rowBound(const FormatData* nestedLengths);
+  // Returns a stream made on the host where all rows of the stripe are null,
+  // for a column without a stream in the stripe. If 'isNulls' is true, the
+  // stream is the bool nulls of a struct.
+  StreamBytes nullStream(WaveDataType dataType, bool isNulls);
 
   HostStripe* const stripe_{nullptr};
   const nimble::Type* nimbleType_{nullptr};
   // In-map stream for the next addSlot(), kNoInMap if none.
   int32_t inMapStream_{kNoInMap};
-  // The number of elements of each array or map that encloses a column.
-  folly::F14FastMap<const FormatData*, int64_t> numElements_;
 };
 
 class NimbleFormatReader {

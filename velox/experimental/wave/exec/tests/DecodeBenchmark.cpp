@@ -59,9 +59,11 @@
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/ReaderFactory.h"
+#include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/experimental/wave/common/Cuda.h"
+#include "velox/experimental/wave/dwio/nimble/NimbleDeviceStripe.h"
 #include "velox/experimental/wave/dwio/nimble/NimbleSplitReader.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
@@ -71,6 +73,8 @@
 
 // NOLINTNEXTLINE(facebook-hte-PreventUseOfDeclareGflag)
 DECLARE_int32(max_streams_per_driver);
+// NOLINTNEXTLINE(facebook-hte-PreventUseOfDeclareGflag)
+DECLARE_bool(wave_nimble_device_decompress);
 
 DEFINE_string(
     source_dir,
@@ -100,6 +104,17 @@ DEFINE_int32(
     "Threads of the IO executor of the connector, 0 for reading on the "
     "driver threads");
 DEFINE_int32(max_columns, 0, "Scan the first n columns. 0 for all");
+DEFINE_bool(
+    flat_maps_as_structs,
+    false,
+    "Read each Nimble flat map column as a struct of the keys of the first "
+    "file, as feature readers do. The Wave Nimble reader reads flat maps "
+    "only as structs or by subscript, not as whole maps");
+DEFINE_int32(
+    splits_per_file,
+    1,
+    "Splits per file, each an equal byte range. A split reads the stripes "
+    "that start in its range, so more drivers than files can work");
 
 DEFINE_bool(generate, false, "Write synthetic data sets to --source_dir");
 DEFINE_string(
@@ -228,7 +243,11 @@ struct DataSet {
   dwio::common::FileFormat format{dwio::common::FileFormat::NIMBLE};
   std::vector<std::string> files;
   int64_t fileBytes{0};
+  // The schema of the files.
   RowTypePtr type;
+  // The columns as the scans read them: 'type', with the flat maps as structs
+  // if --flat_maps_as_structs.
+  RowTypePtr readType;
 };
 
 std::optional<dwio::common::FileFormat> formatOf(
@@ -265,6 +284,46 @@ RowTypePtr readSchema(
   return reader->rowType();
 }
 
+// Returns 'type', the schema of the Nimble file at 'path', with each flat map
+// column as a struct of the keys of the file. A flat map without keys is
+// left out.
+RowTypePtr flatMapsAsStructs(
+    const std::string& path,
+    const RowTypePtr& type,
+    memory::MemoryPool& pool) {
+  dwio::common::ReaderOptions options(&pool, nullptr);
+  options.setFileFormat(dwio::common::FileFormat::NIMBLE);
+  auto readerBase = nimble::ReaderBase::create(
+      std::make_unique<dwio::common::BufferedInput>(
+          std::make_shared<LocalReadFile>(path), FileIoContext{.pool = &pool}),
+      options);
+  const auto& nimbleRow = readerBase->nimbleSchema()->asRow();
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  for (auto i = 0; i < type->size(); ++i) {
+    const auto& column = nimbleRow.childAt(i);
+    if (!column->isFlatMap()) {
+      names.push_back(type->nameOf(i));
+      types.push_back(type->childAt(i));
+      continue;
+    }
+    const auto& flatMap = column->asFlatMap();
+    std::vector<std::string> keys;
+    for (auto key = 0; key < flatMap.childrenCount(); ++key) {
+      if (!flatMap.nameAt(key).empty()) {
+        keys.push_back(flatMap.nameAt(key));
+      }
+    }
+    if (keys.empty()) {
+      continue;
+    }
+    std::vector<TypePtr> valueTypes(keys.size(), type->childAt(i)->childAt(1));
+    names.push_back(type->nameOf(i));
+    types.push_back(ROW(std::move(keys), std::move(valueTypes)));
+  }
+  return ROW(std::move(names), std::move(types));
+}
+
 // Returns the data set in 'directory', or nullopt if it has no data files.
 std::optional<DataSet> openDataSet(
     const std::filesystem::path& directory,
@@ -294,6 +353,10 @@ std::optional<DataSet> openDataSet(
   std::sort(dataSet.files.begin(), dataSet.files.end());
   dataSet.format = *format;
   dataSet.type = readSchema(dataSet.files[0], dataSet.format, pool);
+  dataSet.readType = FLAGS_flat_maps_as_structs &&
+          dataSet.format == dwio::common::FileFormat::NIMBLE
+      ? flatMapsAsStructs(dataSet.files[0], dataSet.type, pool)
+      : dataSet.type;
   return dataSet;
 }
 
@@ -447,13 +510,21 @@ class DecodeBenchmark {
     const auto startCpu = processCpuSeconds();
     task->start(numDrivers);
     for (const auto& path : dataSet.files) {
-      task->addSplit(
-          scanId,
-          exec::Split(
-              connector::hive::HiveConnectorSplitBuilder(path)
-                  .connectorId(kConnectorId)
-                  .fileFormat(dataSet.format)
-                  .build()));
+      const auto fileSize = std::filesystem::file_size(path);
+      const uint64_t numSplits = std::max(FLAGS_splits_per_file, 1);
+      for (uint64_t i = 0; i < numSplits; ++i) {
+        const uint64_t splitStart = fileSize * i / numSplits;
+        const uint64_t splitEnd = fileSize * (i + 1) / numSplits;
+        task->addSplit(
+            scanId,
+            exec::Split(
+                connector::hive::HiveConnectorSplitBuilder(path)
+                    .connectorId(kConnectorId)
+                    .fileFormat(dataSet.format)
+                    .start(splitStart)
+                    .length(splitEnd - splitStart)
+                    .build()));
+      }
     }
     task->noMoreSplits(scanId);
     task->taskCompletionFuture().wait();
@@ -563,7 +634,7 @@ void printResult(
 }
 
 void runDataSet(DecodeBenchmark& benchmark, const DataSet& dataSet) {
-  const auto type = outputType(dataSet.type);
+  const auto type = outputType(dataSet.readType);
   std::cout << fmt::format(
                    "\nData set {}: {} {} files, {:.1f} MB, {} of {} columns",
                    dataSet.name,
@@ -571,7 +642,7 @@ void runDataSet(DecodeBenchmark& benchmark, const DataSet& dataSet) {
                    dataSet.files.size(),
                    static_cast<double>(dataSet.fileBytes) / 1e6,
                    type->size(),
-                   dataSet.type->size())
+                   dataSet.readType->size())
             << std::endl;
   const auto cpuThreads = parseInts(FLAGS_cpu_threads);
   const auto gpuDrivers = parseInts(FLAGS_gpu_drivers);
@@ -600,6 +671,7 @@ void runDataSet(DecodeBenchmark& benchmark, const DataSet& dataSet) {
                    "cores")
             << std::endl;
   auto runConfig = [&](const std::string& config, bool gpu, int32_t drivers) {
+    deviceStripeStats().clear();
     // A first run compiles the GPU kernels.
     benchmark.scan(dataSet, type, gpu, drivers, ScanMode::kTimed);
     std::vector<ScanResult> runs;
@@ -610,6 +682,10 @@ void runDataSet(DecodeBenchmark& benchmark, const DataSet& dataSet) {
           runs.back().rows, reference.rows, "Row count differs: {}", config);
     }
     printResult(dataSet, config, runs, reference.bytes);
+    if (gpu && FLAGS_wave_nimble_device_decompress) {
+      std::cout << "  device decompression over " << FLAGS_repeats + 1
+                << " scans: " << deviceStripeStats().toString() << std::endl;
+    }
   };
   for (const auto threads : cpuThreads) {
     runConfig(fmt::format("cpu {}", threads), false, threads);

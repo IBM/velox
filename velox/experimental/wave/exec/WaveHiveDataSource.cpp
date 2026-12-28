@@ -15,12 +15,40 @@
  */
 
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
+
+#include <folly/CppAttributes.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <gflags/gflags.h>
+
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveDataSource.h"
+
+DEFINE_int32(
+    wave_io_threads,
+    4,
+    "Threads of the IO executor that Wave scans use to read, stage and "
+    "decompress the next stripe or row group while the current one is "
+    "decoded, if the connector gives no IO executor. 0 reads on the driver "
+    "thread");
 
 namespace facebook::velox::wave {
 
 using namespace connector::hive;
+
+namespace {
+
+// The IO executor of Wave scans whose connector has none. nullptr if
+// --wave_io_threads is 0.
+folly::Executor* FOLLY_NULLABLE defaultIoExecutor() {
+  if (FLAGS_wave_io_threads <= 0) {
+    return nullptr;
+  }
+  static auto* executor =
+      new folly::CPUThreadPoolExecutor(FLAGS_wave_io_threads);
+  return executor;
+}
+
+} // namespace
 
 WaveHiveDataSource::WaveHiveDataSource(
     const HiveTableHandlePtr& hiveTableHandle,
@@ -40,7 +68,7 @@ WaveHiveDataSource::WaveHiveDataSource(
   params_.readerOutputType = readerOutputType;
   params_.partitionKeys = partitionKeys;
   params_.fileHandleFactory = fileHandleFactory;
-  params_.executor = executor;
+  params_.executor = executor != nullptr ? executor : defaultIoExecutor();
   params_.connectorQueryCtx = connectorQueryCtx;
   params_.hiveConfig = hiveConfig;
   params_.ioStatistics = ioStatistics;

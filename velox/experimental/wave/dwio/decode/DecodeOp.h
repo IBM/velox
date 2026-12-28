@@ -166,8 +166,8 @@ struct EncodingNode {
   /// per block.
   int64_t value;
   /// Offset of the payload from the start of the stream. DeltaBlock: offset
-  /// of a table made by the host with the base value, the payload offset and
-  /// the bit width of each block as 64 bit numbers.
+  /// of the varint rows per block after the encoding prefix. The prepare op
+  /// reads the block header from there.
   int64_t dataOffset;
   int32_t numRows;
   /// Indices of child nodes in the node array of the stream, -1 if none.
@@ -190,7 +190,8 @@ struct EncodingNode {
   /// the node of the is-restatement flags. DeltaBlock: number of blocks.
   int32_t extra;
   /// Bit width of FixedBitWidth, Trivial and SimdForBitpack values.
-  /// BlockBitPacking: bits of the physical type, the width of a raw block.
+  /// BlockBitPacking and DeltaBlock: bits of the physical type, the width of
+  /// a raw block.
   uint8_t bitWidth;
   /// WaveEncoding, or an encoding that a format adds, e.g. ParquetEncoding.
   uint8_t encoding;
@@ -211,6 +212,10 @@ struct EncodingNodeFlags {
   /// each run. A bit per run that passes follows the run ends in the aux
   /// data.
   static constexpr uint8_t kRunFilter = 4;
+  /// DeltaBlock: the bases of the blocks are of a signed type in the
+  /// toOrdered() form, whose sign bit is flipped. The encoding's own type
+  /// decides this, not 'dataType', which may be that of the column.
+  static constexpr uint8_t kSignedBases = 8;
 };
 
 /// Codes of Parquet encodings in EncodingNode::encoding, from

@@ -807,6 +807,32 @@ void ReadStream::addNestedOps(NestedOp op, std::vector<NestedOp>& arrays) {
   }
 }
 
+void ReadStream::fillNullElements(const NestedOp& op, bool isLengths) {
+  if (op.numRows == 0) {
+    // A vector of no rows has no nulls.
+    return;
+  }
+  const auto numRows = static_cast<size_t>(op.numRows);
+  VELOX_CHECK_NOT_NULL(op.vector->nulls());
+  pendingFills_.push_back({op.vector->nulls(), kNull, numRows});
+  if (!isLengths) {
+    return;
+  }
+  pendingFills_.push_back({op.vector->offsets(), 0, numRows * sizeof(int32_t)});
+  pendingFills_.push_back({op.vector->sizes(), 0, numRows * sizeof(int32_t)});
+  // The totals are in host memory that the device writes.
+  const int32_t numBlocks =
+      bits::divRoundUp(op.numRows, FLAGS_wave_reader_rows_per_tb);
+  std::fill(op.totals, op.totals + numBlocks, 0);
+}
+
+void ReadStream::flushFills(Stream& stream) {
+  for (const auto& fill : pendingFills_) {
+    stream.memset(fill.address, fill.value, fill.bytes);
+  }
+  pendingFills_.clear();
+}
+
 void ReadStream::launchNested(Stream* stream) {
   WaveStats& stats = waveStream->stats();
   recordBytesToDevice();
@@ -915,6 +941,7 @@ void ReadStream::readNested(Stream* stream) {
     for (auto& element : elements) {
       addNestedOps(std::move(element), arrays);
     }
+    flushFills(*stream);
     if (!programs_.programs.empty()) {
       launchNested(stream);
     }

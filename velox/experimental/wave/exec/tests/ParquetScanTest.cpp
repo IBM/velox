@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h> // @manual
 #include <fmt/format.h>
+#include <gflags/gflags.h>
 #include <filesystem>
 #include <fstream>
 
@@ -31,11 +32,14 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetDeviceRowGroup.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
 #include "velox/experimental/wave/exec/tests/utils/FileFormat.h"
 
+DECLARE_bool(wave_parquet_device_pages);
+DECLARE_double(wave_parquet_compact_fraction);
 DECLARE_int32(wave_max_reader_batch_rows);
 DECLARE_int32(wave_reader_rows_per_tb);
 
@@ -111,6 +115,14 @@ class ParquetScanTest : public HiveConnectorTestBase {
     dwio::common::WriterOptions options;
     options.memoryPool = rootPool_.get();
     options.compressionKind = config.compression;
+    // The device path rejects codecs that the device does not decompress.
+    // When the tests run with --wave_parquet_device_pages, the files of these
+    // codecs are written with zstd, so that the tests cover the device path.
+    if (remapHostCodecs_ && FLAGS_wave_parquet_device_pages &&
+        config.compression != common::CompressionKind_NONE &&
+        config.compression != common::CompressionKind_ZSTD) {
+      options.compressionKind = common::CompressionKind_ZSTD;
+    }
     options.flushPolicyFactory = []() {
       return std::make_unique<parquet::LambdaFlushPolicy>(
           parquet::DefaultFlushPolicy::kDefaultRowsInGroup,
@@ -280,6 +292,8 @@ class ParquetScanTest : public HiveConnectorTestBase {
 
   std::vector<RowVectorPtr> vectors_;
   std::vector<std::shared_ptr<common::testutil::TempFilePath>> files_;
+  // See writeFile().
+  bool remapHostCodecs_{true};
 };
 
 // Reads all scalar types over the writer options that change the pages:
@@ -898,6 +912,8 @@ TEST_F(ParquetScanTest, nanNotPruned) {
 
 // Reads uncompressed column chunks from the file directly to pinned memory
 // when the query has no cache, and compressed ones through a BufferedInput.
+// The device path also reads zstd chunks directly, which writeFile() writes
+// for the snappy case when the tests run with --wave_parquet_device_pages.
 TEST_F(ParquetScanTest, readWithoutCache) {
   vectors_ = makeStructAndArrayVectors();
   createDuckDbTable(vectors_);
@@ -922,8 +938,90 @@ TEST_F(ParquetScanTest, readWithoutCache) {
         .assertResults("SELECT st.a, st.b, arr, aarr, rn FROM tmp");
     EXPECT_EQ(
         wave::ParquetSplitReader::numDirectRowGroups() - before,
-        direct ? 3 : 0);
+        direct || FLAGS_wave_parquet_device_pages ? 3 : 0);
   }
+}
+
+// Finds, decompresses and checks the pages of each row group on the device.
+// The struct has nulls, the strings are PLAIN, the arrays have repetition
+// levels in pages v1, and 'rn' is DELTA_BINARY_PACKED. Compressed row groups
+// keep or compact their copy on the device depending on the compact fraction.
+// Snappy row groups are rejected, since the device does not decompress them
+// and the host keeps no copy of the row group.
+TEST_F(ParquetScanTest, devicePages) {
+  gflags::FlagSaver saver;
+  FLAGS_wave_parquet_device_pages = true;
+  vectors_ = makeStructAndArrayVectors();
+  createDuckDbTable(vectors_);
+  const auto type = asRowType(vectors_[0]->type());
+  const std::unordered_map<std::string, parquet::arrow::Encoding::type>
+      encodings = {{"rn", parquet::arrow::Encoding::kDeltaBinaryPacked}};
+  struct Case {
+    WriteConfig config;
+    double compactFraction;
+    wave::DeviceStripePolicy policy;
+  };
+  const auto kUncompressed = wave::DeviceStripePolicy::kUncompressed;
+  const auto kKeepCopy = wave::DeviceStripePolicy::kKeepCopy;
+  const auto kCompact = wave::DeviceStripePolicy::kCompact;
+  for (const auto& [config, compactFraction, policy] : std::vector<Case>{
+           {{.dictionary = false,
+             .pageSize = 4'096,
+             .columnEncodings = encodings},
+            0.5,
+            kUncompressed},
+           {{.compression = common::CompressionKind_ZSTD}, 0.5, kCompact},
+           {{.dictionary = false,
+             .pageSize = 4'096,
+             .compression = common::CompressionKind_ZSTD,
+             .columnEncodings = encodings},
+            2.0,
+            kKeepCopy},
+           {{.dictionary = false,
+             .compression = common::CompressionKind_ZSTD,
+             .dataPageV2 = true},
+            0.5,
+            kCompact},
+       }) {
+    SCOPED_TRACE(fmt::format("{} {}", config.toString(), compactFraction));
+    FLAGS_wave_parquet_compact_fraction = compactFraction;
+    auto split = writeFile(vectors_, config, 1);
+    auto& stats = wave::parquetDeviceStats();
+    stats.clear();
+    assertQuery(
+        PlanBuilder(pool_.get())
+            .tableScan(type)
+            .project({"(st).a", "(st).b", "arr", "aarr", "rn"})
+            .planNode(),
+        split,
+        "SELECT st.a, st.b, arr, aarr, rn FROM tmp");
+    LOG(INFO) << stats.toString();
+    EXPECT_EQ(stats.numRowGroups, 3);
+    switch (policy) {
+      case wave::DeviceStripePolicy::kUncompressed:
+        EXPECT_EQ(stats.numUncompressed, 3);
+        EXPECT_EQ(stats.numZstdPages, 0);
+        break;
+      case wave::DeviceStripePolicy::kKeepCopy:
+        EXPECT_EQ(stats.numKeepCopy, 3);
+        EXPECT_GT(stats.numZstdPages, 0);
+        break;
+      case wave::DeviceStripePolicy::kCompact:
+        EXPECT_EQ(stats.numCompact, 3);
+        EXPECT_GT(stats.numZstdPages, 0);
+        break;
+    }
+  }
+
+  remapHostCodecs_ = false;
+  auto split = writeFile(
+      vectors_, WriteConfig{.compression = common::CompressionKind_SNAPPY}, 1);
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(
+          PlanBuilder(pool_.get()).tableScan(type).project({"rn"}).planNode())
+          .split(wave::test::copySplit(split))
+          .copyResults(pool_.get()),
+      "Parquet compression not decompressible on GPU: snappy");
 }
 
 // Reads maps of arrays and arrays of maps, which the DuckDB test runner does

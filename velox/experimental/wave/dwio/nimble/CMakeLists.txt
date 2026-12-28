@@ -12,13 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_wave_nimble NimbleFormatReader.cpp NimbleSplitReader.cpp NimbleStream.cpp)
+add_library(
+  velox_wave_nimble
+  NimbleDeviceStripe.cpp
+  NimbleExtract.cu
+  NimbleFormatReader.cpp
+  NimbleSplitReader.cpp
+  NimbleStream.cpp
+)
 
 target_link_libraries(
   velox_wave_nimble
   velox_wave_split_reader
+  velox_wave_device_decompression
   velox_wave_dwio
   velox_wave_decode
+  velox_openzl_gpu
   velox_wave_exec
   velox_wave_stream
   velox_wave_common
@@ -31,4 +40,5 @@ target_link_libraries(
   Folly::folly
   fmt::fmt
   gflags::gflags
+  CUDA::cudart
 )

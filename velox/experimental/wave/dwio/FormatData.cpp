@@ -612,8 +612,19 @@ std::unique_ptr<GpuDecode> FormatData::makeStep(
   return step;
 }
 
+int32_t StagedBuffers::addResident(char* device, WaveBufferPtr owner) {
+  Buffer buffer{Staging(nullptr, 0, common::Region{})};
+  buffer.device = device;
+  buffer.resident = true;
+  buffers_.push_back(std::move(buffer));
+  owners_.push_back(std::move(owner));
+  return static_cast<int32_t>(buffers_.size() - 1);
+}
+
 bool StagedBuffers::stage(SplitStaging& staging) {
-  if (buffers_.empty()) {
+  if (std::all_of(buffers_.begin(), buffers_.end(), [](const auto& buffer) {
+        return buffer.resident;
+      })) {
     return false;
   }
   if (staged_) {
@@ -624,6 +635,9 @@ bool StagedBuffers::stage(SplitStaging& staging) {
   }
   staged_ = true;
   for (auto& buffer : buffers_) {
+    if (buffer.resident) {
+      continue;
+    }
     buffer.id = staging.add(buffer.staging);
     staging.registerPointer(buffer.id, &buffer.device, true);
   }
@@ -714,7 +728,11 @@ void FormatData::startNestedOp(
     ResultStaging& deviceStaging,
     SplitStaging& staging,
     DecodePrograms& program,
-    ReadStream& /*stream*/) {
+    ReadStream& stream) {
+  if (nullBelowArray()) {
+    stream.fillNullElements(op, role_ == ColumnRole::kLengths);
+    return;
+  }
   if (role_ == ColumnRole::kStructNulls && !op.vector->nulls()) {
     // The struct and the structs above it up to the array have no nulls.
     return;

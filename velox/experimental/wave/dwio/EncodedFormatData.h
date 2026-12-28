@@ -64,7 +64,17 @@ class EncodedFormatData : public FormatData {
   /// True if the column has nulls in its stream or an enclosing struct has
   /// nulls.
   bool hasNulls() const override {
-    return stream_.hasNulls || !levels_.empty();
+    return stream_.hasNulls || !levels_.empty() || nullBelowArray_;
+  }
+
+  bool nullBelowArray() const override {
+    return nullBelowArray_;
+  }
+
+  /// Makes the column, which is below an array or map and bound without a
+  /// stream, null. See FormatData::nullBelowArray().
+  void setNullBelowArray() {
+    nullBelowArray_ = true;
   }
 
   /// Number of rows in the stream.
@@ -218,6 +228,8 @@ class EncodedFormatData : public FormatData {
   StagedBuffers buffers_;
   // Offset of the aux data of 'arrayLengths_' in the aux data of 'this'.
   int32_t arrayLengthsAux_{0};
+  // See setNullBelowArray().
+  bool nullBelowArray_{false};
 };
 
 } // namespace facebook::velox::wave

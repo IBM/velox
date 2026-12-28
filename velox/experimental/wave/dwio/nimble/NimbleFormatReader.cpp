@@ -51,13 +51,26 @@ void NimbleFormatData::clear() {
 }
 
 void NimbleFormatData::encode(memory::MemoryPool& pool) {
+  if (data_->deviceRanges != nullptr) {
+    // The walk of the stripe on the device found the nodes. The stream has no
+    // bytes in host memory.
+    VELOX_CHECK_NOT_NULL(data_->encoded);
+    stream_ = *data_->encoded;
+    NimbleStream::finishDeviceTree(role_ == ColumnRole::kStructNulls, stream_);
+    relocateToDevice();
+    return;
+  }
   if (data_->encoded != nullptr) {
     // A stream made on the host for a column without a stream in the stripe.
     EncodedFormatData::encode(pool);
     return;
   }
   NimbleStream::parse(
-      data_->data, &pool, role_ == ColumnRole::kStructNulls, stream_);
+      data_->data,
+      &pool,
+      role_ == ColumnRole::kStructNulls,
+      stream_,
+      /*deferDecompression=*/false);
   if (stream_.decompressed.empty()) {
     return;
   }
@@ -78,56 +91,55 @@ void NimbleFormatData::encode(memory::MemoryPool& pool) {
                   0, withDecompressed_.size() - HostStripe::kStreamPadding)};
 }
 
-int64_t NimbleFormatData::sumOfLengths(memory::MemoryPool& pool) const {
-  VELOX_CHECK(role_ == ColumnRole::kLengths);
-  if (arrayLengths_ != nullptr) {
-    return static_cast<const NimbleFormatData&>(*arrayLengths_)
-        .sumOfLengths(pool);
-  }
-  if (!data_) {
-    return 0;
-  }
-  const std::string_view stream(data_->data.data(), stream_.streamSize);
-  nimble::EncodingFactory factory;
-  std::vector<uint32_t> lengths;
-  int64_t sum = 0;
-  int64_t offset = 0;
-  while (offset < stream.size()) {
-    const char* pos = stream.data() + offset;
-    const auto header = nimble::readChunkHeader(pos);
-    offset += nimble::kChunkHeaderSize;
-    auto encoding =
-        factory.create(pool, stream.substr(offset, header.length), nullptr);
-    lengths.resize(encoding->rowCount());
-    encoding->materialize(
-        static_cast<uint32_t>(lengths.size()), lengths.data());
-    for (auto length : lengths) {
-      sum += length;
+void NimbleFormatData::relocateToDevice() {
+  VELOX_CHECK(
+      stream_.decompressed.empty(),
+      "A stream decompressed on the device must have no host decompressed area");
+  const auto& ranges = *data_->deviceRanges;
+  VELOX_CHECK(!ranges.empty());
+  const auto base = reinterpret_cast<intptr_t>(
+      data_->stripeBuffers->deviceAddress(0) + data_->stripeOffset);
+  // An empty payload, e.g. of block metadata of one row, may end where a
+  // compressed payload starts and has its offset. It reads nothing.
+  std::vector<bool> referenced(ranges.size(), false);
+  for (auto& node : stream_.nodes) {
+    // The range that contains the offset. An offset at the end of the stream,
+    // e.g. of an empty payload, is in the last range.
+    auto it = std::upper_bound(
+        ranges.begin(),
+        ranges.end(),
+        node.dataOffset,
+        [](int64_t offset, const DeviceRange& range) {
+          return offset < range.streamOffset;
+        });
+    VELOX_CHECK(it != ranges.begin());
+    const auto index = it - ranges.begin() - 1;
+    const auto& range = ranges[index];
+    if (range.compressed) {
+      VELOX_CHECK_EQ(
+          node.dataOffset,
+          range.streamOffset,
+          "A node must refer to the start of a compressed payload");
+      referenced[index] = true;
     }
-    offset += header.length;
+    node.dataOffset = reinterpret_cast<intptr_t>(range.device) +
+        (node.dataOffset - range.streamOffset) - base;
   }
-  return sum;
-}
-
-int32_t NimbleFormatParams::rowBound(const FormatData* nestedLengths) {
-  if (!nestedLengths) {
-    return stripe_->numRows;
+  for (auto i = 0; i < ranges.size(); ++i) {
+    if (ranges[i].compressed) {
+      VELOX_CHECK(
+          referenced[i],
+          "A compressed payload found on the device has no node: {}",
+          ranges[i].streamOffset);
+    }
   }
-  auto [it, isNew] = numElements_.emplace(nestedLengths, 0);
-  if (isNew) {
-    it->second = static_cast<const NimbleFormatData*>(nestedLengths)
-                     ->sumOfLengths(pool());
-  }
-  VELOX_CHECK_LE(it->second, std::numeric_limits<int32_t>::max());
-  return static_cast<int32_t>(it->second);
 }
 
 StreamBytes NimbleFormatParams::nullStream(
     WaveDataType dataType,
-    bool isNulls,
-    const FormatData* nestedLengths) {
+    bool isNulls) {
   // A stream of 0 rows has no chunks. 1 row makes a chunk that is never read.
-  const int32_t numRows = std::max<int32_t>(1, rowBound(nestedLengths));
+  const int32_t numRows = std::max<int32_t>(1, stripe_->numRows);
   // The nodes read no bytes. The padding is readable.
   const auto& bytes = stripe_->nullStreams.emplace_back(
       static_cast<size_t>(HostStripe::kStreamPadding), '\0');
@@ -205,26 +217,27 @@ std::unique_ptr<FormatSlot> NimbleFormatParams::makeSlot(
 
 std::optional<StreamBytes> NimbleFormatParams::stripeStream(
     const NimbleSlot& slot,
-    const FormatData* nestedLengths) {
+    bool isNested) {
   std::optional<StreamBytes> stream;
   if (slot.streamId.has_value()) {
     stream = stripe_->stream(*slot.streamId);
   }
-  if (stream) {
+  if (stream || isNested) {
+    // A column below an array or map without a stream is null without a
+    // stream. See FormatData::nullBelowArray().
     return stream;
   }
   switch (slot.missing) {
     case NimbleSlot::Missing::kNoStream:
       return std::nullopt;
     case NimbleSlot::Missing::kNullStruct:
-      return nullStream(WaveDataType::kBool, true, nestedLengths);
+      return nullStream(WaveDataType::kBool, true);
     case NimbleSlot::Missing::kNullValues:
       return nullStream(
           slot.role == ColumnRole::kLengths
               ? WaveDataType::kUint32
               : EncodedStream::nullDataType(static_cast<TypeKind>(slot.kind)),
-          false,
-          nestedLengths);
+          false);
   }
   VELOX_UNREACHABLE();
 }
@@ -249,12 +262,20 @@ void NimbleFormatParams::bindSlot(
     arrayLengths = stripe_->stream(*nimbleSlot.arrayLengthsStreamId);
   }
   VELOX_CHECK_NOT_NULL(data);
-  static_cast<NimbleFormatData&>(*data).bind(
+  const bool isNested = nestedLengths != nullptr;
+  auto stream = stripeStream(nimbleSlot, isNested);
+  const bool nullBelowArray = isNested && !stream.has_value() &&
+      nimbleSlot.missing != NimbleSlot::Missing::kNoStream;
+  auto& nimbleData = static_cast<NimbleFormatData&>(*data);
+  nimbleData.bind(
       stripe_->numRows,
-      stripeStream(nimbleSlot, nestedLengths),
+      std::move(stream),
       std::move(levels),
       std::move(arrayLengths),
       pool());
+  if (nullBelowArray) {
+    nimbleData.setNullBelowArray();
+  }
 }
 
 namespace {

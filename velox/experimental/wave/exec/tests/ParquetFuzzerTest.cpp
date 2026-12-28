@@ -22,8 +22,11 @@
 #include "velox/common/compression/Compression.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/parquet/writer/Writer.h"
+#include "velox/experimental/wave/dwio/parquet/ParquetDeviceRowGroup.h"
 #include "velox/experimental/wave/dwio/parquet/ParquetSplitReader.h"
 #include "velox/experimental/wave/exec/tests/ScanFuzzer.h"
+
+DECLARE_bool(wave_parquet_device_pages);
 
 DEFINE_int64(
     parquet_fuzzer_seed,
@@ -140,12 +143,17 @@ class ParquetFuzzerTest : public ScanFuzzer {
             TimestampPrecision::kNanoseconds});
     options_.int96Timestamps = coin(0.2);
     options_.decimalsAsFixedLenByteArray = coin(0.2);
-    options_.compression = pick(
-        std::vector<common::CompressionKind>{
-            common::CompressionKind_NONE,
-            common::CompressionKind_SNAPPY,
-            common::CompressionKind_ZSTD,
-            common::CompressionKind_GZIP});
+    // The device path rejects codecs that the device does not decompress.
+    options_.compression = FLAGS_wave_parquet_device_pages
+        ? pick(
+              std::vector<common::CompressionKind>{
+                  common::CompressionKind_NONE, common::CompressionKind_ZSTD})
+        : pick(
+              std::vector<common::CompressionKind>{
+                  common::CompressionKind_NONE,
+                  common::CompressionKind_SNAPPY,
+                  common::CompressionKind_ZSTD,
+                  common::CompressionKind_GZIP});
     ++compressionCounts_[common::compressionKindToString(options_.compression)];
     numDictionary_ += options_.dictionary;
     numDictionaryLimit_ += options_.dictionaryPageSizeLimit.has_value();
@@ -299,6 +307,10 @@ class ParquetFuzzerTest : public ScanFuzzer {
     }
     for (const auto& [encoding, count] : encodingCounts_) {
       std::cout << "  column encoding " << encoding << " x" << count
+                << std::endl;
+    }
+    if (FLAGS_wave_parquet_device_pages) {
+      std::cout << "  device pages: " << parquetDeviceStats().toString()
                 << std::endl;
     }
   }
