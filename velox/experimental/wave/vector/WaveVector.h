@@ -178,7 +178,8 @@ class WaveVector {
   }
 
   /// Keeps 'buffer' alive with 'this'. Used for the bytes of non-inline
-  /// strings copied from host.
+  /// strings copied from host and for the pages whose strings and elements
+  /// a deserialized vector references.
   void addStringBuffer(WaveBufferPtr buffer) {
     stringBuffers_.push_back(std::move(buffer));
   }
