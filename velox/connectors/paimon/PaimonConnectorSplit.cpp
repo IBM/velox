@@ -66,6 +66,11 @@ PaimonConnectorSplit::PaimonConnectorSplit(
         dwio::common::FileFormat::UNKNOWN,
         "Paimon data file must have a format: {}",
         file.path);
+    VELOX_CHECK_EQ(
+        file.minKey.has_value(),
+        file.maxKey.has_value(),
+        "Paimon data file must have both or neither of minKey and maxKey: {}",
+        file.path);
   }
 }
 

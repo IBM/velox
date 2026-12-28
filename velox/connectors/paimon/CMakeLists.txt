@@ -25,7 +25,7 @@ velox_add_library(
   PaimonRowKind.h
 )
 
-velox_link_libraries(velox_paimon_split velox_connector velox_dwio_common fmt::fmt)
+velox_link_libraries(velox_paimon_split velox_connector velox_dwio_common velox_encode fmt::fmt)
 
 velox_add_library(velox_paimon_column_handle PaimonColumnHandle.cpp HEADERS PaimonColumnHandle.h)
 
@@ -279,6 +279,7 @@ velox_add_library(
   PaimonMergeTreeWriter.cpp
   PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
+  compact/MergeTreeReader.cpp
   HEADERS
   PaimonCast.h
   PaimonColumnsCaster.h
@@ -294,6 +295,7 @@ velox_add_library(
   PaimonMergeTreeWriter.h
   PaimonSchemaEvolution.h
   PaimonSplitReader.h
+  compact/MergeTreeReader.h
 )
 
 velox_link_libraries(
@@ -301,6 +303,7 @@ velox_link_libraries(
   velox_paimon_bucket_function
   velox_paimon_chars
   velox_paimon_commit_message
+  velox_paimon_compaction
   velox_paimon_file_index
   velox_paimon_insert_table_handle
   velox_paimon_java

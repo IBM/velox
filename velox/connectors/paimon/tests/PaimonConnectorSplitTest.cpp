@@ -145,6 +145,26 @@ TEST_F(PaimonConnectorSplitTest, fileWithoutFormatThrows) {
       "Paimon data file must have a format: data-001");
 }
 
+TEST_F(PaimonConnectorSplitTest, fileWithOneKeyThrows) {
+  for (const bool hasMinKey : {false, true}) {
+    SCOPED_TRACE(fmt::format("hasMinKey {}", hasMinKey));
+    PaimonDataFile file;
+    file.path = "data-001.orc";
+    file.fileFormat = FileFormat::ORC;
+    (hasMinKey ? file.minKey : file.maxKey) = "key";
+    VELOX_ASSERT_THROW(
+        std::make_shared<PaimonConnectorSplit>(
+            kConnectorId,
+            /*snapshotId=*/1,
+            PaimonTableType::kPrimaryKey,
+            std::vector<PaimonDataFile>{file},
+            PartitionKeys{},
+            /*tableBucketNumber=*/0),
+        "Paimon data file must have both or neither of minKey and maxKey: "
+        "data-001.orc");
+  }
+}
+
 TEST_F(PaimonConnectorSplitTest, notRawConvertibleWithDeleteRowCount) {
   PaimonDataFile file;
   file.path = "data-001.orc";
@@ -282,6 +302,9 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   meta.level = 2;
   meta.minSequenceNumber = 10;
   meta.maxSequenceNumber = 20;
+  // BinaryRows hold any bytes.
+  meta.minKey = std::string("\x00\x00\x00\x01\x00\xff", 6);
+  meta.maxKey = std::string("\x00\x00\x00\x01\x80\x7f", 6);
   meta.deleteRowCount = 5;
   meta.creationTimeMs = 1700000000;
   meta.source = PaimonDataFile::Source::kCompact;
@@ -319,6 +342,8 @@ TEST_F(PaimonConnectorSplitTest, serializeRoundTrip) {
   EXPECT_EQ(file.level, 2);
   EXPECT_EQ(file.minSequenceNumber, 10);
   EXPECT_EQ(file.maxSequenceNumber, 20);
+  EXPECT_EQ(file.minKey, meta.minKey);
+  EXPECT_EQ(file.maxKey, meta.maxKey);
   EXPECT_EQ(file.deleteRowCount, 5);
   EXPECT_EQ(file.creationTimeMs, 1700000000);
   EXPECT_EQ(file.source, PaimonDataFile::Source::kCompact);

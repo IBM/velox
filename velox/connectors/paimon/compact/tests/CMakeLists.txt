@@ -41,4 +41,14 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gtest_main
     GTest::gmock
   )
+
+  add_executable(velox_paimon_merge_tree_reader_test MergeTreeReaderTest.cpp)
+  add_test(velox_paimon_merge_tree_reader_test velox_paimon_merge_tree_reader_test)
+  target_link_libraries(
+    velox_paimon_merge_tree_reader_test
+    velox_paimon_binary_row
+    velox_paimon_merge_reader_test_base
+    GTest::gtest
+    GTest::gtest_main
+  )
 endif()

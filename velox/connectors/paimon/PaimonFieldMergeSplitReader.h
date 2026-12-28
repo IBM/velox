@@ -22,7 +22,10 @@ namespace facebook::velox::connector::paimon {
 
 /// Merge-on-read reader for primary-key splits of the partial-update and
 /// aggregation merge engines that are not rawConvertible. Merges the rows of
-/// each key into one row by column with PaimonMergeFunction.
+/// each key into one row by column with PaimonMergeFunction. Also merges the
+/// keys of the deduplicate and first-row merge engines, whose merges pick a
+/// row of each key as PaimonMergeSplitReader does, for the reads that need the
+/// merged rows in key order, such as compactions.
 ///
 /// Reads the merge columns, every column the scan reads and the columns the
 /// merge function needs to merge them from all files at once, in merge order
@@ -68,6 +71,8 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
     vector_size_t row;
     int32_t level;
     PaimonRowKind kind;
+    // Index of the data file of the row among the data files of the split.
+    size_t fileIndex;
   };
 
   // Sets the partition values of the scan and opens the file streams, which
@@ -83,9 +88,22 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // 'output', and clears the rows of the key.
   void finishKey(RowVector& output);
 
-  // Returns the row of the current key the lookup rule keeps from the levels
-  // above 0: the first row of the lowest such level. Returns nullptr if the
-  // key has no row above level 0.
+  // Returns the row of the current key that the deduplicate or first-row merge
+  // engine keeps, as Paimon Java's DeduplicateMergeFunction and
+  // FirstRowMergeFunction do, or nullptr if it keeps none.
+  const KeyRow* pickRow() const;
+
+  // Returns the only row above level 0 of the current key that a merge of a
+  // table with lookup compaction takes: the first row of the lowest such level.
+  // Returns nullptr if the key has no row above level 0.
+  //
+  // Level 0 is the newest level. It holds the files that writes flush, whose
+  // rows have not merged with the older rows of their keys yet, so a merge
+  // takes all of them. The files of the levels above come from compactions,
+  // which look up the older row of each key in the levels above their output
+  // and merge it in. The row of the lowest level above 0 thus already includes
+  // those of the higher levels, and a merge skips them, as Paimon Java's
+  // LookupMergeFunction does.
   const KeyRow* pickHighLevelRow() const;
 
   // Copies row 'row' of 'batch' to row numOutputRows_ of 'output'. Copies of
@@ -105,6 +123,7 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // columns and then 'valueColumns_'.
   const PaimonMergeLayout layout_;
   // Merges every column of 'layout_' but _SEQUENCE_NUMBER and _VALUE_KIND.
+  // Null for the deduplicate and first-row merge engines.
   const std::unique_ptr<PaimonMergeFunction> mergeFunction_;
   // Whether the scan reads rowkind, which the merged rows take from
   // _VALUE_KIND.

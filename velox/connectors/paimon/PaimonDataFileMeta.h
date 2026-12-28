@@ -122,6 +122,15 @@ struct PaimonDataFile {
   int64_t minSequenceNumber{0};
   int64_t maxSequenceNumber{0};
 
+  /// Smallest and largest primary key of the rows of the file, as serialized
+  /// BinaryRows of the primary keys that are not partition columns, the form
+  /// in which Paimon Java's DataFileMeta and PaimonCommitMessage::DataFile
+  /// hold them. The files of an append-only table have rows of no fields.
+  /// Unset when the coordinator does not send them. A file has both or
+  /// neither.
+  std::optional<std::string> minKey;
+  std::optional<std::string> maxKey;
+
   /// Number of rows in this file with RowKind = DELETE or UPDATE_BEFORE.
   /// row_count = addRowCount + deleteRowCount, where addRowCount is the
   /// number of INSERT or UPDATE_AFTER rows.

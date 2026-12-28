@@ -25,13 +25,17 @@
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/caching/FileHandle.h"
 #include "velox/common/encode/Base64.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
+#include "velox/connectors/paimon/PaimonConfig.h"
 #include "velox/connectors/paimon/PaimonConnector.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
+#include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonSpecialFields.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
+#include "velox/connectors/paimon/compact/MergeTreeReader.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/dwio/nimble/selective/SelectiveNimbleReader.h"
 #include "velox/dwio/orc/reader/OrcReader.h"
@@ -453,6 +457,59 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
             entryArrays(outputType),
             {std::static_pointer_cast<RowVector>(entryArrays(result))}));
   }
+
+  // Reads the data files of each split of 'golden', which are files of one
+  // bucket, as a compaction of one section, 3 rows at a time, so that keys end
+  // across batches. Drops DELETE and UPDATE_BEFORE rows if 'dropDelete'.
+  std::vector<RowVectorPtr> readCompaction(
+      const GoldenTable& golden,
+      bool dropDelete) {
+    const auto sessionProperties = std::make_shared<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{});
+    const auto connectorQueryCtx =
+        ConnectorQueryCtx::Builder()
+            .operatorPool(pool())
+            .connectorPool(rootPool_.get())
+            .sessionProperties(sessionProperties.get())
+            .queryId("PaimonGoldenTableTest")
+            .taskId("PaimonGoldenTableTest")
+            .planNodeId("compaction")
+            .build();
+    FileHandleFactory fileHandleFactory(
+        std::make_unique<SimpleLRUCache<FileHandleKey, FileHandle>>(0),
+        std::make_unique<FileHandleGenerator>());
+    // The config of the connector of the scans keeps the nanoseconds of
+    // timestamps.
+    const auto config = std::make_shared<PaimonConfig>(
+        ConnectorRegistry::tryGet(kPaimonConnectorId)->connectorConfig());
+    const auto& keys = golden.tableHandle->nonPartitionPrimaryKeys();
+    std::vector<TypePtr> keyTypes;
+    keyTypes.reserve(keys.size());
+    for (const auto& key : keys) {
+      keyTypes.emplace_back(golden.rowType->findChild(key));
+    }
+    // A compaction of one section compares no keys, so the precisions of
+    // TIMESTAMP keys do not matter.
+    const compact::KeyComparator keyComparator(
+        ROW(std::vector<std::string>(keys), std::move(keyTypes)),
+        std::vector<int32_t>(keys.size(), 0));
+    std::vector<RowVectorPtr> batches;
+    for (const auto& split : golden.splits) {
+      compact::MergeTreeReader reader(
+          *golden.tableHandle,
+          keyComparator,
+          {std::static_pointer_cast<PaimonConnectorSplit>(split)->dataFiles()},
+          dropDelete,
+          connectorQueryCtx.get(),
+          config,
+          &fileHandleFactory,
+          /*executor=*/nullptr);
+      while (auto batch = reader.next(3)) {
+        batches.push_back(std::move(batch));
+      }
+    }
+    return batches;
+  }
 };
 
 TEST_F(PaimonGoldenTableTest, javaTables) {
@@ -560,6 +617,93 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
     // Reading rowkind or _SEQUENCE_NUMBER reads the rows of Paimon Java's
     // audit_log table, which keeps DELETE and UPDATE_BEFORE rows.
     assertGoldenRows(golden, golden.auditLogType, golden.auditLogRows);
+  }
+}
+
+// Reads the data files of the splits of each primary-key table as the sections
+// of a compaction, and compares the rows with the rows that Paimon Java read
+// from the splits. The merged rows keep their kinds and sequence numbers, as
+// the rows of Paimon Java's audit_log table do, unless the compaction drops
+// DELETE and UPDATE_BEFORE rows, as the reads of the table do.
+TEST_F(PaimonGoldenTableTest, compactionReads) {
+  const std::vector<std::string> cases{
+      "deduplicate",
+      "deduplicate_compacted",
+      "first_row",
+      "sequence_field",
+      "deletion_vectors",
+      "aggregation",
+      "aggregation_remove_record_on_delete",
+      "aggregation_lookup",
+      "aggregation_collections",
+      "aggregation_bitmaps",
+      "aggregation_sketches",
+      "partial_update",
+      "partial_update_ignore_delete",
+      "partial_update_remove_record_on_delete",
+      "partial_update_sequence_group",
+      "partial_update_collections",
+      "deduplicate_evolved",
+      "deduplicate_raw_evolved",
+      "aggregation_evolved",
+      "deduplicate_nested_evolved",
+      "aggregation_nested_evolved",
+      "deduplicate_cast_evolved",
+      "deduplicate_raw_cast_evolved",
+      "aggregation_cast_evolved",
+  };
+  for (const auto& name : cases) {
+    SCOPED_TRACE(name);
+    const auto golden = readGoldenTable(name);
+    const auto numColumns = golden.rowType->size();
+
+    std::vector<RowVectorPtr> auditLogBatches;
+    for (const auto& batch : readCompaction(golden, /*dropDelete=*/false)) {
+      const auto* valueKinds =
+          batch->childAt(numColumns + 1)->asChecked<FlatVector<int8_t>>();
+      std::vector<VectorPtr> columns{
+          makeFlatVector<std::string>(
+              batch->size(),
+              [&](vector_size_t row) {
+                return paimonRowKindString(
+                    static_cast<PaimonRowKind>(valueKinds->valueAt(row)));
+              }),
+          batch->childAt(numColumns)};
+      for (column_index_t i = 0; i < numColumns; ++i) {
+        columns.emplace_back(batch->childAt(i));
+      }
+      // The columns of a batch can be longer than the batch.
+      auditLogBatches.emplace_back(
+          std::static_pointer_cast<RowVector>(entryArrays(
+              std::make_shared<RowVector>(
+                  pool(),
+                  golden.auditLogType,
+                  /*nulls=*/nullptr,
+                  batch->size(),
+                  std::move(columns)))));
+    }
+    EXPECT_TRUE(
+        exec::test::assertEqualResults(
+            golden.auditLogRows,
+            entryArrays(golden.auditLogType),
+            auditLogBatches));
+
+    std::vector<RowVectorPtr> tableBatches;
+    for (const auto& batch : readCompaction(golden, /*dropDelete=*/true)) {
+      std::vector<VectorPtr> columns(
+          batch->children().begin(), batch->children().begin() + numColumns);
+      tableBatches.emplace_back(
+          std::static_pointer_cast<RowVector>(entryArrays(
+              std::make_shared<RowVector>(
+                  pool(),
+                  golden.rowType,
+                  /*nulls=*/nullptr,
+                  batch->size(),
+                  std::move(columns)))));
+    }
+    EXPECT_TRUE(
+        exec::test::assertEqualResults(
+            golden.expectedRows, entryArrays(golden.rowType), tableBatches));
   }
 }
 

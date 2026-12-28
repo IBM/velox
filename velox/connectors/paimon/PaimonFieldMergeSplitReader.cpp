@@ -90,10 +90,15 @@ RowTypePtr makeValueColumns(
 
 // Creates the merge function of 'options' for every column of 'layout' but
 // _SEQUENCE_NUMBER and _VALUE_KIND, the primary keys and sequence fields
-// included.
+// included. Returns null for the deduplicate and first-row merge engines,
+// whose merges pick a row of each key.
 std::unique_ptr<PaimonMergeFunction> makeMergeFunction(
     const PaimonMergeLayout& layout,
     const PaimonTableHandle::MergeOptions& options) {
+  if (options.mergeEngine == PaimonMergeEngine::kDeduplicate ||
+      options.mergeEngine == PaimonMergeEngine::kFirstRow) {
+    return nullptr;
+  }
   std::vector<column_index_t> mergeChannels;
   for (column_index_t channel = 0; channel < layout.type->size(); ++channel) {
     if (channel != layout.sequenceNumberChannel() &&
@@ -206,7 +211,11 @@ uint64_t PaimonFieldMergeSplitReader::next(uint64_t size, VectorPtr& output) {
       }
     }
     keyRows_.push_back(
-        {stream->batch(), stream->row(), stream->level(), stream->rowKind()});
+        {.batch = stream->batch(),
+         .row = stream->row(),
+         .level = stream->level(),
+         .kind = stream->rowKind(),
+         .fileIndex = stream->fileIndex()});
     stream->pop();
     ++numFileRows;
   }
@@ -292,10 +301,17 @@ void PaimonFieldMergeSplitReader::finishKey(RowVector& output) {
     return;
   }
 
-  // With lookup compaction, a row above level 0 already merges the rows of its
-  // key in higher levels. The merge function then takes the rows of level 0
-  // and only the row of the lowest level above 0, as Paimon Java's
-  // LookupMergeFunction does, so that no row counts twice.
+  if (mergeFunction_ == nullptr) {
+    const auto* picked = pickRow();
+    if (picked != nullptr && (keepDeletes() || !isRetract(picked->kind))) {
+      copyRow(picked->batch, picked->row, output);
+    }
+    keyRows_.clear();
+    return;
+  }
+
+  // With lookup compaction, the merge function takes the rows of level 0 and
+  // only the row of pickHighLevelRow(), so that no row counts twice.
   const bool lookup = paimonTableHandle_->mergeOptions().needLookup;
   const auto* highLevelRow = lookup ? pickHighLevelRow() : nullptr;
   size_t numMergedRows{0};
@@ -326,6 +342,44 @@ void PaimonFieldMergeSplitReader::finishKey(RowVector& output) {
     ++numOutputRows_;
   }
   keyRows_.clear();
+}
+
+const PaimonFieldMergeSplitReader::KeyRow*
+PaimonFieldMergeSplitReader::pickRow() const {
+  const auto& options = paimonTableHandle_->mergeOptions();
+  const KeyRow* picked{nullptr};
+  if (options.mergeEngine == PaimonMergeEngine::kFirstRow) {
+    for (const auto& keyRow : keyRows_) {
+      if (isRetract(keyRow.kind)) {
+        VELOX_USER_CHECK(
+            options.ignoreDelete,
+            "Paimon first-row merge engine cannot merge a DELETE or "
+            "UPDATE_BEFORE row unless 'ignore-delete' is true: {}",
+            paimonSplit_->dataFiles()[keyRow.fileIndex].path);
+        continue;
+      }
+      if (picked == nullptr) {
+        picked = &keyRow;
+      }
+    }
+    return picked;
+  }
+  VELOX_CHECK_EQ(options.mergeEngine, PaimonMergeEngine::kDeduplicate);
+  // Deduplicate keeps the last row in merge order. With lookup compaction, that
+  // is the last of the rows of level 0 and the row of pickHighLevelRow(). A key
+  // may have both, and either may come last, as sequence fields order rows
+  // before sequence numbers do.
+  const auto* highLevelRow = options.needLookup ? pickHighLevelRow() : nullptr;
+  for (const auto& keyRow : keyRows_) {
+    if (options.needLookup && keyRow.level > 0 && &keyRow != highLevelRow) {
+      continue;
+    }
+    if (options.ignoreDelete && isRetract(keyRow.kind)) {
+      continue;
+    }
+    picked = &keyRow;
+  }
+  return picked;
 }
 
 const PaimonFieldMergeSplitReader::KeyRow*

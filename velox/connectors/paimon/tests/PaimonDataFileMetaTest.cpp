@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/PaimonDataFileMeta.h"
 
 #include <fmt/format.h>
+#include <folly/json.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <sstream>
@@ -137,6 +138,31 @@ TEST(PaimonDataFileTest, serializeUnknownDeleteRowCount) {
   EXPECT_FALSE(PaimonDataFile::create(serialized).deleteRowCount.has_value());
   serialized["deleteRowCount"] = nullptr;
   EXPECT_FALSE(PaimonDataFile::create(serialized).deleteRowCount.has_value());
+}
+
+TEST(PaimonDataFileTest, serializeKeyRange) {
+  PaimonDataFile file;
+  file.path = "data.orc";
+  file.fileFormat = dwio::common::FileFormat::ORC;
+  // The coordinator may not send the key range.
+  {
+    auto serialized = file.serialize();
+    EXPECT_EQ(serialized.count("minKey"), 0);
+    EXPECT_EQ(serialized.count("maxKey"), 0);
+    serialized["minKey"] = nullptr;
+    serialized["maxKey"] = nullptr;
+    const auto deserialized = PaimonDataFile::create(serialized);
+    EXPECT_FALSE(deserialized.minKey.has_value());
+    EXPECT_FALSE(deserialized.maxKey.has_value());
+  }
+  // Keys are binary, so they can hold bytes that are not valid in JSON strings.
+  // An empty key is not a missing one.
+  file.minKey = "";
+  file.maxKey = std::string("\x00\x00\x00\x01\xff\x80\"\n", 8);
+  const auto deserialized =
+      PaimonDataFile::create(folly::parseJson(folly::toJson(file.serialize())));
+  EXPECT_EQ(deserialized.minKey, file.minKey);
+  EXPECT_EQ(deserialized.maxKey, file.maxKey);
 }
 
 TEST(PaimonDataFileTest, toString) {
