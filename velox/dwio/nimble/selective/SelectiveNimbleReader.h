@@ -16,12 +16,22 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "velox/dwio/common/ReaderFactory.h"
 
 namespace facebook::nimble {
 
 class ReaderBase;
 class TabletReaderCache;
+
+/// Runtime stat: the number of streams the row reader took from its unit
+/// loader's units instead of reading them itself. This includes units the
+/// loader loaded in the foreground (e.g. after a seek past its window or a
+/// rejected prefetch); the factory's prefetch ready / not ready events tell
+/// how many units were read ahead.
+inline constexpr std::string_view kNumPrefetchedStreams =
+    "numPrefetchedStreams";
 
 /// Creates selective Nimble readers.
 class SelectiveNimbleReaderFactory : public velox::dwio::common::ReaderFactory {

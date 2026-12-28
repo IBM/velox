@@ -248,6 +248,11 @@ class PrefetchedStripe : public std::enable_shared_from_this<PrefetchedStripe> {
     return stripe_;
   }
 
+  /// Returns the number of value streams taken with takeStream().
+  uint32_t numStreamsTaken() const {
+    return numStreamsTaken_;
+  }
+
   /// Returns the value stream 'streamId', or nullptr if it was not read ahead
   /// or was already taken. The returned stream keeps this object alive.
   std::unique_ptr<velox::dwio::common::SeekableInputStream> takeStream(
@@ -298,6 +303,9 @@ class PrefetchedStripe : public std::enable_shared_from_this<PrefetchedStripe> {
   folly::F14FastMap<uint32_t, Stream> streams_;
   // Stripe dictionary streams by the ID of the value stream that uses them.
   folly::F14FastMap<uint32_t, Stream> dictionaryStreams_;
+  // Number of takeStream() calls that returned a stream, for the reader's
+  // numPrefetchedStreams stat.
+  uint32_t numStreamsTaken_{0};
 };
 
 /// Reads a stripe's streams from the file through the reader's input. Streams

@@ -707,6 +707,7 @@ std::unique_ptr<dwio::common::SeekableInputStream> PrefetchedStripe::takeStream(
   }
   auto stream = std::move(it->second.input);
   streams_.erase(it);
+  ++numStreamsTaken_;
   return wrap(std::move(stream));
 }
 
