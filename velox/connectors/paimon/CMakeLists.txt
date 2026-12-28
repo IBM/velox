@@ -89,8 +89,27 @@ velox_link_libraries(
 )
 
 velox_add_library(velox_paimon_chars PaimonChars.cpp HEADERS PaimonChars.h)
-
 velox_link_libraries(velox_paimon_chars velox_vector velox_exception)
+velox_add_library(
+  velox_paimon_compaction
+  compact/CompactStrategy.cpp
+  compact/IntervalPartition.cpp
+  compact/KeyComparator.cpp
+  compact/Levels.cpp
+  HEADERS
+  compact/CompactStrategy.h
+  compact/IntervalPartition.h
+  compact/KeyComparator.h
+  compact/Levels.h
+)
+
+velox_link_libraries(
+  velox_paimon_compaction
+  velox_paimon_binary_row
+  velox_paimon_commit_message
+  velox_type
+  velox_exception
+)
 
 velox_add_library(
   velox_paimon_bucket_function
@@ -301,6 +320,7 @@ endif()
 
 if(${VELOX_BUILD_TESTING})
   add_subdirectory(tests)
+  add_subdirectory(compact/tests)
 endif()
 
 if(${VELOX_ENABLE_BENCHMARKS})
