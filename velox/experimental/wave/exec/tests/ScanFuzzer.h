@@ -180,6 +180,11 @@ struct FileSpec {
   int32_t numRunFilters{0};
   // Number of filters on columns with a Delta or DeltaBlock layout.
   int32_t numDeltaFilters{0};
+  // Whether the scan reads through the cache. If not, the next two limit the
+  // gaps and the sizes of its coalesced reads.
+  bool useCache{true};
+  int32_t maxCoalesceDistance{0};
+  int32_t loadQuantum{0};
 };
 
 // Options of a fuzzer run, from the flags of the format's test.

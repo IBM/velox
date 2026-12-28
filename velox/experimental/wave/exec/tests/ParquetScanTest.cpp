@@ -29,6 +29,7 @@
 #include "velox/dwio/parquet/reader/ParquetReader.h"
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/dwio/parquet/writer/Writer.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -37,6 +38,7 @@
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
 #include "velox/experimental/wave/exec/tests/utils/FileFormat.h"
+#include "velox/experimental/wave/exec/tests/utils/ReadRecorder.h"
 
 DECLARE_bool(wave_parquet_device_pages);
 DECLARE_double(wave_parquet_compact_fraction);
@@ -288,6 +290,72 @@ class ParquetScanTest : public HiveConnectorTestBase {
                kVectorSize, [&](auto j) { return first + j; })}));
     }
     return vectors;
+  }
+  // Makes 3 vectors of 40 BIGINT columns.
+  std::vector<RowVectorPtr> makeWideVectors() {
+    constexpr int32_t kVectorSize = 2'500;
+    std::vector<RowVectorPtr> vectors;
+    for (auto i = 0; i < 3; ++i) {
+      std::vector<std::string> names;
+      std::vector<VectorPtr> columns;
+      for (auto column = 0; column < 40; ++column) {
+        names.push_back(fmt::format("c{}", column));
+        columns.push_back(makeFlatVector<int64_t>(kVectorSize, [&](auto j) {
+          return static_cast<int64_t>(
+              folly::hasher<int64_t>()((i * kVectorSize + j) * 40 + column));
+        }));
+      }
+      vectors.push_back(makeRowVector(names, columns));
+    }
+    return vectors;
+  }
+
+  // Scans some columns of 'split', a file of makeWideVectors() with 3 stripes,
+  // without a cache and checks the results and the reads of the file: columns
+  // that are next to each other share a read and the columns between those that
+  // are far apart are not read.
+  void expectCoalescedReads(
+      const std::shared_ptr<connector::ConnectorSplit>& split) {
+    constexpr int32_t kMaxGap = 4'096;
+    const auto type = ROW({"c0", "c1", "c10", "c20", "c39"}, BIGINT());
+    wave::test::ReadRecorder recorder;
+    core::PlanNodeId scanId;
+    auto plan = PlanBuilder(pool_.get())
+                    .tableScan(type)
+                    .capturePlanNodeId(scanId)
+                    .planNode();
+    auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .queryCtx(
+                core::QueryCtx::create(
+                    executor_.get(), core::QueryConfig({}), {}, nullptr))
+            .connectorSessionProperty(
+                kHiveConnectorId,
+                connector::hive::HiveConfig::kMaxCoalescedDistanceSession,
+                fmt::format("{}B", kMaxGap))
+            .split(split)
+            .assertResults("SELECT c0, c1, c10, c20, c39 FROM tmp");
+    auto reads = recorder.reads();
+    // The read to the end of the file is for the footer.
+    std::erase_if(reads, [&](const auto& read) {
+      return read.end() == files_.back()->fileSize();
+    });
+    ASSERT_EQ(reads.size(), 3 * 4);
+    int64_t streamBytes = 0;
+    int64_t gapBytes = 0;
+    for (const auto& read : reads) {
+      streamBytes += read.streamBytes;
+      gapBytes += read.gapBytes;
+      EXPECT_LT(read.maxGap, kMaxGap);
+    }
+    const auto span =
+        static_cast<int64_t>(reads.back().end() - reads.front().offset);
+    EXPECT_LT(streamBytes + gapBytes, span / 4);
+    const auto planStats = exec::toPlanStats(task->taskStats());
+    const auto rawInputBytes = planStats.at(scanId).rawInputBytes;
+    EXPECT_GE(rawInputBytes, streamBytes);
+    LOG(INFO) << "raw input " << rawInputBytes << " streams " << streamBytes
+              << " gaps " << gapBytes << " span " << span;
   }
 
   std::vector<RowVectorPtr> vectors_;
@@ -910,18 +978,15 @@ TEST_F(ParquetScanTest, nanNotPruned) {
           makeRowVector({"rn"}, {makeFlatVector<int64_t>(expected)}));
 }
 
-// Reads uncompressed column chunks from the file directly to pinned memory
-// when the query has no cache, and compressed ones through a BufferedInput.
-// The device path also reads zstd chunks directly, which writeFile() writes
-// for the snappy case when the tests run with --wave_parquet_device_pages.
+// Reads the column chunks from the file directly to pinned memory when the
+// query has no cache, for all codecs.
 TEST_F(ParquetScanTest, readWithoutCache) {
   vectors_ = makeStructAndArrayVectors();
   createDuckDbTable(vectors_);
   const auto type = asRowType(vectors_[0]->type());
-  for (const auto& [config, direct] : std::vector<std::pair<WriteConfig, bool>>{
-           {WriteConfig{.pageSize = 4'096}, true},
-           {WriteConfig{.compression = common::CompressionKind_SNAPPY},
-            false}}) {
+  for (const auto& config :
+       {WriteConfig{.pageSize = 4'096},
+        WriteConfig{.compression = common::CompressionKind_SNAPPY}}) {
     SCOPED_TRACE(config.toString());
     auto split = writeFile(vectors_, config, 1);
     const auto before = wave::ParquetSplitReader::numDirectRowGroups();
@@ -936,9 +1001,32 @@ TEST_F(ParquetScanTest, readWithoutCache) {
                 executor_.get(), core::QueryConfig({}), {}, nullptr))
         .split(wave::test::copySplit(split))
         .assertResults("SELECT st.a, st.b, arr, aarr, rn FROM tmp");
-    EXPECT_EQ(
-        wave::ParquetSplitReader::numDirectRowGroups() - before,
-        direct || FLAGS_wave_parquet_device_pages ? 3 : 0);
+    EXPECT_EQ(wave::ParquetSplitReader::numDirectRowGroups() - before, 3);
+  }
+}
+
+TEST_F(ParquetScanTest, coalescedReads) {
+  gflags::FlagSaver saver;
+  vectors_ = makeWideVectors();
+  createDuckDbTable(vectors_);
+  for (const auto compression :
+       {common::CompressionKind_NONE, common::CompressionKind_ZSTD}) {
+    writeFile(
+        vectors_,
+        {.dictionary = false, .pageSize = 4'096, .compression = compression},
+        1);
+    auto split = connector::hive::HiveConnectorSplitBuilder(
+                     fmt::format("faulty:{}", files_.back()->getPath()))
+                     .connectorId(kHiveConnectorId)
+                     .fileFormat(dwio::common::FileFormat::PARQUET)
+                     .build();
+    for (const bool onDevice : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{} {}", common::compressionKindToString(compression), onDevice));
+      FLAGS_wave_parquet_device_pages = onDevice;
+      expectCoalescedReads(wave::test::copySplit(split));
+    }
   }
 }
 

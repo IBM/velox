@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_wave_mock_file FileFormat.cpp)
-target_link_libraries(velox_wave_mock_file velox_exception velox_common_base velox_vector)
+add_library(velox_wave_mock_file FileFormat.cpp ReadRecorder.cpp)
+target_link_libraries(
+  velox_wave_mock_file
+  velox_exception
+  velox_common_base
+  velox_file_test_utils
+  velox_vector
+)
 
 add_library(velox_wave_mock_reader WaveTestSplitReader.cpp TestFormatReader.cpp)
 

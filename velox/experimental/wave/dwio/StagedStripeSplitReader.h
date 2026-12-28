@@ -19,7 +19,9 @@
 #include <folly/futures/Future.h>
 #include <memory>
 
+#include "velox/dwio/common/Options.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/experimental/wave/dwio/CoalescedRead.h"
 #include "velox/experimental/wave/dwio/HostStripe.h"
 #include "velox/experimental/wave/dwio/StripedSplitReader.h"
 
@@ -58,6 +60,26 @@ class StagedStripeSplitReader : public StripedSplitReader {
   /// or on the calling thread if there is no executor.
   virtual folly::Future<std::unique_ptr<HostStripe>> readStripe(
       int32_t index) = 0;
+
+  /// Sets up readStreams() for 'file' with the limits of 'options'. Call in the
+  /// constructor of the split reader, when the ConnectorQueryCtx is valid.
+  void setReadParams(
+      std::shared_ptr<ReadFile> file,
+      const dwio::common::ReaderOptions& options);
+
+  /// Reads 'reads' from the file without a cache. See readCoalesced(). The
+  /// continuations of the future run on params_.executor if there is one.
+  folly::Future<folly::Unit> readStreams(std::vector<StreamRead> reads);
+
+  /// Returns the future that 'load' returns. Runs 'load' on params_.executor or
+  /// on the calling thread if there is no executor.
+  template <typename Load>
+  folly::Future<std::unique_ptr<HostStripe>> startLoad(Load load) {
+    if (params_.executor == nullptr) {
+      return folly::makeFutureWith(std::move(load));
+    }
+    return folly::via(params_.executor, std::move(load));
+  }
 
   /// Returns the FormatParams that bind the slots of the reader tree to
   /// 'stripe'.
@@ -104,6 +126,7 @@ class StagedStripeSplitReader : public StripedSplitReader {
       StripeBinding& binding,
       const std::shared_ptr<HostStripe>& stripe);
 
+  CoalescedReadParams readParams_;
   // Read of stripe 'prefetchIndex_', if valid().
   folly::Future<Prefetch> prefetch_{folly::Future<Prefetch>::makeEmpty()};
   int32_t prefetchIndex_{-1};

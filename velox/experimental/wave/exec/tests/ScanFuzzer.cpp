@@ -574,6 +574,9 @@ FileSpec ScanFuzzer::randomFile() {
     }
   }
   randomizeColumnFormats(file);
+  file.useCache = coin(0.5);
+  file.maxCoalesceDistance = pick<int32_t>({0, 100, 5'000, 512 << 10});
+  file.loadQuantum = pick<int32_t>({1'000, 50'000, 8 << 20});
   return file;
 }
 
@@ -1145,6 +1148,12 @@ std::string ScanFuzzer::describe(const FileSpec& file) const {
       describeFormat(file),
       file.batchRows,
       file.rowsPerTb);
+  if (!file.useCache) {
+    out += fmt::format(
+        "  no cache, coalesce distance {}, load quantum {}\n",
+        file.maxCoalesceDistance,
+        file.loadQuantum);
+  }
   for (const auto& column : file.columns) {
     describeColumn(column, 2, out);
   }
@@ -1313,7 +1322,23 @@ std::string ScanFuzzer::runIteration(int64_t seed) {
   RowVectorPtr actual;
   const auto numLaunchesBefore = wave::CompiledModule::numLaunches();
   try {
-    actual = AssertQueryBuilder(plan).split(split).copyResults(pool_.get());
+    AssertQueryBuilder builder(plan);
+    builder.split(split);
+    if (!file.useCache) {
+      builder
+          .queryCtx(
+              core::QueryCtx::create(
+                  executor_.get(), core::QueryConfig({}), {}, nullptr))
+          .connectorSessionProperty(
+              kHiveConnectorId,
+              connector::hive::HiveConfig::kMaxCoalescedDistanceSession,
+              fmt::format("{}B", file.maxCoalesceDistance))
+          .connectorSessionProperty(
+              kHiveConnectorId,
+              connector::hive::HiveConfig::kLoadQuantumSession,
+              std::to_string(file.loadQuantum));
+    }
+    actual = builder.copyResults(pool_.get());
   } catch (const std::exception& e) {
     ++numReadErrors_;
     return failure(seed, "read error", e, description);

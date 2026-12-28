@@ -29,6 +29,7 @@ target_link_libraries(velox_wave_dwio Folly::folly fmt::fmt gflags::gflags xsimd
 
 add_library(
   velox_wave_split_reader
+  CoalescedRead.cpp
   ReaderTreeCache.cpp
   StagedStripeSplitReader.cpp
   StripedSplitReader.cpp

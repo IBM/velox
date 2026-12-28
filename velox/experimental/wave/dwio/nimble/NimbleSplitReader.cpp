@@ -94,6 +94,7 @@ NimbleSplitReader::NimbleSplitReader(
   fileInfo_.file = fileHandle_->file.get();
   fileInfo_.fileId = &fileHandle_->uuid;
   fileInfo_.cache = params_.connectorQueryCtx->cache();
+  setReadParams(fileHandle_->file, readerOptions);
 }
 
 namespace {
@@ -165,7 +166,7 @@ void copyStreams(std::vector<StreamCopy>& copies, char* pinned) {
 } // namespace
 
 NimbleSplitReader::~NimbleSplitReader() {
-  // The read uses the file of 'this'.
+  // The read uses the file and the read parameters of 'this'.
   waitForPrefetch();
 }
 
@@ -268,6 +269,18 @@ std::unique_ptr<HostStripe> makeDeviceStripe(
   return result;
 }
 
+// Makes the HostStripe of 'copies', whose bytes are in 'pinned', on the device
+// or the host according to --wave_nimble_device_decompress.
+std::unique_ptr<HostStripe> stageStripe(
+    int32_t numRows,
+    WaveBufferPtr pinned,
+    int64_t pinnedSize,
+    const std::vector<StreamCopy>& copies) {
+  if (FLAGS_wave_nimble_device_decompress) {
+    return makeDeviceStripe(numRows, std::move(pinned), pinnedSize, copies);
+  }
+  return makeStripe(numRows, std::move(pinned), pinnedSize, copies);
+}
 } // namespace
 
 folly::Future<std::unique_ptr<HostStripe>> NimbleSplitReader::readStripe(
@@ -280,7 +293,8 @@ folly::Future<std::unique_ptr<HostStripe>> NimbleSplitReader::readStripe(
   tablet.streamLocations(stripeIdentifier, ids, locations);
   const auto stripeOffset = tablet.stripeOffset(stripe);
   // Without a cache, the streams are read from the file directly to pinned
-  // memory. Otherwise they are read through a BufferedInput of the stripe.
+  // memory with several reads in parallel. Otherwise they are read through a
+  // BufferedInput of the stripe.
   const bool direct = fileInfo_.cache == nullptr && fileInfo_.file != nullptr;
   std::shared_ptr<dwio::common::BufferedInput> input;
   if (!direct) {
@@ -311,37 +325,38 @@ folly::Future<std::unique_ptr<HostStripe>> NimbleSplitReader::readStripe(
         locations[i].size + HostStripe::kStreamPadding, sizeof(int64_t)));
   }
   const auto numRows = static_cast<int32_t>(tablet.stripeRowCount(stripe));
-  auto load = [input = std::move(input),
-               file = direct ? fileInfo_.file : nullptr,
-               copies = std::move(copies),
-               pinnedSize,
-               numRows = numRows]() mutable {
+  auto load =
+      [this,
+       input = std::move(input),
+       copies = std::move(copies),
+       pinnedSize,
+       numRows =
+           numRows]() mutable -> folly::Future<std::unique_ptr<HostStripe>> {
     if (pinnedSize == 0) {
       return makeStripe(numRows, nullptr, 0, copies);
     }
     auto pinned = getTransferArena().allocate<char>(pinnedSize);
-    if (file != nullptr) {
-      std::vector<DirectRead> reads;
-      reads.reserve(copies.size());
-      for (const auto& copy : copies) {
-        reads.push_back(
-            {copy.fileOffset, copy.size, pinned->as<char>() + copy.offset});
-      }
-      readDirect(*file, reads);
-      zeroPadding(copies, pinned->as<char>());
-    } else {
+    if (input != nullptr) {
       input->load(dwio::common::LogType::STREAM);
       copyStreams(copies, pinned->as<char>());
+      return stageStripe(numRows, std::move(pinned), pinnedSize, copies);
     }
-    if (FLAGS_wave_nimble_device_decompress) {
-      return makeDeviceStripe(numRows, std::move(pinned), pinnedSize, copies);
+    std::vector<StreamRead> reads;
+    reads.reserve(copies.size());
+    for (const auto& copy : copies) {
+      reads.push_back(
+          {copy.fileOffset, copy.size, pinned->as<char>() + copy.offset});
     }
-    return makeStripe(numRows, std::move(pinned), pinnedSize, copies);
+    return readStreams(std::move(reads))
+        .thenValue([copies = std::move(copies),
+                    pinned = std::move(pinned),
+                    pinnedSize,
+                    numRows = numRows](folly::Unit) mutable {
+          zeroPadding(copies, pinned->as<char>());
+          return stageStripe(numRows, std::move(pinned), pinnedSize, copies);
+        });
   };
-  if (params_.executor == nullptr) {
-    return folly::makeFutureWith(std::move(load));
-  }
-  return folly::via(params_.executor, std::move(load));
+  return startLoad(std::move(load));
 }
 
 std::string NimbleSplitReader::treeKey() {

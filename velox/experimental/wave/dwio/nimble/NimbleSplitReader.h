@@ -25,8 +25,8 @@ namespace facebook::velox::wave {
 
 /// A WaveSplitReader that decodes Nimble files on the GPU. Reads the stripes
 /// that start in the split, one stripe at a time. The encoded streams of a
-/// stripe are read through a BufferedInput of the stripe and parsed on the
-/// host.
+/// stripe are read to pinned memory, through a BufferedInput of the stripe if
+/// there is a cache, and parsed on the host.
 class NimbleSplitReader : public StagedStripeSplitReader {
  public:
   NimbleSplitReader(
@@ -53,10 +53,10 @@ class NimbleSplitReader : public StagedStripeSplitReader {
 
   std::shared_ptr<const ReaderTree> makeTree() override;
 
-  // Reads the streams of the scanned columns of stripe 'index' with a new
-  // BufferedInput. Finds the stream locations on the calling thread and loads
-  // the streams on params_.executor, or on the calling thread if there is no
-  // executor.
+  // Reads the streams of the scanned columns of stripe 'index', with a new
+  // BufferedInput if there is a cache. Finds the stream locations on the
+  // calling thread and loads the streams on params_.executor, or on the calling
+  // thread if there is no executor.
   folly::Future<std::unique_ptr<HostStripe>> readStripe(int32_t index) override;
 
   std::unique_ptr<FormatParams> makeStripeParams(HostStripe& stripe) override;

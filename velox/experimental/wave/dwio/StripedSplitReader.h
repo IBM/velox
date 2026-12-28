@@ -16,24 +16,11 @@
 
 #pragma once
 
-#include "velox/common/file/File.h"
 #include "velox/experimental/wave/dwio/ColumnReader.h"
 #include "velox/experimental/wave/dwio/ReaderTreeCache.h"
 #include "velox/experimental/wave/exec/WaveSplitReader.h"
 
 namespace facebook::velox::wave {
-
-/// A range of a file to read to 'destination'.
-struct DirectRead {
-  uint64_t fileOffset;
-  int64_t size;
-  char* destination;
-};
-
-/// Reads 'reads' from 'file' with one vectored read over the range that has
-/// them, skipping the bytes between them. Ranges that overlap an earlier one
-/// are read separately.
-void readDirect(const ReadFile& file, const std::vector<DirectRead>& reads);
 
 /// A WaveSplitReader that reads the stripes (row groups) of a split one at a
 /// time. A file format provides the stripes and makes the reader tree for a

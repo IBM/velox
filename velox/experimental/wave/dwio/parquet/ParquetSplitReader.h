@@ -25,9 +25,10 @@ namespace facebook::velox::wave {
 
 /// A WaveSplitReader that decodes Parquet files on the GPU. The stripes are
 /// the row groups that start in the split. The column chunks that a scan
-/// needs are read through a BufferedInput of the row group and laid out with
-/// their decompressed pages as the streams of ParquetSchema, whose encoding
-/// trees the device decodes. See ParquetDeviceChunk.
+/// needs are read to pinned memory, through a BufferedInput of the row group if
+/// there is a cache, and laid out with their decompressed pages as the streams
+/// of ParquetSchema, whose encoding trees the device decodes. See
+/// ParquetDeviceChunk.
 class ParquetSplitReader : public StagedStripeSplitReader {
  public:
   ParquetSplitReader(
