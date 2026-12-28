@@ -44,6 +44,7 @@ RowTypePtr makeValueColumns(
   // order the rows of a key. Not the _SEQUENCE_NUMBER system column, which
   // breaks their ties.
   const auto& sequenceFields = tableHandle.mergeOptions().sequenceFields;
+  const auto& partitionKeys = tableHandle.partitionKeys();
   const auto contains = [](const std::vector<std::string>& names,
                            const std::string& name) {
     return std::find(names.begin(), names.end(), name) != names.end();
@@ -61,12 +62,13 @@ RowTypePtr makeValueColumns(
         "Paimon merge-on-read does not support the column: {}",
         name);
     // PaimonMergeLayout::create() already reads the primary keys, the sequence
-    // fields, _SEQUENCE_NUMBER and _VALUE_KIND, and fails on duplicates.
-    // rowkind is not in the files. The merged rows take it from _VALUE_KIND.
+    // fields that are not partition columns, _SEQUENCE_NUMBER and _VALUE_KIND,
+    // and fails on duplicates. rowkind is not in the files. The merged rows
+    // take it from _VALUE_KIND.
     if (name == PaimonSpecialFields::kRowKindColumn ||
         name == PaimonSpecialFields::kSequenceNumberColumn ||
         name == PaimonSpecialFields::kValueKindColumn || contains(keys, name) ||
-        contains(sequenceFields, name)) {
+        (contains(sequenceFields, name) && !contains(partitionKeys, name))) {
       continue;
     }
     names.push_back(name);

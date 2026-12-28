@@ -48,12 +48,13 @@ namespace facebook::velox::connector::paimon::compact {
 class MergeTreeReader {
  public:
   /// 'tableHandle' is the handle of a primary-key table, without filters or
-  /// sampling. 'sections' must be in ascending key order and must not share
-  /// keys, as partitionIntervals() returns them. The files of a section may be
-  /// in any order. 'keyComparator' compares the min and max keys of the files,
-  /// as it did to split them into sections. If there are several sections,
-  /// checks their order by these keys, which every file must then have. Does
-  /// not check tables with REAL or DOUBLE keys, whose NaNs have no order.
+  /// sampling. 'sections' must have files, be in ascending key order and share
+  /// no keys, as partitionIntervals() returns them. The files of a section may
+  /// be in any order. 'keyComparator' compares the min and max keys of the
+  /// files, as it did to split them into sections. If there are several
+  /// sections, checks their order by these keys, which every file must then
+  /// have. Does not check tables with REAL or DOUBLE keys, whose NaNs have no
+  /// order.
   MergeTreeReader(
       const PaimonTableHandle& tableHandle,
       const KeyComparator& keyComparator,

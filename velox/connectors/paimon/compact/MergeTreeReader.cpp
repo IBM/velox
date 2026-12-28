@@ -91,12 +91,18 @@ bool hasFloatingPointKey(const PaimonTableHandle& tableHandle) {
   });
 }
 
-// Checks by the key ranges in the metadata of the files that each of 'sections'
-// starts after the keys of the sections before it.
-void checkSectionOrder(
+// Checks that each of 'sections' has files and, by the key ranges in the
+// metadata of the files, starts after the keys of the sections before it.
+void checkSections(
     const PaimonTableHandle& tableHandle,
     const KeyComparator& keyComparator,
     const std::vector<std::vector<PaimonDataFile>>& sections) {
+  for (const auto& section : sections) {
+    VELOX_CHECK(
+        !section.empty(),
+        "Paimon compaction section must have files: {}",
+        tableHandle.name());
+  }
   // Paimon compares NaN as equal to every number, so key ranges with a NaN have
   // no consistent order, and the check could fail on correct sections.
   if (sections.size() < 2 || hasFloatingPointKey(tableHandle)) {
@@ -153,7 +159,7 @@ MergeTreeReader::MergeTreeReader(
       dataIoStats_(std::make_shared<io::IoStatistics>()),
       metadataIoStats_(std::make_shared<io::IoStatistics>()),
       ioStats_(std::make_shared<IoStats>()) {
-  checkSectionOrder(tableHandle, keyComparator, sections_);
+  checkSections(tableHandle, keyComparator, sections_);
 }
 
 // static

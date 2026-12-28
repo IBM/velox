@@ -349,6 +349,12 @@ TEST_F(MergeTreeReaderTest, sectionOrder) {
       makeReader({{low}, {noMaxKey}}),
       "Paimon compaction file must have a max key: 301-400.orc");
 
+  const std::string emptyMessage{
+      "Paimon compaction section must have files: paimon_table"};
+  VELOX_ASSERT_THROW(makeReader({{}}), emptyMessage);
+  VELOX_ASSERT_THROW(makeReader({{low}, {}, {high}}), emptyMessage);
+  VELOX_ASSERT_THROW(makeReader({{low}, {}}, DOUBLE()), emptyMessage);
+
   // The comparator decodes TIMESTAMP keys by their precision.
   for (const int32_t precision : {3, 9}) {
     SCOPED_TRACE(fmt::format("precision {}", precision));
@@ -380,6 +386,7 @@ TEST_F(MergeTreeReaderTest, sectionOrder) {
 
 // The files of a bucket store the value of its partition, which the compacted
 // files must store too, so the reader returns it like any other column.
+// Sequence fields that are partition columns do not order the rows of a key.
 TEST_F(MergeTreeReaderTest, partitionColumns) {
   const auto rowType =
       ROW({{"id", BIGINT()}, {"value", BIGINT()}, {"dt", VARCHAR()}});
@@ -392,20 +399,32 @@ TEST_F(MergeTreeReaderTest, partitionColumns) {
          makeFlatVector<std::string>(
              std::vector<std::string>(ids.size(), "2026-12-28"))});
   };
-  const auto rows = readMergeTree(
-      *makeTableHandle(
-          rowType,
-          /*options=*/{},
-          /*primaryKeys=*/{"dt", "id"},
-          /*partitionKeys=*/{"dt"}),
-      {{writeDataFile(makeRows({1, 2}, {10, 20}), {1, 2}),
-        writeDataFile(makeRows({2, 3}, {21, 31}), {3, 4})}},
-      /*dropDelete=*/true,
-      /*batchSize=*/10);
+  const std::vector<PaimonDataFile> section{
+      writeDataFile(makeRows({1, 2}, {10, 20}), {1, 2}),
+      writeDataFile(makeRows({2, 3}, {21, 31}), {3, 4}),
+  };
   const auto expected = makeRows({1, 2, 3}, {10, 21, 31});
-  for (const auto& name : rowType->names()) {
-    SCOPED_TRACE(name);
-    test::assertEqualVectors(expected->childAt(name), rows->childAt(name));
+  const std::vector<std::unordered_map<std::string, std::string>> testOptions{
+      {},
+      {{"sequence.field", "dt"}},
+      {{"sequence.field", "dt,value"}},
+      {{"merge-engine", "partial-update"}, {"sequence.field", "dt"}},
+  };
+  for (const auto& options : testOptions) {
+    SCOPED_TRACE(fmt::format("options {}", options));
+    const auto rows = readMergeTree(
+        *makeTableHandle(
+            rowType,
+            options,
+            /*primaryKeys=*/{"dt", "id"},
+            /*partitionKeys=*/{"dt"}),
+        {section},
+        /*dropDelete=*/true,
+        /*batchSize=*/10);
+    for (const auto& name : rowType->names()) {
+      SCOPED_TRACE(name);
+      test::assertEqualVectors(expected->childAt(name), rows->childAt(name));
+    }
   }
 }
 
