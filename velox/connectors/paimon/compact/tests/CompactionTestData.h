@@ -16,14 +16,17 @@
 #pragma once
 
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <folly/json.h>
 
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
+#include "velox/connectors/paimon/compact/CompactStrategy.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 
@@ -67,6 +70,10 @@ inline DataFilePtr makeFile(const folly::dynamic& json) {
   file->minSequenceNumber = json["minSequenceNumber"].asInt();
   file->maxSequenceNumber = json["maxSequenceNumber"].asInt();
   file->creationTimeMs = json["creationTimeMs"].asInt();
+  if (const auto* deleteRowCount = json.get_ptr("deleteRowCount");
+      deleteRowCount != nullptr && !deleteRowCount->isNull()) {
+    file->deleteRowCount = deleteRowCount->asInt();
+  }
   return file;
 }
 
@@ -111,6 +118,56 @@ inline folly::dynamic toJson(const std::vector<LevelSortedRun>& runs) {
             "files", fileNames(run.run.files())));
   }
   return json;
+}
+
+inline std::optional<int64_t> optionalInt(const folly::dynamic& json) {
+  if (json.isNull()) {
+    return std::nullopt;
+  }
+  return json.asInt();
+}
+
+// The time and the hour of the day of the strategies of the fixtures. Paimon
+// Java's off-peak hours of the fixtures are in or out of the off-peak hours
+// at any hour.
+inline constexpr int64_t kNowMs{1'000'000};
+inline constexpr int32_t kHour{12};
+
+// Returns the strategy of the options in 'json'.
+inline std::unique_ptr<CompactStrategy> makeStrategy(
+    const folly::dynamic& json) {
+  const auto intervalMs = optionalInt(json["fullCompactionIntervalMs"]);
+  const auto totalSizeThreshold = optionalInt(json["totalSizeThreshold"]);
+  const auto incrementalSizeThreshold =
+      optionalInt(json["incrementalSizeThreshold"]);
+  std::optional<EarlyFullCompaction> earlyFullCompaction;
+  if (intervalMs.has_value() || totalSizeThreshold.has_value() ||
+      incrementalSizeThreshold.has_value()) {
+    earlyFullCompaction.emplace(
+        intervalMs, totalSizeThreshold, incrementalSizeThreshold, [] {
+          return kNowMs;
+        });
+  }
+  auto universal = std::make_unique<UniversalCompaction>(
+      static_cast<int32_t>(json["maxSizeAmplificationPercent"].asInt()),
+      static_cast<int32_t>(json["sizeRatio"].asInt()),
+      static_cast<int32_t>(json["numSortedRunCompactionTrigger"].asInt()),
+      std::move(earlyFullCompaction),
+      OffPeakHours::create(
+          static_cast<int32_t>(json["offPeakStartHour"].asInt()),
+          static_cast<int32_t>(json["offPeakEndHour"].asInt()),
+          static_cast<int32_t>(json["offPeakRatio"].asInt())),
+      [] { return kHour; });
+  if (!json["forceUpLevel0"].asBool()) {
+    return universal;
+  }
+  std::optional<int32_t> maxCompactInterval;
+  if (!json["maxCompactInterval"].isNull()) {
+    maxCompactInterval =
+        static_cast<int32_t>(json["maxCompactInterval"].asInt());
+  }
+  return std::make_unique<ForceUpLevel0Compaction>(
+      std::move(universal), maxCompactInterval);
 }
 
 } // namespace facebook::velox::connector::paimon::compact::compaction_test

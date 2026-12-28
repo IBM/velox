@@ -92,12 +92,20 @@ velox_add_library(velox_paimon_chars PaimonChars.cpp HEADERS PaimonChars.h)
 velox_link_libraries(velox_paimon_chars velox_vector velox_exception)
 velox_add_library(
   velox_paimon_compaction
+  compact/CompactManager.cpp
+  compact/CompactRewriter.cpp
   compact/CompactStrategy.cpp
+  compact/CompactTask.cpp
+  compact/CompactionResult.cpp
   compact/IntervalPartition.cpp
   compact/KeyComparator.cpp
   compact/Levels.cpp
   HEADERS
+  compact/CompactManager.h
+  compact/CompactRewriter.h
   compact/CompactStrategy.h
+  compact/CompactTask.h
+  compact/CompactionResult.h
   compact/IntervalPartition.h
   compact/KeyComparator.h
   compact/Levels.h

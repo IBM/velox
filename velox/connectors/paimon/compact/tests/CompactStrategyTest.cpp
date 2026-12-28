@@ -24,6 +24,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 #include "velox/connectors/paimon/compact/tests/CompactionTestData.h"
 
@@ -33,8 +34,11 @@ namespace {
 using compaction_test::fileNames;
 using compaction_test::fixtures;
 using compaction_test::intKeyComparator;
+using compaction_test::kHour;
+using compaction_test::kNowMs;
 using compaction_test::makeFile;
 using compaction_test::makeFiles;
+using compaction_test::makeStrategy;
 
 // Returns 'unit' as the fixtures hold it.
 folly::dynamic toJson(const std::optional<CompactUnit>& unit) {
@@ -43,55 +47,6 @@ folly::dynamic toJson(const std::optional<CompactUnit>& unit) {
   }
   return folly::dynamic::object("outputLevel", unit->outputLevel)(
       "files", fileNames(unit->files))("fileRewrite", unit->fileRewrite);
-}
-
-std::optional<int64_t> optionalInt(const folly::dynamic& json) {
-  if (json.isNull()) {
-    return std::nullopt;
-  }
-  return json.asInt();
-}
-
-// The time and the hour of the day of the strategies of the fixtures. Paimon
-// Java's off-peak hours of the fixtures are in or out of the off-peak hours
-// at any hour.
-constexpr int64_t kNowMs{1'000'000};
-constexpr int32_t kHour{12};
-
-// Returns the strategy of the options in 'json'.
-std::unique_ptr<CompactStrategy> makeStrategy(const folly::dynamic& json) {
-  const auto intervalMs = optionalInt(json["fullCompactionIntervalMs"]);
-  const auto totalSizeThreshold = optionalInt(json["totalSizeThreshold"]);
-  const auto incrementalSizeThreshold =
-      optionalInt(json["incrementalSizeThreshold"]);
-  std::optional<EarlyFullCompaction> earlyFullCompaction;
-  if (intervalMs.has_value() || totalSizeThreshold.has_value() ||
-      incrementalSizeThreshold.has_value()) {
-    earlyFullCompaction.emplace(
-        intervalMs, totalSizeThreshold, incrementalSizeThreshold, [] {
-          return kNowMs;
-        });
-  }
-  auto universal = std::make_unique<UniversalCompaction>(
-      static_cast<int32_t>(json["maxSizeAmplificationPercent"].asInt()),
-      static_cast<int32_t>(json["sizeRatio"].asInt()),
-      static_cast<int32_t>(json["numSortedRunCompactionTrigger"].asInt()),
-      std::move(earlyFullCompaction),
-      OffPeakHours::create(
-          static_cast<int32_t>(json["offPeakStartHour"].asInt()),
-          static_cast<int32_t>(json["offPeakEndHour"].asInt()),
-          static_cast<int32_t>(json["offPeakRatio"].asInt())),
-      [] { return kHour; });
-  if (!json["forceUpLevel0"].asBool()) {
-    return universal;
-  }
-  std::optional<int32_t> maxCompactInterval;
-  if (!json["maxCompactInterval"].isNull()) {
-    maxCompactInterval =
-        static_cast<int32_t>(json["maxCompactInterval"].asInt());
-  }
-  return std::make_unique<ForceUpLevel0Compaction>(
-      std::move(universal), maxCompactInterval);
 }
 
 TEST(CompactStrategyTest, picksMatchJava) {
@@ -167,6 +122,26 @@ TEST(CompactStrategyTest, totalSizeThresholdSkipsEmptyBucket) {
   EXPECT_FALSE(compaction.tryFullCompact(/*numLevels=*/3, {}).has_value());
 }
 
+TEST(CompactStrategyTest, invalidLevels) {
+  const Levels levels(
+      {makeFile("a", 0, 100, 0, 9, 2), makeFile("b", 2, 100, 0, 9, 1)},
+      /*numLevels=*/3,
+      intKeyComparator());
+  const auto runs = levels.levelSortedRuns();
+  EXPECT_TRUE(
+      CompactStrategy::pickFullCompaction(
+          /*numLevels=*/3, runs, /*forceRewriteAllFiles=*/false)
+          .has_value());
+  VELOX_ASSERT_THROW(
+      CompactStrategy::pickFullCompaction(
+          /*numLevels=*/2, runs, /*forceRewriteAllFiles=*/false),
+      "Paimon sorted run is above the highest level");
+  VELOX_ASSERT_THROW(
+      CompactStrategy::pickFullCompaction(
+          /*numLevels=*/1, runs, /*forceRewriteAllFiles=*/false),
+      "Paimon tables must have at least 2 levels");
+}
+
 TEST(CompactStrategyTest, offPeakHours) {
   EXPECT_FALSE(OffPeakHours::create(-1, 5, 10).has_value());
   EXPECT_FALSE(OffPeakHours::create(5, -1, 10).has_value());
@@ -199,10 +174,11 @@ TEST(CompactStrategyTest, fullCompactionsMatchJava) {
         static_cast<int32_t>(testCase["numLevels"].asInt()),
         intKeyComparator());
     EXPECT_EQ(
-        toJson(pickFullCompaction(
-            levels.numLevels(),
-            levels.levelSortedRuns(),
-            testCase["forceRewriteAllFiles"].asBool())),
+        toJson(
+            CompactStrategy::pickFullCompaction(
+                levels.numLevels(),
+                levels.levelSortedRuns(),
+                testCase["forceRewriteAllFiles"].asBool())),
         testCase["unit"]);
   }
 }
