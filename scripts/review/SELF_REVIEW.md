@@ -17,10 +17,12 @@ before review saves everyone time.
 - [ ] PR description matches what the code actually does. If the scope grew
       beyond the original description, update it. Do not include test
       results or pass/fail status — CI reports that.
-- [ ] For refactoring PRs, the description explains the before/after
-      component responsibilities — what existed before, what exists after,
-      and how they assemble. A diff that "extracts X" without explaining
-      the resulting design is not ready for review.
+- [ ] For PRs that refactor code, or add or reshape something other code
+      builds on (a shared helper, a base class, a contract between
+      components), the description explains the before/after component
+      responsibilities — what existed before, what exists after, and how
+      they assemble. A diff that "extracts X" or "adds a helper for X"
+      without explaining the resulting design is not ready for review.
 - [ ] Bug fixes are not mixed with refactoring. If you find a bug while
       refactoring, fix it in a separate PR.
 - [ ] When fixing a regression, CC the original author and reviewers of
