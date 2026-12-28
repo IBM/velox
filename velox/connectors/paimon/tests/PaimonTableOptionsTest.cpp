@@ -189,6 +189,58 @@ TEST(PaimonTableOptionsTest, parseMemorySize) {
   }
 }
 
+TEST(PaimonTableOptionsTest, parseDuration) {
+  struct TestParam {
+    std::string value;
+    int64_t millis;
+
+    std::string debugString() const {
+      return fmt::format("value '{}', millis {}", value, millis);
+    }
+  };
+  // Units take any capitalization, and Java's String.trim() removes the
+  // whitespace around a value. Durations below a millisecond round down.
+  const std::vector<TestParam> testSettings = {
+      {"0", 0},
+      {"1500", 1'500},
+      {"1500 ms", 1'500},
+      {"2 Milliseconds", 2},
+      {"3s", 3'000},
+      {"3 secs", 3'000},
+      {"30 min", 1'800'000},
+      {"2m", 120'000},
+      {"1 H", 3'600'000},
+      {"2 days", 172'800'000},
+      {"1999 µs", 1},
+      {"1999999 nanos", 1},
+      {"\t 5 seconds \n", 5'000},
+      {"9223372036854775807 ns", 9'223'372'036'854},
+      {"106751991167 d", int64_t{106'751'991'167} * 86'400'000},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    EXPECT_EQ(
+        PaimonTableOptions::parseDuration("k", testData.value),
+        testData.millis);
+  }
+
+  for (const auto* value :
+       {"",
+        " ",
+        "ms",
+        "-1",
+        "1.5 s",
+        "1 week",
+        "1 m s",
+        "9223372036854775808",
+        "106751991168 d"}) {
+    SCOPED_TRACE(value);
+    VELOX_ASSERT_THROW(
+        PaimonTableOptions::parseDuration("k", value),
+        "Paimon table option must be a duration: k");
+  }
+}
+
 TEST(PaimonTableOptionsTest, splitList) {
   EXPECT_THAT(
       PaimonTableOptions::splitList("a,b , c"),

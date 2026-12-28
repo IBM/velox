@@ -50,6 +50,38 @@ std::optional<int64_t> memoryUnitBytes(std::string_view unit) {
   return std::nullopt;
 }
 
+// Returns the nanoseconds of the lowercase duration unit 'unit', as Paimon
+// Java's TimeUtils.TimeUnit has them, those of a millisecond for no unit, or
+// nullopt for an unknown unit.
+std::optional<int64_t> durationUnitNanos(std::string_view unit) {
+  if (unit == "d" || unit == "day" || unit == "days") {
+    return int64_t{86'400} * 1'000'000'000;
+  }
+  if (unit == "h" || unit == "hour" || unit == "hours") {
+    return int64_t{3'600} * 1'000'000'000;
+  }
+  if (unit == "min" || unit == "m" || unit == "minute" || unit == "minutes") {
+    return int64_t{60} * 1'000'000'000;
+  }
+  if (unit == "s" || unit == "sec" || unit == "secs" || unit == "second" ||
+      unit == "seconds") {
+    return 1'000'000'000;
+  }
+  if (unit.empty() || unit == "ms" || unit == "milli" || unit == "millis" ||
+      unit == "millisecond" || unit == "milliseconds") {
+    return 1'000'000;
+  }
+  if (unit == "µs" || unit == "micro" || unit == "micros" ||
+      unit == "microsecond" || unit == "microseconds") {
+    return 1'000;
+  }
+  if (unit == "ns" || unit == "nano" || unit == "nanos" ||
+      unit == "nanosecond" || unit == "nanoseconds") {
+    return 1;
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 // static
@@ -140,6 +172,40 @@ int64_t PaimonTableOptions::parseMemorySize(
   VELOX_USER_CHECK(
       !overflow, "Paimon table option must be a memory size: {}", key);
   return bytes;
+}
+
+// static
+int64_t PaimonTableOptions::parseDuration(
+    std::string_view key,
+    std::string_view value) {
+  const auto trimmed = trim(value);
+  const auto numDigits = static_cast<size_t>(
+      std::find_if_not(trimmed.begin(), trimmed.end(), isDigit) -
+      trimmed.begin());
+  VELOX_USER_CHECK_GT(
+      numDigits, 0, "Paimon table option must be a duration: {}", key);
+  std::string unit{trim(trimmed.substr(numDigits))};
+  folly::toLowerAscii(unit);
+  const auto unitNanos = durationUnitNanos(unit);
+  VELOX_USER_CHECK(
+      unitNanos.has_value(), "Paimon table option must be a duration: {}", key);
+  int64_t number{0};
+  for (const char digit : trimmed.substr(0, numDigits)) {
+    const bool overflow = __builtin_mul_overflow(number, 10, &number) ||
+        __builtin_add_overflow(number, digit - '0', &number);
+    VELOX_USER_CHECK(
+        !overflow, "Paimon table option must be a duration: {}", key);
+  }
+  constexpr int64_t kNanosPerMilli{1'000'000};
+  if (*unitNanos < kNanosPerMilli) {
+    return number / (kNanosPerMilli / *unitNanos);
+  }
+  int64_t millis{0};
+  VELOX_USER_CHECK(
+      !__builtin_mul_overflow(number, *unitNanos / kNanosPerMilli, &millis),
+      "Paimon table option must be a duration: {}",
+      key);
+  return millis;
 }
 
 // static

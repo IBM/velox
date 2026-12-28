@@ -242,6 +242,70 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       /// 'metadata.stats-keep-first-n-columns', as Paimon Java picks them for
       /// files of every format but Avro, which Paimon writes do not support.
       std::vector<ColumnStatsMode> keyStatsModes;
+
+      /// Settings of the compactions of the buckets of a primary-key table,
+      /// parsed from the table options as Paimon Java's CoreOptions does.
+      struct Compaction {
+        /// The 'num-sorted-run.compaction-trigger' option: the number of
+        /// sorted runs of a bucket from which universal compaction compacts
+        /// the bucket.
+        int32_t numSortedRunCompactionTrigger{5};
+
+        /// The 'num-levels' option: the number of levels of a bucket. Defaults
+        /// to one more than 'numSortedRunCompactionTrigger', so that
+        /// compactions output above level 0.
+        int32_t numLevels{6};
+
+        /// The 'compaction.max-size-amplification-percent' option: the total
+        /// size of the sorted runs above the oldest one, in percent of the
+        /// size of the oldest one, above which universal compaction compacts
+        /// them all.
+        int32_t maxSizeAmplificationPercent{200};
+
+        /// The 'compaction.size-ratio' option: how much larger, in percent,
+        /// a sorted run may be than the newer runs that universal compaction
+        /// picks, for universal compaction to pick it too.
+        int32_t sizeRatio{1};
+
+        /// The 'compaction.force-up-level-0' option: whether a compaction
+        /// compacts the files of level 0 when universal compaction picks no
+        /// files.
+        bool forceUpLevel0{false};
+
+        /// The 'compaction.offpeak.start.hour' and
+        /// 'compaction.offpeak.end.hour' options: the off-peak hours of the
+        /// day, from the start hour to the end hour, or -1 if unset.
+        int32_t offPeakStartHour{-1};
+        int32_t offPeakEndHour{-1};
+
+        /// The 'compaction.offpeak-ratio' option: the ratio that adds to
+        /// 'sizeRatio' in the off-peak hours.
+        int32_t offPeakRatio{0};
+
+        /// The 'compaction.optimization-interval' option, in milliseconds:
+        /// the time after a full compaction from which the next compaction
+        /// is full.
+        std::optional<int64_t> optimizationIntervalMs{};
+
+        /// The 'compaction.total-size-threshold' option: the total bytes of
+        /// the files of a bucket below which a compaction is full.
+        std::optional<int64_t> totalSizeThreshold{};
+
+        /// The 'compaction.incremental-size-threshold' option: the bytes of
+        /// the files of a bucket below the highest level above which a
+        /// compaction is full.
+        std::optional<int64_t> incrementalSizeThreshold{};
+
+        /// The 'compaction.force-rewrite-all-files' option: whether a
+        /// compaction rewrites every file it picks, and a full compaction
+        /// rewrites the files of the highest level alone.
+        bool forceRewriteAllFiles{false};
+
+        bool operator==(const Compaction& other) const = default;
+      };
+
+      /// Settings of compactions.
+      Compaction compaction;
     };
 
     /// Write settings of a primary-key table, unset for an append-only table.

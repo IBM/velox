@@ -332,6 +332,57 @@ const std::vector<std::string_view>& systemColumns() {
   return kColumns;
 }
 
+// Parses the compaction settings of a primary-key table from the table options
+// 'options'. Leaves checks of the settings to the writes that compact, as
+// Paimon Java does.
+PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction parseCompaction(
+    const Options& options) {
+  const auto intOption = [&](const std::string& key, int32_t defaultValue) {
+    const auto* value = findOption(options, key);
+    return value == nullptr ? defaultValue
+                            : PaimonTableOptions::parseInteger(key, *value);
+  };
+  const auto memorySizeOption =
+      [&](const std::string& key) -> std::optional<int64_t> {
+    const auto* value = findOption(options, key);
+    if (value == nullptr) {
+      return std::nullopt;
+    }
+    return PaimonTableOptions::parseMemorySize(key, *value);
+  };
+  PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction compaction;
+  compaction.numSortedRunCompactionTrigger =
+      intOption(PaimonTableOptions::kNumSortedRunCompactionTrigger, 5);
+  // Paimon Java's MathUtils.incrementSafely() does not overflow.
+  const auto trigger = compaction.numSortedRunCompactionTrigger;
+  compaction.numLevels = intOption(
+      PaimonTableOptions::kNumLevels,
+      trigger == std::numeric_limits<int32_t>::max() ? trigger : trigger + 1);
+  compaction.maxSizeAmplificationPercent = intOption(
+      PaimonTableOptions::kCompactionMaxSizeAmplificationPercent, 200);
+  compaction.sizeRatio = intOption(PaimonTableOptions::kCompactionSizeRatio, 1);
+  compaction.forceUpLevel0 = booleanOption(
+      options, PaimonTableOptions::kCompactionForceUpLevel0, false);
+  compaction.offPeakStartHour =
+      intOption(PaimonTableOptions::kCompactionOffPeakStartHour, -1);
+  compaction.offPeakEndHour =
+      intOption(PaimonTableOptions::kCompactionOffPeakEndHour, -1);
+  compaction.offPeakRatio =
+      intOption(PaimonTableOptions::kCompactionOffPeakRatio, 0);
+  if (const auto* interval = findOption(
+          options, PaimonTableOptions::kCompactionOptimizationInterval)) {
+    compaction.optimizationIntervalMs = PaimonTableOptions::parseDuration(
+        PaimonTableOptions::kCompactionOptimizationInterval, *interval);
+  }
+  compaction.totalSizeThreshold =
+      memorySizeOption(PaimonTableOptions::kCompactionTotalSizeThreshold);
+  compaction.incrementalSizeThreshold =
+      memorySizeOption(PaimonTableOptions::kCompactionIncrementalSizeThreshold);
+  compaction.forceRewriteAllFiles = booleanOption(
+      options, PaimonTableOptions::kCompactionForceRewriteAllFiles, false);
+  return compaction;
+}
+
 // Parses the write settings of a primary-key table of the columns 'rowType'
 // with the primary key 'primaryKeys' and the partition columns
 // 'partitionKeys' from the table options 'options'.
@@ -411,6 +462,7 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
     primaryKey.writeBufferSize = PaimonTableOptions::parseMemorySize(
         PaimonTableOptions::kWriteBufferSize, *sizeOpts);
   }
+  primaryKey.compaction = parseCompaction(options);
   return primaryKey;
 }
 

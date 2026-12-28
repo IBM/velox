@@ -159,6 +159,65 @@ class PaimonTableOptions {
   /// Size of data files at which writes start new files, a memory size.
   static constexpr const char* kTargetFileSize = "target-file-size";
 
+  /// Number of sorted runs of a bucket from which universal compaction compacts
+  /// the bucket. 5 unless set.
+  static constexpr const char* kNumSortedRunCompactionTrigger =
+      "num-sorted-run.compaction-trigger";
+
+  /// Number of levels of a bucket. One more than kNumSortedRunCompactionTrigger
+  /// unless set.
+  static constexpr const char* kNumLevels = "num-levels";
+
+  /// Total size of the sorted runs above the oldest one, in percent of the size
+  /// of the oldest one, above which universal compaction compacts them all. 200
+  /// unless set.
+  static constexpr const char* kCompactionMaxSizeAmplificationPercent =
+      "compaction.max-size-amplification-percent";
+
+  /// How much larger, in percent, a sorted run may be than the newer runs that
+  /// universal compaction picks, for it to pick the run too. 1 unless set.
+  static constexpr const char* kCompactionSizeRatio = "compaction.size-ratio";
+
+  /// Whether a compaction compacts the files of level 0 when universal
+  /// compaction picks no files.
+  static constexpr const char* kCompactionForceUpLevel0 =
+      "compaction.force-up-level-0";
+
+  /// First off-peak hour of the day, from 0 to 23, or -1 for no off-peak hours.
+  /// -1 unless set.
+  static constexpr const char* kCompactionOffPeakStartHour =
+      "compaction.offpeak.start.hour";
+
+  /// Hour of the day at which the off-peak hours end, from 0 to 23, or -1 for
+  /// no off-peak hours. -1 unless set.
+  static constexpr const char* kCompactionOffPeakEndHour =
+      "compaction.offpeak.end.hour";
+
+  /// Percentage points that add to kCompactionSizeRatio in the off-peak hours.
+  /// 0 unless set.
+  static constexpr const char* kCompactionOffPeakRatio =
+      "compaction.offpeak-ratio";
+
+  /// Time after a full compaction from which the next compaction is full, a
+  /// duration. No limit unless set.
+  static constexpr const char* kCompactionOptimizationInterval =
+      "compaction.optimization-interval";
+
+  /// Total size of the files of a bucket below which a compaction is full, a
+  /// memory size.
+  static constexpr const char* kCompactionTotalSizeThreshold =
+      "compaction.total-size-threshold";
+
+  /// Size of the files of a bucket below the highest level above which a
+  /// compaction is full, a memory size.
+  static constexpr const char* kCompactionIncrementalSizeThreshold =
+      "compaction.incremental-size-threshold";
+
+  /// Whether a compaction rewrites every file that it picks, and a full
+  /// compaction rewrites the files of the highest level alone.
+  static constexpr const char* kCompactionForceRewriteAllFiles =
+      "compaction.force-rewrite-all-files";
+
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
   /// Its value is one of the PaimonAggregateFunction values.
@@ -220,6 +279,18 @@ class PaimonTableOptions {
   /// any capitalization. A value without a unit is in bytes. For example,
   /// '256 mb' is 268,435,456 bytes.
   static int64_t parseMemorySize(std::string_view key, std::string_view value);
+
+  /// Parses 'value' of the duration option 'key' as Paimon Java's
+  /// TimeUtils.parseDuration does, and returns it in milliseconds, as Java's
+  /// Duration.toMillis() does: rounded down. The value is decimal digits, then
+  /// a unit, with optional whitespace around and between them. The units are
+  /// 'd', 'day' or 'days', 'h', 'hour' or 'hours', 'min', 'm', 'minute' or
+  /// 'minutes', 's', 'sec', 'secs', 'second' or 'seconds', 'ms', 'milli',
+  /// 'millis', 'millisecond' or 'milliseconds', 'µs', 'micro', 'micros',
+  /// 'microsecond' or 'microseconds', and 'ns', 'nano', 'nanos', 'nanosecond'
+  /// or 'nanoseconds', in any capitalization. A value without a unit is in
+  /// milliseconds. For example, '30 min' is 1,800,000 milliseconds.
+  static int64_t parseDuration(std::string_view key, std::string_view value);
 
   /// Splits 'value' of a list option at commas as Java's String.split(",")
   /// does: drops trailing empty fields, and returns a value without commas

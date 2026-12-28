@@ -798,6 +798,66 @@ TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
   }
 }
 
+TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
+  using Compaction =
+      PaimonInsertTableHandle::WriteOptions::PrimaryKey::Compaction;
+  const auto compaction =
+      [&](std::unordered_map<std::string, std::string> options) {
+        return makeHandle(primaryKeyTableArgs(std::move(options)))
+            ->writeOptions()
+            .primaryKey->compaction;
+      };
+  EXPECT_EQ(compaction({}), Compaction{});
+  // The number of levels is one more than the trigger unless set.
+  EXPECT_EQ(
+      compaction({{"num-sorted-run.compaction-trigger", "3"}}),
+      (Compaction{.numSortedRunCompactionTrigger = 3, .numLevels = 4}));
+  EXPECT_EQ(
+      compaction({{"num-sorted-run.compaction-trigger", "2147483647"}})
+          .numLevels,
+      std::numeric_limits<int32_t>::max());
+  EXPECT_EQ(
+      compaction({
+          {"num-sorted-run.compaction-trigger", "3"},
+          {"num-levels", "10"},
+          {"compaction.max-size-amplification-percent", "300"},
+          {"compaction.size-ratio", "5"},
+          {"compaction.force-up-level-0", "true"},
+          {"compaction.offpeak.start.hour", "22"},
+          {"compaction.offpeak.end.hour", "6"},
+          {"compaction.offpeak-ratio", "20"},
+          {"compaction.optimization-interval", "30 min"},
+          {"compaction.total-size-threshold", "1 gb"},
+          {"compaction.incremental-size-threshold", "64 mb"},
+          {"compaction.force-rewrite-all-files", "true"},
+      }),
+      (Compaction{
+          .numSortedRunCompactionTrigger = 3,
+          .numLevels = 10,
+          .maxSizeAmplificationPercent = 300,
+          .sizeRatio = 5,
+          .forceUpLevel0 = true,
+          .offPeakStartHour = 22,
+          .offPeakEndHour = 6,
+          .offPeakRatio = 20,
+          .optimizationIntervalMs = 1'800'000,
+          .totalSizeThreshold = int64_t{1} << 30,
+          .incrementalSizeThreshold = 64 << 20,
+          .forceRewriteAllFiles = true,
+      }));
+  VELOX_ASSERT_THROW(
+      compaction({{"num-levels", "two"}}),
+      "Paimon table option must be an integer: num-levels");
+  VELOX_ASSERT_THROW(
+      compaction({{"compaction.optimization-interval", "1 week"}}),
+      "Paimon table option must be a duration: "
+      "compaction.optimization-interval");
+  VELOX_ASSERT_THROW(
+      compaction({{"compaction.total-size-threshold", "1 pb"}}),
+      "Paimon table option must be a memory size: "
+      "compaction.total-size-threshold");
+}
+
 TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
   using ColumnStatsMode =
       PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
