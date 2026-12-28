@@ -37,10 +37,15 @@
 ///   buck2 run @//mode/opt \
 ///     fbcode//velox/dwio/nimble/selective/tests:sparse_read_chunk_skip_benchmark
 ///
+/// --parts, --kept_rows, --batch_rows, --chunk_stats, --value_type and
+/// --distinct run one cell or a few, for example to profile it or count its
+/// instructions; --decompressions prints the payload decompressions of each
+/// column.
+///
 /// Read wall time in ms (opt mode, 100K rows, ~100 chunks per column), no
-/// chunk stats -> chunk stats. Each cell takes the fastest of kNumRuns reads.
-/// With 400 kept rows every chunk holds one, so all chunks are decoded either
-/// way.
+/// chunk stats -> chunk stats. Each cell takes the fastest of --num_runs (5)
+/// reads. With 400 kept rows every chunk holds one, so all chunks are decoded
+/// either way.
 ///  kept rows  batch 1024   batch 10000  stripe
 ///  4          118 -> 35    119 -> 36    120 -> 36
 ///  40         129 -> 74    131 -> 73    130 -> 73
@@ -63,6 +68,8 @@
 #include <algorithm>
 #include <numeric>
 #include <random>
+#include <string>
+#include <string_view>
 
 #include <fmt/format.h>
 #include <folly/init/Init.h>
@@ -80,10 +87,105 @@ namespace {
 
 using namespace facebook::velox;
 
+// The cells to run and how, from command-line arguments that parseCells()
+// takes out before folly::Init parses the rest.
+struct Cells {
+  // Parts to run, comma separated: strings, dictionaries. Empty runs both.
+  std::string parts;
+
+  // Runs only the reads keeping this many rows; -1 runs only the reads of all
+  // rows. 0 runs every count.
+  int keptRows{0};
+
+  // Runs only the reads with this many rows per batch; -1 runs only the reads
+  // of whole stripes. 0 runs every size.
+  int batchRows{0};
+
+  // Files to read: "without" chunk stats, "with" them, or "both".
+  std::string chunkStats{"both"};
+
+  // Dictionaries part: runs only VARCHAR or BIGINT values. Empty runs both.
+  std::string valueType;
+
+  // Dictionaries part: runs only this many distinct values. 0 runs both.
+  int distinct{0};
+
+  // Reads per cell; each cell takes the fastest.
+  int numRuns{5};
+
+  // Prints the payload decompressions of each measured column.
+  bool decompressions{false};
+};
+
+Cells& cells() {
+  static Cells instance;
+  return instance;
+}
+
+// Takes the --parts, --kept_rows, --batch_rows, --chunk_stats, --value_type,
+// --distinct, --num_runs and --decompressions arguments out of 'argv' into
+// cells().
+void parseCells(int& argc, char** argv) {
+  auto& result = cells();
+  int kept{1};
+  for (int index = 1; index < argc; ++index) {
+    const std::string_view argument{argv[index]};
+    const auto equals = argument.find('=');
+    const auto name = argument.substr(0, equals);
+    const auto value = equals == std::string_view::npos
+        ? std::string_view{}
+        : argument.substr(equals + 1);
+    if (name == "--parts") {
+      result.parts = value;
+    } else if (name == "--kept_rows") {
+      result.keptRows = std::stoi(std::string(value));
+    } else if (name == "--batch_rows") {
+      result.batchRows = std::stoi(std::string(value));
+    } else if (name == "--chunk_stats") {
+      result.chunkStats = value;
+    } else if (name == "--value_type") {
+      result.valueType = value;
+    } else if (name == "--distinct") {
+      result.distinct = std::stoi(std::string(value));
+    } else if (name == "--num_runs") {
+      result.numRuns = std::stoi(std::string(value));
+    } else if (name == "--decompressions") {
+      result.decompressions = true;
+    } else {
+      argv[kept++] = argv[index];
+    }
+  }
+  argc = kept;
+
+  // A misspelled value would select no cells, and print nothing, rather than
+  // fail.
+  std::string_view parts{result.parts};
+  while (!parts.empty()) {
+    const auto comma = parts.find(',');
+    const auto part = parts.substr(0, comma);
+    NIMBLE_USER_CHECK(
+        part == "strings" || part == "dictionaries",
+        "--parts must list strings or dictionaries: {}",
+        result.parts);
+    parts = comma == std::string_view::npos ? std::string_view{}
+                                            : parts.substr(comma + 1);
+  }
+  NIMBLE_USER_CHECK(
+      result.chunkStats == "with" || result.chunkStats == "without" ||
+          result.chunkStats == "both",
+      "--chunk_stats must be with, without or both: {}",
+      result.chunkStats);
+  NIMBLE_USER_CHECK(
+      result.valueType.empty() || result.valueType == "VARCHAR" ||
+          result.valueType == "BIGINT",
+      "--value_type must be VARCHAR or BIGINT: {}",
+      result.valueType);
+  NIMBLE_USER_CHECK_GT(result.numRuns, 0, "--num_runs must be positive");
+}
+
 constexpr vector_size_t kNumRows{100'000};
 constexpr vector_size_t kNumDictionaryRows{400'000};
 constexpr vector_size_t kWriteBatchRows{4'096};
-constexpr int kNumRuns{5};
 
 // Times of one read.
 struct ReadTimes {
@@ -91,7 +193,23 @@ struct ReadTimes {
   uint64_t readNanos;
   // Decode CPU time of each measured column, from the reader's decoding stats.
   std::vector<uint64_t> decodeNanos;
+
+  // Payload decompressions of each measured column, from the same stats.
+  std::vector<uint64_t> decompressions;
 };
+
+// Returns true if 'flag' selects 'value': 0 selects every value, -1 selects
+// 'allValue', and any other flag selects itself.
+bool selected(int flag, int value, int allValue) {
+  return flag == 0 || (flag == -1 ? value == allValue : value == flag);
+}
+
+// Returns true if cells().chunkStats selects the file with chunk stats or
+// without them, as 'chunkStats' says.
+bool chunkStatsSelected(bool chunkStats) {
+  return cells().chunkStats == "both" ||
+      cells().chunkStats == (chunkStats ? "with" : "without");
+}
 
 // Settings of one read.
 struct ReadOptions {
@@ -101,7 +219,9 @@ struct ReadOptions {
   bool dictionaryReads;
 };
 
-uint64_t decodeNanos(const dwio::common::RuntimeStats& stats, uint32_t node) {
+const dwio::common::DecodingStats& decodingStats(
+    const dwio::common::RuntimeStats& stats,
+    uint32_t node) {
   const auto nodeStats = stats.columnStats.find(node);
   NIMBLE_CHECK(nodeStats != stats.columnStats.end(), "Missing column stats");
   const auto format = nodeStats->second.find(dwio::common::FileFormat::NIMBLE);
@@ -109,7 +229,7 @@ uint64_t decodeNanos(const dwio::common::RuntimeStats& stats, uint32_t node) {
       format != nodeStats->second.end() &&
           format->second.decodingStats.has_value(),
       "Missing decoding stats");
-  return format->second.decodingStats->decodeCPUTimeNanos.sum();
+  return *format->second.decodingStats;
 }
 
 // Returns the numbers 0 to 'numRows' - 1 in random order.
@@ -185,17 +305,35 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
     const auto withChunkStats =
         writeFile(*pool()->parent(), batches, /*chunkStats=*/true, 1 << 20);
     for (const vector_size_t numKept : {4, 40, 400, kNumRows}) {
+      if (!selected(cells().keptRows, numKept, kNumRows)) {
+        continue;
+      }
       for (const int batchSize : {1'024, 10'000, kNumRows}) {
+        if (!selected(cells().batchRows, batchSize, kNumRows)) {
+          continue;
+        }
         const ReadOptions options{batchSize, /*dictionaryReads=*/false};
         fmt::print(
             "{:<11}{:<8}{:>30}{:>30}\n",
             numKept == kNumRows ? std::string("all")
                                 : fmt::format("{}", numKept),
             batchName(batchSize, kNumRows),
-            format(bestRead(
-                withoutChunkStats, rowType, nodes, keys_, numKept, options)),
-            format(bestRead(
-                withChunkStats, rowType, nodes, keys_, numKept, options)));
+            readCell(
+                withoutChunkStats,
+                /*chunkStats=*/false,
+                rowType,
+                nodes,
+                keys_,
+                numKept,
+                options),
+            readCell(
+                withChunkStats,
+                /*chunkStats=*/true,
+                rowType,
+                nodes,
+                keys_,
+                numKept,
+                options));
       }
     }
   }
@@ -211,6 +349,9 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
         "no chunk stats: read / v",
         "chunk stats: read / v");
     for (const auto& type : std::vector<TypePtr>{VARCHAR(), BIGINT()}) {
+      if (!cells().valueType.empty() && cells().valueType != type->toString()) {
+        continue;
+      }
       const auto rowType = ROW({{"key", BIGINT()}, {"v", type}});
       // Node id of 'v'.
       const std::vector<uint32_t> nodes{2};
@@ -218,13 +359,22 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
       const uint64_t maxChunkRawSize =
           (type->isVarchar() ? 256 : 8) * kNumDictionaryRows / 100;
       for (const int numDistinct : {64, 1'024}) {
+        if (!selected(cells().distinct, numDistinct, numDistinct)) {
+          continue;
+        }
         const auto batches = makeDictionaryColumn(type, numDistinct);
         const auto withoutChunkStats = writeFile(
             *pool()->parent(), batches, /*chunkStats=*/false, maxChunkRawSize);
         const auto withChunkStats = writeFile(
             *pool()->parent(), batches, /*chunkStats=*/true, maxChunkRawSize);
         for (const vector_size_t numKept : {4, 40}) {
+          if (!selected(cells().keptRows, numKept, kNumDictionaryRows)) {
+            continue;
+          }
           for (const int batchSize : {1'024, 10'000, kNumDictionaryRows}) {
+            if (!selected(cells().batchRows, batchSize, kNumDictionaryRows)) {
+              continue;
+            }
             const ReadOptions options{batchSize, /*dictionaryReads=*/true};
             fmt::print(
                 "{:<9}{:<10}{:<10}{:<8}{:>22}{:>22}\n",
@@ -232,20 +382,22 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
                 numDistinct,
                 numKept,
                 batchName(batchSize, kNumDictionaryRows),
-                format(bestRead(
+                readCell(
                     withoutChunkStats,
+                    /*chunkStats=*/false,
                     rowType,
                     nodes,
                     dictionaryKeys_,
                     numKept,
-                    options)),
-                format(bestRead(
+                    options),
+                readCell(
                     withChunkStats,
+                    /*chunkStats=*/true,
                     rowType,
                     nodes,
                     dictionaryKeys_,
                     numKept,
-                    options)));
+                    options));
           }
         }
       }
@@ -256,10 +408,30 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
   static std::string format(const ReadTimes& times) {
     auto result =
         fmt::format("{:.1f}", static_cast<double>(times.readNanos) / 1e6);
-    for (const auto nanos : times.decodeNanos) {
-      result += fmt::format(" / {:.1f}", static_cast<double>(nanos) / 1e6);
+    for (size_t index = 0; index < times.decodeNanos.size(); ++index) {
+      result += fmt::format(
+          " / {:.1f}", static_cast<double>(times.decodeNanos[index]) / 1e6);
+      if (cells().decompressions) {
+        result += fmt::format(" ({}d)", times.decompressions[index]);
+      }
     }
     return result;
+  }
+
+  // Returns the formatted best read of 'file', or "-" when --chunk_stats does
+  // not select it. 'chunkStats' tells whether 'file' has chunk stats.
+  std::string readCell(
+      const std::string& file,
+      bool chunkStats,
+      const RowTypePtr& rowType,
+      const std::vector<uint32_t>& nodes,
+      const std::vector<int64_t>& keys,
+      vector_size_t numKept,
+      const ReadOptions& options) {
+    if (!chunkStatsSelected(chunkStats)) {
+      return "-";
+    }
+    return format(bestRead(file, rowType, nodes, keys, numKept, options));
   }
 
   // Returns kNumRows rows in batches of kWriteBatchRows: 'key', a 1 KB string
@@ -331,10 +503,14 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
       const std::vector<int64_t>& keys,
       vector_size_t numKept,
       const ReadOptions& options) {
-    ReadTimes best{UINT64_MAX, std::vector<uint64_t>(nodes.size(), UINT64_MAX)};
-    for (int run = 0; run < kNumRuns; ++run) {
+    ReadTimes best{
+        UINT64_MAX, std::vector<uint64_t>(nodes.size(), UINT64_MAX), {}};
+    for (int run = 0; run < cells().numRuns; ++run) {
       const auto times = read(file, rowType, nodes, keys, numKept, options);
       best.readNanos = std::min(best.readNanos, times.readNanos);
+
+      // Every read decompresses the same payloads.
+      best.decompressions = times.decompressions;
       for (size_t index = 0; index < nodes.size(); ++index) {
         best.decodeNanos[index] =
             std::min(best.decodeNanos[index], times.decodeNanos[index]);
@@ -397,9 +573,11 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
     }
     dwio::common::RuntimeStats stats;
     rowReader->updateRuntimeStats(stats);
-    ReadTimes times{readNanos, {}};
+    ReadTimes times{readNanos, {}, {}};
     for (const auto node : nodes) {
-      times.decodeNanos.push_back(decodeNanos(stats, node));
+      const auto& nodeStats = decodingStats(stats, node);
+      times.decodeNanos.push_back(nodeStats.decodeCPUTimeNanos.sum());
+      times.decompressions.push_back(nodeStats.decompressCPUTimeNanos.count());
     }
     return times;
   }
@@ -414,11 +592,20 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
 } // namespace facebook::nimble
 
 int main(int argc, char** argv) {
+  facebook::nimble::parseCells(argc, argv);
   folly::Init init{&argc, &argv};
   facebook::velox::memory::initializeMemoryManager(
       facebook::velox::memory::MemoryManager::Options{});
   facebook::nimble::SparseReadChunkSkipBenchmark benchmark;
-  benchmark.runLongStrings();
-  benchmark.runDictionaries();
+  const auto partSelected = [](std::string_view part) {
+    return facebook::nimble::cells().parts.empty() ||
+        facebook::nimble::cells().parts.find(part) != std::string::npos;
+  };
+  if (partSelected("strings")) {
+    benchmark.runLongStrings();
+  }
+  if (partSelected("dictionaries")) {
+    benchmark.runDictionaries();
+  }
   return 0;
 }
