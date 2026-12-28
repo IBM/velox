@@ -78,7 +78,8 @@ NimbleData::NimbleData(
     bool lazyColumnIo,
     velox::dwio::common::DecodingStats* decodingStats,
     bool dictionaryAwareReads,
-    bool scanFastPath)
+    bool scanFastPath,
+    bool deferredDecoding)
     : nimbleType_(nimbleType),
       nullsDescriptor_(nullsDescriptor(*nimbleType)),
       streams_(&streams),
@@ -89,6 +90,7 @@ NimbleData::NimbleData(
       decodingStats_(decodingStats),
       dictionaryAwareReads_(dictionaryAwareReads),
       scanFastPath_(scanFastPath),
+      deferredDecoding_(deferredDecoding),
       inMapDecoder_(inMapDecoder) {
   nullsDecoder_ = makeNullsDecoder();
 
@@ -217,19 +219,32 @@ const uint64_t* NimbleData::readSkippedNulls(velox::vector_size_t numValues) {
   return skippedNulls_ != nullptr ? skippedNulls_->as<uint64_t>() : nullptr;
 }
 
-ChunkedDecoder NimbleData::makeScalarDecoder() {
-  const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
-  auto input = streams_->enqueue(streamId, lazyColumnIo_);
+ChunkedDecoder NimbleData::makeStreamDecoder(
+    std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
+    uint32_t streamId,
+    bool decodeValuesWithNulls) const {
   return ChunkedDecoder(
       std::move(input),
       streams_->streamIndex(streamId),
-      /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(streamId),
-      dictionaryAwareReads_,
-      scanFastPath_);
+      ChunkedDecoder::Options{
+          .decodingStats = decodingStats_,
+          .dictionaryAlphabetLoader =
+              streams_->dictionaryAlphabetLoader(streamId),
+          .decodeValuesWithNulls = decodeValuesWithNulls,
+          .dictionaryAwareReads = dictionaryAwareReads_,
+          .scanFastPath = scanFastPath_,
+          .deferredDecoding = deferredDecoding_,
+      });
+}
+
+ChunkedDecoder NimbleData::makeScalarDecoder() {
+  const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
+  return makeStreamDecoder(
+      streams_->enqueue(streamId, lazyColumnIo_),
+      streamId,
+      /*decodeValuesWithNulls=*/false);
 }
 
 void NimbleData::rebindNullsDecoder() {
@@ -288,34 +303,20 @@ ChunkedDecoder NimbleData::makeMicrosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().microsDescriptor().offset();
-  auto input = streams_->enqueue(streamId, lazyColumnIo_);
-  return ChunkedDecoder(
-      std::move(input),
-      streams_->streamIndex(streamId),
-      /*decodeValuesWithNulls=*/false,
-      encodingFactory_,
-      pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(streamId),
-      dictionaryAwareReads_,
-      scanFastPath_);
+  return makeStreamDecoder(
+      streams_->enqueue(streamId, lazyColumnIo_),
+      streamId,
+      /*decodeValuesWithNulls=*/false);
 }
 
 ChunkedDecoder NimbleData::makeNanosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().nanosDescriptor().offset();
-  auto input = streams_->enqueue(streamId, lazyColumnIo_);
-  return ChunkedDecoder(
-      std::move(input),
-      streams_->streamIndex(streamId),
-      /*decodeValuesWithNulls=*/false,
-      encodingFactory_,
-      pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(streamId),
-      dictionaryAwareReads_,
-      scanFastPath_);
+  return makeStreamDecoder(
+      streams_->enqueue(streamId, lazyColumnIo_),
+      streamId,
+      /*decodeValuesWithNulls=*/false);
 }
 
 std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
@@ -359,16 +360,11 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeDecoder(
   if (!input) {
     return nullptr;
   }
-  return std::make_unique<ChunkedDecoder>(
-      std::move(input),
-      streams_->streamIndex(descriptor.offset()),
-      decodeValuesWithNulls,
-      encodingFactory_,
-      pool_,
-      decodingStats_,
-      streams_->dictionaryAlphabetLoader(descriptor.offset()),
-      dictionaryAwareReads_,
-      scanFastPath_);
+
+  // Moves the decoder before it loads a chunk, so that no encoding holds a
+  // pointer to the moved-from decoder.
+  return std::make_unique<ChunkedDecoder>(makeStreamDecoder(
+      std::move(input), descriptor.offset(), decodeValuesWithNulls));
 }
 
 std::unique_ptr<velox::dwio::common::FormatData> NimbleParams::toFormatData(
@@ -390,7 +386,8 @@ std::unique_ptr<velox::dwio::common::FormatData> NimbleParams::toFormatData(
       lazyColumnIo_,
       decodingStats,
       dictionaryAwareReads_,
-      scanFastPath_);
+      scanFastPath_,
+      deferredDecoding_);
 }
 
 } // namespace facebook::nimble

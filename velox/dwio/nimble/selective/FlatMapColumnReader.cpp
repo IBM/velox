@@ -85,7 +85,6 @@ void bindInMapDecoder(
   node.inMap = std::make_unique<ChunkedDecoder>(
       std::move(inMapInput),
       /*streamIndex=*/nullptr,
-      /*decodeValuesWithNulls=*/false,
       &params.encodingFactory(),
       &params.pool());
 }

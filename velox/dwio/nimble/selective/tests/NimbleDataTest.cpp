@@ -459,7 +459,6 @@ TEST_F(NimbleDataTest, setInMapDecoder) {
   ChunkedDecoder inMapDecoder(
       streams.enqueue(inMapStream, /*lazyColumnIo=*/false),
       /*streamIndex=*/nullptr,
-      /*decodeValuesWithNulls=*/false,
       &encodingFactory,
       pool());
   NimbleData nimbleData(

@@ -84,7 +84,6 @@ class FlatMapKeyNodeTest : public ::testing::Test,
         std::make_unique<DestroyTrackingInputStream>(
             inMapData_, inMapDestroyed),
         /*streamIndex=*/nullptr,
-        /*decodeValuesWithNulls=*/false,
         &encodingFactory_,
         pool());
     const auto column = readerBase_->fileSchema()->getChildIdx(name);

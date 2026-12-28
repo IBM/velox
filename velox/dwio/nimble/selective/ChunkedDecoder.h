@@ -55,28 +55,69 @@ class ChunkedDecoderTestHelper;
 
 class ChunkedDecoder {
  public:
+  /// How a decoder decodes its stream.
+  struct Options {
+    /// Per-column decoding statistics, owned by SplitStats and valid for the
+    /// lifetime of the decoder. Null if the caller collects none.
+    velox::dwio::common::DecodingStats* decodingStats{nullptr};
+
+    /// Loads the shared dictionary alphabet of the stream when the first chunk
+    /// that uses it is decoded. Null if the stream has none. rebindStream()
+    /// takes the loader of the next stream.
+    DictionaryAlphabetLoader dictionaryAlphabetLoader{nullptr};
+
+    /// When true, decode nullable values (for array/map length streams that
+    /// encode nulls alongside values). When false, decode values without nulls
+    /// (standard case for scalar types).
+    bool decodeValuesWithNulls{false};
+
+    /// When true, dictionary encodings read with a fused dictionary visitor
+    /// instead of the two-pass dictionary indices hook.
+    bool dictionaryAwareReads{false};
+
+    /// When true, encodings read through the scan fast path instead of the
+    /// per-row slow path.
+    bool scanFastPath{false};
+
+    /// When true, makes the encoding of a chunk when something first reads it
+    /// rather than when the chunk loads, so that chunks that reads only skip
+    /// are never decoded.
+    bool deferredDecoding{false};
+  };
+
+  /// Makes a decoder of 'input' with the default options.
   ChunkedDecoder(
       std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
       std::shared_ptr<index::StreamIndex> streamIndex,
-      bool decodeValuesWithNulls,
+      const EncodingFactory* encodingFactory,
+      velox::memory::MemoryPool* pool)
+      : ChunkedDecoder(
+            std::move(input),
+            std::move(streamIndex),
+            encodingFactory,
+            pool,
+            Options{}) {}
+
+  /// Makes a decoder of 'input' with 'options'.
+  ChunkedDecoder(
+      std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
+      std::shared_ptr<index::StreamIndex> streamIndex,
       const EncodingFactory* encodingFactory,
       velox::memory::MemoryPool* pool,
-      velox::dwio::common::DecodingStats* decodingStats = nullptr,
-      DictionaryAlphabetLoader dictionaryAlphabetLoader = nullptr,
-      bool dictionaryAwareReads = false,
-      bool scanFastPath = false)
+      Options options)
       : pool_{pool},
-        decodeValuesWithNulls_{decodeValuesWithNulls},
+        decodeValuesWithNulls_{options.decodeValuesWithNulls},
         encodingFactory_(encodingFactory),
-        dictionaryAwareReads_{dictionaryAwareReads},
-        scanFastPath_{scanFastPath},
-        decodingStats_{decodingStats},
+        dictionaryAwareReads_{options.dictionaryAwareReads},
+        scanFastPath_{options.scanFastPath},
+        deferredDecoding_{options.deferredDecoding},
+        decodingStats_{options.decodingStats},
         input_{std::move(input)},
         streamIndex_{std::move(streamIndex)},
         streamRowCount_{
             streamIndex_ ? std::optional<uint32_t>(streamIndex_->rowCount())
                          : std::nullopt},
-        dictionaryAlphabetLoader_{std::move(dictionaryAlphabetLoader)} {
+        dictionaryAlphabetLoader_{std::move(options.dictionaryAlphabetLoader)} {
     NIMBLE_CHECK_NOT_NULL(input_);
     NIMBLE_CHECK_NOT_NULL(encodingFactory_);
   }
@@ -267,7 +308,7 @@ class ChunkedDecoder {
             scatterBitmap.size(),
             numValues + 1);
         velox::bits::Bitmap localBitmap{scatterBitmap.bits(), endOffset};
-        auto nonNullCount = encoding_->materializeNullable(
+        auto nonNullCount = ensureEncoding()->materializeNullable(
             numValues, data, [&]() { return nulls; }, &localBitmap, offset);
         if (nulls && nonNullCount == endOffset - offset) {
           velox::bits::fillBits(
@@ -284,7 +325,7 @@ class ChunkedDecoder {
         }
 
         const auto numValues = std::min(totalNumValues - i, remainingValues_);
-        const auto nonNullCount = encoding_->materializeNullable(
+        const auto nonNullCount = ensureEncoding()->materializeNullable(
             numValues, data, [&]() { return nulls; }, nullptr, i);
         if (nulls && nonNullCount == numValues) {
           velox::bits::fillBits(nulls, i, i + numValues, velox::bits::kNotNull);
@@ -318,7 +359,7 @@ class ChunkedDecoder {
   // will actually be read.
   void ensureLoaded(
       const ChunkBoundaryCallback& onChunkBoundary = kNoopAtChunkBoundary) {
-    if (encoding_ != nullptr && remainingValues_ != 0) {
+    if (hasChunk() && remainingValues_ != 0) {
       return;
     }
 
@@ -328,8 +369,10 @@ class ChunkedDecoder {
   }
 
   /// Returns the current encoding, or nullptr if no chunk has been loaded yet.
+  /// With deferred decoding, makes the encoding of the open chunk first.
   const Encoding* currentEncoding() const {
-    return encoding_.get();
+    return hasChunk() ? const_cast<ChunkedDecoder*>(this)->ensureEncoding()
+                      : nullptr;
   }
 
   /// Returns true if the current chunk's encoding supports dictionary index
@@ -361,7 +404,8 @@ class ChunkedDecoder {
   bool readDictionaryIndices(
       DictionaryVisitor& visitor,
       const ChunkBoundaryCallback& onChunkBoundary) {
-    NIMBLE_CHECK_NOT_NULL(encoding_);
+    NIMBLE_CHECK(
+        hasChunk(), "Call ensureLoaded() before readDictionaryIndices()");
 
     const velox::RowSet rows(visitor.rows(), visitor.numRows());
     NIMBLE_DCHECK(std::is_sorted(rows.begin(), rows.end()));
@@ -552,7 +596,7 @@ class ChunkedDecoder {
       if (visitor.rowIndex() < endRowIndex) {
         visitor.setRows(velox::RowSet(visitor.rows(), endRowIndex));
         if (numNonNulls > 0) {
-          callReadIndicesWithVisitor<T>(*encoding_, visitor, params);
+          callReadIndicesWithVisitor<T>(*ensureEncoding(), visitor, params);
         } else if (!visitor.allowNulls()) {
           visitor.setRowIndex(endRowIndex);
         } else {
@@ -825,7 +869,8 @@ class ChunkedDecoder {
       if (visitor.rowIndex() < endRowIndex) {
         visitor.setRows(velox::RowSet(visitor.rows(), endRowIndex));
         if (numNonNulls > 0) {
-          EncodingTrait::callReadWithVisitor(*encoding_, visitor, params);
+          EncodingTrait::callReadWithVisitor(
+              *ensureEncoding(), visitor, params);
           // Some encodings (e.g., Constant via readWithVisitorSlow) do not
           // update numValues when DropValues (filter-only) is used. Sync
           // numValues with numRows(), the recorded output rows, so that
@@ -974,6 +1019,27 @@ class ChunkedDecoder {
         dictionaryAlphabetLoader_ != nullptr;
   }
 
+  // Returns true if a chunk is open, whether or not its encoding is made yet.
+  bool hasChunk() const {
+    return encoding_ != nullptr || chunkDeferred_;
+  }
+
+  // Returns the encoding of the open chunk. With deferred decoding, makes it
+  // on first use and skips it to the rows that reads and skips consumed.
+  Encoding* ensureEncoding() {
+    if (encoding_ == nullptr) [[unlikely]] {
+      makeDeferredEncoding();
+    }
+    return encoding_.get();
+  }
+
+  // Makes 'encoding_' of the deferred open chunk and skips it to the rows that
+  // reads and skips consumed.
+  void makeDeferredEncoding();
+
+  // Makes the encoding of chunk 'data'.
+  std::unique_ptr<Encoding> createEncoding(std::string_view data);
+
   velox::memory::MemoryPool* const pool_;
   // When true, decode nullable values (for array/map length streams that
   // encode nulls alongside values). When false, decode values without nulls
@@ -982,6 +1048,10 @@ class ChunkedDecoder {
   const EncodingFactory* const encodingFactory_;
   const bool dictionaryAwareReads_{false};
   const bool scanFastPath_{false};
+
+  // When true, makes the encoding of a chunk on its first read rather than
+  // when the chunk loads.
+  const bool deferredDecoding_{false};
 
   // Per-column decoding statistics. Owned by SplitStats; valid for
   // the lifetime of this decoder.
@@ -1010,6 +1080,24 @@ class ChunkedDecoder {
   std::vector<velox::BufferPtr> currentStringBuffers_;
 
   std::unique_ptr<Encoding> encoding_;
+
+  // --- Deferred chunk (deferred decoding only) ---
+  // loadNextChunk() sets chunkData_, chunkRowCount_ and chunkDeferred_
+  // together when it defers a chunk. dropChunk() clears all three, and every
+  // chunk load, skipWithIndex(), rebindStream() and unbindStream() call it
+  // first. So chunkDeferred_ is true only while that chunk is open, and its
+  // data is alive until the next chunk loads.
+
+  // Data of the open chunk, which 'encoding_' decodes once made.
+  std::string_view chunkData_;
+
+  // Rows of the open chunk.
+  int64_t chunkRowCount_{0};
+
+  // True while the open chunk has no encoding yet. makeDeferredEncoding()
+  // clears it when it makes 'encoding_'.
+  bool chunkDeferred_{false};
+
   int64_t remainingValues_{0};
   mutable std::optional<size_t> rowCountEstimate_{std::nullopt};
   mutable std::optional<size_t> stringDataSizeEstimate_{std::nullopt};
