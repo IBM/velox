@@ -40,6 +40,227 @@
 
 namespace facebook::nimble {
 
+namespace detail {
+
+// Decodes the symbols of a Huffman stream with a lookup table, for
+// HuffmanEncoding and HuffmanEncodingView. A symbol is the index of its value
+// in the alphabet of the stream. Does not own the table and the stream.
+class HuffmanDecoder {
+ public:
+  // The longest code, so the most bits that index a decode table.
+  static constexpr uint8_t kMaxCodeBits{12};
+
+  // The entry of a lookahead, the next tableLog bits of the stream, which index
+  // the decode table. Bits 0 to 3 hold the length of the code that the
+  // lookahead starts with, or 0 if it starts no code, and the bits from 12 its
+  // symbol. A view can add what a skip needs to pass every whole symbol in the
+  // lookahead at once: their total length in bits 4 to 7 and their number in
+  // bits 8 to 11. The length sits in the low bits, so a decode step masks it
+  // without a shift.
+  using Entry = uint32_t;
+  static constexpr uint32_t kLengthMask{0xf};
+  static constexpr uint32_t kWholeSymbolBitsShift{4};
+  static constexpr uint32_t kNumWholeSymbolsShift{8};
+  static constexpr uint32_t kSymbolShift{12};
+  static_assert(kMaxCodeBits <= kLengthMask);
+
+  static uint32_t symbolOf(Entry entry) {
+    return entry >> kSymbolShift;
+  }
+
+  static uint32_t lengthOf(Entry entry) {
+    return entry & kLengthMask;
+  }
+
+  static uint32_t numWholeSymbolsOf(Entry entry) {
+    return (entry >> kNumWholeSymbolsShift) & kLengthMask;
+  }
+
+  static uint32_t wholeSymbolBitsOf(Entry entry) {
+    return (entry >> kWholeSymbolBitsShift) & kLengthMask;
+  }
+
+  // Fills 'table' with the entries of the canonical code whose symbols have the
+  // given code lengths, at most 'tableLog'. Leaves bits 4 to 11 of each at 0.
+  static void buildTable(
+      const uint8_t* lengths,
+      uint32_t symbolCount,
+      uint8_t tableLog,
+      Vector<Entry>& table) {
+    NIMBLE_CHECK_LE(tableLog, kMaxCodeBits);
+    table.resize(1u << tableLog);
+    std::fill(table.begin(), table.end(), Entry{0});
+
+    // Number of symbols assigned to each code length, indexed by bit length.
+    std::array<uint16_t, kMaxCodeBits + 1> counts{};
+    for (uint32_t symbol = 0; symbol < symbolCount; ++symbol) {
+      NIMBLE_CHECK_GT(lengths[symbol], 0);
+      NIMBLE_CHECK_LE(lengths[symbol], tableLog);
+      ++counts[lengths[symbol]];
+    }
+    std::array<uint16_t, kMaxCodeBits + 1> nextCode{};
+    uint16_t code = 0;
+    for (uint8_t bits = 1; bits <= tableLog; ++bits) {
+      code = static_cast<uint16_t>((code + counts[bits - 1]) << 1);
+      nextCode[bits] = code;
+    }
+    for (uint32_t symbol = 0; symbol < symbolCount; ++symbol) {
+      const uint8_t bits = lengths[symbol];
+      const uint16_t reversed = reverseBits(nextCode[bits]++, bits);
+      const Entry entry = (symbol << kSymbolShift) | bits;
+      for (uint32_t slot = reversed; slot < table.size(); slot += 1u << bits) {
+        table[slot] = entry;
+      }
+    }
+  }
+
+  // Converts canonical MSB-first codes to Nimble's LSB-first bitstream order.
+  static uint16_t reverseBits(uint16_t value, uint8_t bits) {
+    uint16_t reversed = 0;
+    for (uint8_t i = 0; i < bits; ++i) {
+      reversed = static_cast<uint16_t>((reversed << 1) | (value & 1));
+      value >>= 1;
+    }
+    return reversed;
+  }
+
+  HuffmanDecoder() = default;
+
+  // Decodes 'stream', which holds 'streamBytes' bytes with the decoder padding,
+  // with 'table', which holds 2^tableLog entries.
+  HuffmanDecoder(
+      const Entry* table,
+      uint8_t tableLog,
+      const uint8_t* stream,
+      uint32_t streamBytes)
+      : table_{table},
+        tableLog_{tableLog},
+        mask_{(1u << tableLog) - 1},
+        stream_{stream},
+        streamBytes_{streamBytes} {
+    // The stream ends with 4 bytes of decoder padding.
+    NIMBLE_CHECK_FILE_GE(
+        streamBytes, sizeof(uint32_t), "Huffman stream is missing its padding");
+    maxBitOffset_ = static_cast<uint64_t>(streamBytes - sizeof(uint32_t)) * 8;
+  }
+
+  // Decodes up to 'count' symbols from 'bitOffset' and passes each to
+  // 'consume', which returns false to stop after it. Returns the bit offset
+  // past the last symbol that it decodes.
+  template <typename Consume>
+  uint32_t decode(uint32_t bitOffset, uint32_t count, Consume&& consume) const {
+    if (count == 0) {
+      return bitOffset;
+    }
+    return forEachLookahead(
+        bitOffset,
+        [](Entry entry) { return lengthOf(entry); },
+        [&](Entry entry) { return consume(symbolOf(entry)) && --count > 0; });
+  }
+
+  // Returns the bit offset past 'count' symbols from 'bitOffset'. With
+  // kMultiSymbolSkips, which needs bits 4 to 11 of the entries, passes every
+  // whole symbol of a lookahead at once while they are no more than the symbols
+  // left.
+  template <bool kMultiSymbolSkips>
+  uint32_t skip(uint32_t bitOffset, uint32_t count) const {
+    if constexpr (!kMultiSymbolSkips) {
+      return decode(bitOffset, count, [](uint32_t) { return true; });
+    } else {
+      if (count == 0) {
+        return bitOffset;
+      }
+      return forEachLookahead(
+          bitOffset,
+          [&](Entry entry) {
+            return numWholeSymbolsOf(entry) <= count ? wholeSymbolBitsOf(entry)
+                                                     : lengthOf(entry);
+          },
+          [&](Entry entry) {
+            count -= numWholeSymbolsOf(entry) <= count
+                ? numWholeSymbolsOf(entry)
+                : 1;
+            return count > 0;
+          });
+    }
+  }
+
+ private:
+  // Visits the entries of the lookaheads from 'bitOffset' on. 'numBitsOf'
+  // returns the bits to move past an entry, 0 for a lookahead that starts no
+  // code. 'consume' then takes the entry and returns whether to go on with the
+  // next one. Returns the bit offset past the last one. Loads 8 stream bytes at
+  // a time, and checks the stream bounds once per load and the codes and the
+  // end of the data once per call.
+  template <typename NumBitsOf, typename Consume>
+  uint32_t forEachLookahead(
+      uint32_t bitOffset,
+      NumBitsOf&& numBitsOf,
+      Consume&& consume) const {
+    // Local copies, which the writes of 'consume' cannot alias.
+    const Entry* const table = table_;
+    const uint32_t tableLog = tableLog_;
+    const uint32_t mask = mask_;
+    bool hasInvalidCode{false};
+    bool more{true};
+    do {
+      uint64_t window;
+      uint32_t availableBits = load(bitOffset, window);
+      // Every lookahead lies in the loaded bits.
+      do {
+        const auto entry = table[window & mask];
+        const uint32_t numBits = numBitsOf(entry);
+        hasInvalidCode |= numBits == 0;
+        window >>= numBits;
+        availableBits -= numBits;
+        bitOffset += numBits;
+        more = consume(entry);
+      } while (more && availableBits >= tableLog);
+    } while (more);
+    NIMBLE_CHECK_FILE(!hasInvalidCode, "Invalid Huffman code");
+    // A valid stream ends its last symbol before the decoder padding.
+    NIMBLE_CHECK_FILE_LE(
+        bitOffset,
+        maxBitOffset_,
+        "Huffman symbol starts past the end of the stream");
+    return bitOffset;
+  }
+
+  // Loads the stream bits from 'bitOffset' into the low bits of 'window' and
+  // returns their number, at least 25, so at least kMaxCodeBits. Loads 8 bytes
+  // where the stream holds them and the bytes up to its end otherwise. The 4
+  // bytes of decoder padding at the end of the stream keep the load of any
+  // symbol of a valid stream in bounds.
+  uint32_t load(uint32_t bitOffset, uint64_t& window) const {
+    const uint32_t byteOffset = bitOffset >> 3;
+    if (byteOffset + sizeof(uint64_t) <= streamBytes_) [[likely]] {
+      std::memcpy(&window, stream_ + byteOffset, sizeof(window));
+      window >>= bitOffset & 7;
+      return 64 - (bitOffset & 7);
+    }
+    NIMBLE_CHECK_FILE_LE(
+        byteOffset + sizeof(uint32_t),
+        streamBytes_,
+        "Huffman symbol starts past the end of the stream");
+    const uint32_t numBytes = streamBytes_ - byteOffset;
+    window = 0;
+    std::memcpy(&window, stream_ + byteOffset, numBytes);
+    window >>= bitOffset & 7;
+    return numBytes * 8 - (bitOffset & 7);
+  }
+
+  const Entry* table_{nullptr};
+  uint8_t tableLog_{0};
+  // Selects the tableLog_ low bits of a window, the index in the table.
+  uint32_t mask_{0};
+  const uint8_t* stream_{nullptr};
+  uint32_t streamBytes_{0};
+  // Bit offset of the decoder padding, past every symbol of a valid stream.
+  uint64_t maxBitOffset_{0};
+};
+
+} // namespace detail
+
 /// Canonical Huffman encoding for integral values. The bitstream preserves row
 /// order and stores a bit offset every 256 rows for bounded random access.
 ///
@@ -74,7 +295,7 @@ class HuffmanEncoding final
   // 12-bit table and supports up to 4,096 integral symbols, length-limiting the
   // tree to kMaxCodeBits so a skewed distribution never requires a deeper tree.
   static constexpr uint32_t kMaxSymbols{4096};
-  static constexpr uint8_t kMaxCodeBits{12};
+  static constexpr uint8_t kMaxCodeBits{detail::HuffmanDecoder::kMaxCodeBits};
 
   // Working maximum tree depth for the encoder. Leaves deeper than this are
   // capped so per-symbol lengths always fit uint8_t; overflow beyond
@@ -164,23 +385,6 @@ class HuffmanEncoding final
     }
   };
 
-  // Maps tableLog_ lookahead bits to an alphabet index and the number of bits
-  // consumed for that symbol.
-  struct DecodeEntry {
-    uint16_t symbol;
-    uint8_t bits;
-  };
-
-  // Convert canonical MSB-first codes to Nimble's LSB-first bitstream order.
-  static uint16_t reverseBits(uint16_t value, uint8_t bits) {
-    uint16_t reversed = 0;
-    for (uint8_t i = 0; i < bits; ++i) {
-      reversed = static_cast<uint16_t>((reversed << 1) | (value & 1));
-      value >>= 1;
-    }
-    return reversed;
-  }
-
   // Derive leaf depths for canonical code construction. Depths are clamped at
   // kMaxTreeDepth so lengths stay within uint8_t even for degenerate trees; the
   // caller length-limits any leaf deeper than kMaxCodeBits into a valid code.
@@ -236,20 +440,19 @@ class HuffmanEncoding final
   // currentRow_'s checkpoint otherwise.
   void seekCursor();
 
-  // Returns the stream bits starting at 'bitOffset' in the low bits, at least
-  // kMaxCodeBits of them. The 4 bytes of decoder padding at the end of the
-  // stream keep the 4-byte load of any valid symbol in bounds.
-  uint32_t lookahead(uint32_t bitOffset) const;
-
   // Decodes the value at the cursor and moves the cursor past it.
   physicalType decodeNext();
 
+  // Decodes 'count' symbols from the cursor, passes the alphabet index of each
+  // to 'consume' and moves the cursor past them.
+  template <typename Consume>
+  void decodeSymbols(uint32_t count, Consume&& consume);
+
   Vector<physicalType> alphabet_;
-  Vector<DecodeEntry> decodeTable_;
+  Vector<detail::HuffmanDecoder::Entry> decodeTable_;
   Vector<uint32_t> checkpoints_;
-  const uint8_t* bitstream_{nullptr};
-  uint32_t bitstreamBytes_{0};
-  uint8_t tableLog_{0};
+  // Decodes the stream with decodeTable_.
+  detail::HuffmanDecoder decoder_;
   uint32_t currentRow_{0};
   // Row and stream bit offset of the next value the cursor decodes. Sequential
   // reads continue from it instead of restarting at a checkpoint for each row.
@@ -272,10 +475,10 @@ HuffmanEncoding<T>::HuffmanEncoding(
 
   const char* pos = data.data() + this->dataOffset();
   const uint32_t symbolCount = varint::readVarint32(&pos);
-  tableLog_ = static_cast<uint8_t>(encoding::readChar(pos));
+  const auto tableLog = static_cast<uint8_t>(encoding::readChar(pos));
   NIMBLE_CHECK_GE(symbolCount, 2);
   NIMBLE_CHECK_LE(symbolCount, kMaxSymbols);
-  NIMBLE_CHECK_LE(tableLog_, kMaxCodeBits);
+  NIMBLE_CHECK_LE(tableLog, kMaxCodeBits);
 
   alphabet_.resize(symbolCount);
   std::memcpy(alphabet_.data(), pos, symbolCount * sizeof(physicalType));
@@ -283,30 +486,8 @@ HuffmanEncoding<T>::HuffmanEncoding(
 
   const auto* lengths = reinterpret_cast<const uint8_t*>(pos);
   pos += symbolCount;
-  decodeTable_.resize(1u << tableLog_);
-  std::fill(decodeTable_.begin(), decodeTable_.end(), DecodeEntry{0, 0});
-
-  // Number of symbols assigned to each code length, indexed by bit length.
-  std::array<uint16_t, kMaxCodeBits + 1> counts{};
-  for (uint32_t i = 0; i < symbolCount; ++i) {
-    NIMBLE_CHECK_GT(lengths[i], 0);
-    NIMBLE_CHECK_LE(lengths[i], tableLog_);
-    ++counts[lengths[i]];
-  }
-  std::array<uint16_t, kMaxCodeBits + 1> nextCode{};
-  uint16_t code = 0;
-  for (uint8_t bits = 1; bits <= tableLog_; ++bits) {
-    code = static_cast<uint16_t>((code + counts[bits - 1]) << 1);
-    nextCode[bits] = code;
-  }
-  for (uint32_t symbol = 0; symbol < symbolCount; ++symbol) {
-    const uint8_t bits = lengths[symbol];
-    const uint16_t reversed = reverseBits(nextCode[bits]++, bits);
-    for (uint32_t slot = reversed; slot < decodeTable_.size();
-         slot += 1u << bits) {
-      decodeTable_[slot] = DecodeEntry{static_cast<uint16_t>(symbol), bits};
-    }
-  }
+  detail::HuffmanDecoder::buildTable(
+      lengths, symbolCount, tableLog, decodeTable_);
 
   const uint32_t checkpointCount = varint::readVarint32(&pos);
   NIMBLE_CHECK_EQ(
@@ -318,8 +499,12 @@ HuffmanEncoding<T>::HuffmanEncoding(
     bitOffset += varint::readVarint32(&pos);
     checkpoints_[i] = bitOffset;
   }
-  bitstreamBytes_ = varint::readVarint32(&pos);
-  bitstream_ = reinterpret_cast<const uint8_t*>(pos);
+  const uint32_t bitstreamBytes = varint::readVarint32(&pos);
+  decoder_ = detail::HuffmanDecoder{
+      decodeTable_.data(),
+      tableLog,
+      reinterpret_cast<const uint8_t*>(pos),
+      bitstreamBytes};
 }
 
 template <typename T>
@@ -332,35 +517,25 @@ void HuffmanEncoding<T>::seekCursor() {
     cursorRow_ = checkpointRow;
     cursorBitOffset_ = checkpoints_[currentRow_ / kCheckpointStride];
   }
-  const uint32_t mask = (1u << tableLog_) - 1;
-  while (cursorRow_ < currentRow_) {
-    const auto entry = decodeTable_[lookahead(cursorBitOffset_) & mask];
-    NIMBLE_CHECK_GT(entry.bits, 0);
-    cursorBitOffset_ += entry.bits;
-    ++cursorRow_;
-  }
+  decodeSymbols(currentRow_ - cursorRow_, [](uint32_t) {});
 }
 
 template <typename T>
-uint32_t HuffmanEncoding<T>::lookahead(uint32_t bitOffset) const {
-  const uint32_t byteOffset = bitOffset >> 3;
-  NIMBLE_CHECK_FILE_LE(
-      byteOffset + sizeof(uint32_t),
-      bitstreamBytes_,
-      "Huffman symbol starts past the end of the stream");
-  uint32_t bits;
-  std::memcpy(&bits, bitstream_ + byteOffset, sizeof(bits));
-  return bits >> (bitOffset & 7);
+template <typename Consume>
+void HuffmanEncoding<T>::decodeSymbols(uint32_t count, Consume&& consume) {
+  cursorBitOffset_ =
+      decoder_.decode(cursorBitOffset_, count, [&](uint32_t symbol) {
+        consume(symbol);
+        return true;
+      });
+  cursorRow_ += count;
 }
 
 template <typename T>
 typename HuffmanEncoding<T>::physicalType HuffmanEncoding<T>::decodeNext() {
-  const auto entry =
-      decodeTable_[lookahead(cursorBitOffset_) & ((1u << tableLog_) - 1)];
-  NIMBLE_CHECK_GT(entry.bits, 0);
-  cursorBitOffset_ += entry.bits;
-  ++cursorRow_;
-  return alphabet_[entry.symbol];
+  physicalType value{};
+  decodeSymbols(1, [&](uint32_t symbol) { value = alphabet_[symbol]; });
+  return value;
 }
 
 template <typename T>
@@ -371,9 +546,9 @@ void HuffmanEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
   }
   seekCursor();
   auto* output = static_cast<physicalType*>(buffer);
-  for (uint32_t i = 0; i < rowCount; ++i) {
-    output[i] = decodeNext();
-  }
+  const physicalType* alphabet = alphabet_.data();
+  decodeSymbols(
+      rowCount, [&](uint32_t symbol) { *output++ = alphabet[symbol]; });
   currentRow_ += rowCount;
 }
 
@@ -524,7 +699,8 @@ std::string_view HuffmanEncoding<T>::encode(
   }
   Vector<uint16_t> codes{pool, alphabet.size()};
   for (size_t symbol = 0; symbol < alphabet.size(); ++symbol) {
-    codes[symbol] = reverseBits(nextCode[lengths[symbol]]++, lengths[symbol]);
+    codes[symbol] = detail::HuffmanDecoder::reverseBits(
+        nextCode[lengths[symbol]]++, lengths[symbol]);
   }
 
   Vector<uint32_t> checkpoints{pool};

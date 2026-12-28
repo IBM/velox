@@ -19,8 +19,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/memory/Memory.h"
@@ -314,6 +316,72 @@ TEST_F(HuffmanEncodingTest, encodesSingleSymbolAsConstant) {
   {
     SCOPED_TRACE("one symbol");
     expectConstant(300);
+  }
+}
+
+TEST_F(HuffmanEncodingTest, materializeRejectsSymbolsPastTheData) {
+  // 8 rows of one bit each fill one data byte. A row count of 40 decodes the
+  // rows past 7 from the decoder padding.
+  Vector<uint32_t> values{pool_.get()};
+  for (uint32_t row = 0; row < 8; ++row) {
+    values.push_back(row % 2);
+  }
+  std::string corrupt{encodeData(values)};
+  const uint32_t rowCount{40};
+  std::memcpy(corrupt.data() + 2, &rowCount, sizeof(rowCount));
+  {
+    auto encoding =
+        EncodingFactory().create(*pool_, corrupt, nullptr, Encoding::Options{});
+    Vector<uint32_t> result{pool_.get(), 8};
+    encoding->materialize(8, result.data());
+    EXPECT_TRUE(std::equal(result.begin(), result.end(), values.begin()));
+  }
+  {
+    auto encoding =
+        EncodingFactory().create(*pool_, corrupt, nullptr, Encoding::Options{});
+    Vector<uint32_t> result{pool_.get(), 40};
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(40, result.data()),
+        "Huffman symbol starts past the end of the stream");
+  }
+  {
+    auto encoding =
+        EncodingFactory().create(*pool_, corrupt, nullptr, Encoding::Options{});
+    encoding->skip(9);
+    uint32_t value{0};
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding->materialize(1, &value),
+        "Huffman symbol starts past the end of the stream");
+  }
+}
+
+TEST_F(HuffmanEncodingTest, readsRejectInvalidCodes) {
+  // Values 0, 0, 1, 2 take code lengths 1, 2, 2. Lengthening the first code to
+  // 2 bits leaves a 2-bit lookahead that starts no code, which the bits of row
+  // 3 then hold.
+  Vector<uint32_t> values{pool_.get()};
+  for (const uint32_t value : {0, 0, 1, 2}) {
+    values.push_back(value);
+  }
+  std::string corrupt{encodeData(values)};
+  const auto lengthsOffset =
+      EncodingPrefix::prefixSize(corrupt, /*useVarint=*/false) +
+      /*symbol count=*/1 + /*table log=*/1 + 3 * sizeof(uint32_t);
+  ASSERT_EQ(corrupt[lengthsOffset], 1);
+  corrupt[lengthsOffset] = 2;
+  {
+    HuffmanEncoding<uint32_t> encoding{*pool_, corrupt};
+    Vector<uint32_t> result{pool_.get(), 4};
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding.materialize(4, result.data()), "Invalid Huffman code");
+  }
+  {
+    HuffmanEncoding<uint32_t> encoding{*pool_, corrupt};
+    IntegralReadWithVisitor<uint32_t> visitor{{0, 1, 2, 3}};
+    ReadWithVisitorParams params;
+    params.numScanned = 0;
+    NIMBLE_ASSERT_FILE_THROW(
+        encoding.readWithVisitor(visitor, params), "Invalid Huffman code");
   }
 }
 

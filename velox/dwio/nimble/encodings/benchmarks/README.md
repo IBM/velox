@@ -94,6 +94,7 @@ Output columns:
 | `trivial_benchmark` | Trivial | All |
 | `fixed_bit_width_benchmark` | FixedBitWidth | Numeric |
 | `rle_benchmark` | RLE, and its view: create, reads and `lowerBound` | All |
+| `huffman_benchmark` | Huffman, and its view: create, reads and `lowerBound` | 8 to 64-bit integers |
 | `dictionary_benchmark` | Dictionary | All except bool |
 | `delta_benchmark` | Delta | Integer |
 | `constant_benchmark` | Constant | All |
