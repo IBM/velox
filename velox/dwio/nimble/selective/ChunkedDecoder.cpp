@@ -165,6 +165,7 @@ std::unique_ptr<Encoding> ChunkedDecoder::createEncoding(
   // Copy, not reference.
   auto options = encodingFactory_->options();
   options.decodingStats = decodingStats_;
+  options.deferredDecoding = deferredDecoding_;
   if (hasSharedDictionaryBinding()) {
     ensureSharedDictionaryAlphabet();
     NIMBLE_CHECK_NOT_NULL(dictionaryAlphabet_);
@@ -577,7 +578,7 @@ std::optional<size_t> ChunkedDecoder::estimateStringDataSize() const {
   return stringDataSizeEstimate_;
 }
 
-bool ChunkedDecoder::dictionaryConvertible() const {
+bool ChunkedDecoder::dictionaryConvertible() {
   NIMBLE_CHECK(
       hasChunk(), "Call ensureLoaded() before dictionaryConvertible()");
   return currentEncoding()->dictionaryEnabled();

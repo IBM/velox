@@ -830,7 +830,8 @@ void SelectiveNimbleIndexReader::initStripeColumnReader(uint32_t stripeIndex) {
         /*scanFastPath=*/options_.nimbleScanFastPath(),
         &flatMapKeyNodePool_,
         // produceOutput() copies every row right away, so fields read eagerly.
-        /*generateLazyChildren=*/false);
+        /*generateLazyChildren=*/false,
+        /*deferredDecoding=*/options_.nimbleDeferredDecoding());
 
     columnReader_ = buildColumnReader(
         fileOutputType_,

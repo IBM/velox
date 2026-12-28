@@ -369,17 +369,18 @@ class ChunkedDecoder {
   }
 
   /// Returns the current encoding, or nullptr if no chunk has been loaded yet.
-  /// With deferred decoding, makes the encoding of the open chunk first.
-  const Encoding* currentEncoding() const {
-    return hasChunk() ? const_cast<ChunkedDecoder*>(this)->ensureEncoding()
-                      : nullptr;
+  /// With deferred decoding, makes the encoding of the open chunk first, so
+  /// calling it decodes a chunk that reads might only skip.
+  const Encoding* currentEncoding() {
+    return hasChunk() ? ensureEncoding() : nullptr;
   }
 
   /// Returns true if the current chunk's encoding supports dictionary index
   /// reading. Delegates to Encoding::dictionaryEnabled() which handles Dict,
   /// Nullable→Dict, and MC→Dict via virtual dispatch.
-  /// Caller must call ensureLoaded() first.
-  bool dictionaryConvertible() const;
+  /// Caller must call ensureLoaded() first. With deferred decoding, makes the
+  /// encoding of the open chunk first, as currentEncoding() does.
+  bool dictionaryConvertible();
 
   int64_t remainingValues() const {
     return remainingValues_;

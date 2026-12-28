@@ -308,6 +308,11 @@ class Encoding {
     /// Per-column decoding statistics for timing decompression.
     velox::dwio::common::DecodingStats* decodingStats = nullptr;
 
+    /// When true, a decoded encoding may prepare parts that some reads do not
+    /// need when it first uses them instead of when it is made. Only readers
+    /// set this option.
+    bool deferredDecoding{false};
+
     /// Direct alphabet for SharedDictionary encodings when the read path has
     /// already resolved the dictionary bound to this value stream.
     std::shared_ptr<const SharedDictionaryAlphabet> sharedDictionaryAlphabet{

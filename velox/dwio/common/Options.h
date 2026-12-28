@@ -609,6 +609,19 @@ class RowReaderOptions {
     nimbleScanFastPath_ = value;
   }
 
+  /// Returns whether the Nimble selective reader decodes each chunk on its
+  /// first read instead of when it loads, so that reads that only skip a chunk
+  /// never decode it. Such reads do not check the chunk either: a corrupt
+  /// encoding fails only the reads that take rows from its chunk, and a wrong
+  /// row count in the prefix of a skipped chunk misplaces the rows after it.
+  bool nimbleDeferredDecoding() const {
+    return nimbleDeferredDecoding_;
+  }
+
+  void setNimbleDeferredDecoding(bool value) {
+    nimbleDeferredDecoding_ = value;
+  }
+
   /// Returns whether Nimble index lookups without filters decode their rows
   /// through encoding views, straight into the output, instead of through
   /// column readers.
@@ -731,6 +744,8 @@ class RowReaderOptions {
   bool nimbleDictionaryAwareReads_{false};
   // Routes Nimble encodings through the scan fast path.
   bool nimbleScanFastPath_{false};
+  // Decodes Nimble chunks on their first read rather than when they load.
+  bool nimbleDeferredDecoding_{false};
   // Decodes Nimble index lookups without filters through encoding views.
   bool nimbleIndexLookupEncodingView_{false};
   // Reuses decoded FSST strings within each encoding read call.

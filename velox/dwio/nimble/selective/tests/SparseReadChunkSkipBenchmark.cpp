@@ -37,33 +37,63 @@
 ///   buck2 run @//mode/opt \
 ///     fbcode//velox/dwio/nimble/selective/tests:sparse_read_chunk_skip_benchmark
 ///
-/// --parts, --kept_rows, --batch_rows, --chunk_stats, --value_type and
-/// --distinct run one cell or a few, for example to profile it or count its
-/// instructions; --decompressions prints the payload decompressions of each
-/// column.
+/// --parts, --kept_rows, --batch_rows, --chunk_stats, --deferred_decoding,
+/// --value_type and --distinct run one cell or a few, for example to profile
+/// it or count its instructions; --decompressions prints the payload
+/// decompressions of each column.
 ///
-/// Read wall time in ms (opt mode, 100K rows, ~100 chunks per column), no
-/// chunk stats -> chunk stats. Each cell takes the fastest of --num_runs (5)
-/// reads. With 400 kept rows every chunk holds one, so all chunks are decoded
-/// either way.
-///  kept rows  batch 1024   batch 10000  stripe
-///  4          118 -> 35    119 -> 36    120 -> 36
-///  40         129 -> 74    131 -> 73    130 -> 73
-///  400        129 -> 126   125 -> 126   125 -> 126
-///  all        128 -> 129   130 -> 130   130 -> 132
+/// Read wall time in ms (opt mode, 100K rows, ~100 chunks per column) with
+/// eager -> deferred decoding, and the payload decompressions of 's' per read
+/// in parentheses. Each value is the median of 5 runs per mode, alternating
+/// the modes on one pinned CPU, and each run takes the fastest of --num_runs
+/// (5) reads. Without chunk stats, deferred decoding decodes only the chunks
+/// that reads take rows from. With chunk stats, reads load only those chunks,
+/// so both modes decompress the same payloads. With 400 kept rows every chunk
+/// holds one, so all chunks are decoded either way.
+///  kept rows  batch   no chunk stats          chunk stats
+///  4          1024    270 (87) -> 78 (4)      79 (4) -> 78 (4)
+///  4          10000   267 (87) -> 81 (4)      79 (4) -> 80 (4)
+///  4          stripe  268 (87) -> 80 (4)      81 (4) -> 79 (4)
+///  40         1024    294 (98) -> 167 (40)    167 (40) -> 167 (40)
+///  40         10000   291 (98) -> 166 (40)    166 (40) -> 167 (40)
+///  40         stripe  295 (98) -> 165 (40)    165 (40) -> 165 (40)
+///  400        1024    298 (100) -> 297 (100)  301 (100) -> 297 (100)
+///  400        10000   297 (100) -> 296 (100)  297 (100) -> 295 (100)
+///  400        stripe  296 (100) -> 297 (100)  294 (100) -> 297 (100)
+///  all        1024    306 (100) -> 307 (100)  307 (100) -> 307 (100)
+///  all        10000   305 (100) -> 306 (100)  306 (100) -> 302 (100)
+///  all        stripe  304 (100) -> 303 (100)  304 (100) -> 304 (100)
 ///
-/// Dictionary-encoded 'v' (400K rows, ~100 chunks), read wall time in ms, no
-/// chunk stats -> chunk stats. Reading VARCHAR as a dictionary still loads
-/// every chunk between the kept rows of a batch.
-///  type     distinct  kept rows  batch 1024    batch 10000   stripe
-///  VARCHAR  64        4          6.1 -> 4.0    5.9 -> 3.8    6.0 -> 5.9
-///  VARCHAR  64        40         6.8 -> 5.4    6.8 -> 6.5    6.7 -> 6.7
-///  VARCHAR  1024      4          18.6 -> 5.8   18.2 -> 5.5   19.6 -> 19.6
-///  VARCHAR  1024      40         21.1 -> 12.3  21.4 -> 19.7  22.0 -> 22.0
-///  BIGINT   64        4          4.9 -> 4.3    4.6 -> 4.1    4.6 -> 4.0
-///  BIGINT   64        40         5.4 -> 5.0    5.2 -> 4.8    5.0 -> 4.6
-///  BIGINT   1024      4          5.4 -> 4.4    5.2 -> 4.2    5.1 -> 4.1
-///  BIGINT   1024      40         6.0 -> 5.3    5.8 -> 5.1    5.7 -> 4.9
+/// Dictionary-encoded 'v' (400K rows, ~100 chunks), the same measures with
+/// the payload decompressions of 'v'. A VARCHAR batch read as a dictionary
+/// merges the dictionary of every chunk it spans, so a whole-stripe batch
+/// decodes every chunk either way. These cells are small, and move by up to
+/// 10% between builds that run the same instructions.
+///  values       kept batch  no chunk stats           chunk stats
+///  VARCHAR/64   4    1024   13.6 (186) -> 8.7 (8)    9.1 (8) -> 8.8 (8)
+///  VARCHAR/64   4    10000  13.1 (186) -> 8.1 (8)    8.4 (8) -> 8.2 (8)
+///  VARCHAR/64   4    stripe 13.0 (186) -> 13.1 (186) 8.4 (10) -> 8.4 (10)
+///  VARCHAR/64   40   1024   15.5 (210) -> 11.7 (90)  12.1 (90) -> 12.2 (90)
+///  VARCHAR/64   40   10000  14.6 (210) -> 14.1 (186) 13.3 (160) -> 13.1 (160)
+///  VARCHAR/64   40   stripe 14.3 (210) -> 13.6 (210) 10.9 (82) -> 10.2 (82)
+///  VARCHAR/1024 4    1024   50 (186) -> 17.3 (8)     19.7 (8) -> 18.0 (8)
+///  VARCHAR/1024 4    10000  49 (186) -> 16.4 (8)     18.9 (8) -> 17.2 (8)
+///  VARCHAR/1024 4    stripe 51 (186) -> 49 (186)     19.1 (10) -> 17.0 (10)
+///  VARCHAR/1024 40   1024   56 (210) -> 34 (90)      36 (90) -> 33 (90)
+///  VARCHAR/1024 40   10000  57 (210) -> 51 (186)     48 (160) -> 46 (160)
+///  VARCHAR/1024 40   stripe 57 (210) -> 54 (210)     33 (82) -> 32 (82)
+///  BIGINT/64    4    1024   9.3 (88) -> 7.8 (4)      8.2 (4) -> 7.7 (4)
+///  BIGINT/64    4    10000  8.8 (88) -> 7.1 (4)      7.5 (4) -> 7.1 (4)
+///  BIGINT/64    4    stripe 8.6 (88) -> 7.1 (4)      7.5 (4) -> 7.1 (4)
+///  BIGINT/64    40   1024   10.2 (99) -> 9.0 (40)    9.4 (40) -> 9.1 (40)
+///  BIGINT/64    40   10000  9.6 (99) -> 8.2 (40)     8.8 (40) -> 8.3 (40)
+///  BIGINT/64    40   stripe 9.3 (99) -> 8.0 (40)     8.5 (40) -> 8.1 (40)
+///  BIGINT/1024  4    1024   11.1 (88) -> 8.5 (4)     8.9 (4) -> 8.2 (4)
+///  BIGINT/1024  4    10000  10.3 (88) -> 7.7 (4)     8.2 (4) -> 7.6 (4)
+///  BIGINT/1024  4    stripe 10.3 (88) -> 7.5 (4)     8.2 (4) -> 7.5 (4)
+///  BIGINT/1024  40   1024   12.0 (99) -> 10.0 (40)   10.6 (40) -> 10.1 (40)
+///  BIGINT/1024  40   10000  11.3 (99) -> 9.1 (40)    9.9 (40) -> 9.1 (40)
+///  BIGINT/1024  40   stripe 11.0 (99) -> 8.8 (40)    9.6 (40) -> 8.8 (40)
 
 #include <algorithm>
 #include <numeric>
@@ -104,6 +134,9 @@ struct Cells {
   // Files to read: "without" chunk stats, "with" them, or "both".
   std::string chunkStats{"both"};
 
+  // Reads with deferred decoding "off", "on", or "both".
+  std::string deferredDecoding{"both"};
+
   // Dictionaries part: runs only VARCHAR or BIGINT values. Empty runs both.
   std::string valueType;
 
@@ -122,9 +155,9 @@ Cells& cells() {
   return instance;
 }
 
-// Takes the --parts, --kept_rows, --batch_rows, --chunk_stats, --value_type,
-// --distinct, --num_runs and --decompressions arguments out of 'argv' into
-// cells().
+// Takes the --parts, --kept_rows, --batch_rows, --chunk_stats,
+// --deferred_decoding, --value_type, --distinct, --num_runs and
+// --decompressions arguments out of 'argv' into cells().
 void parseCells(int& argc, char** argv) {
   auto& result = cells();
   int kept{1};
@@ -143,6 +176,8 @@ void parseCells(int& argc, char** argv) {
       result.batchRows = std::stoi(std::string(value));
     } else if (name == "--chunk_stats") {
       result.chunkStats = value;
+    } else if (name == "--deferred_decoding") {
+      result.deferredDecoding = value;
     } else if (name == "--value_type") {
       result.valueType = value;
     } else if (name == "--distinct") {
@@ -175,6 +210,11 @@ void parseCells(int& argc, char** argv) {
           result.chunkStats == "both",
       "--chunk_stats must be with, without or both: {}",
       result.chunkStats);
+  NIMBLE_USER_CHECK(
+      result.deferredDecoding == "off" || result.deferredDecoding == "on" ||
+          result.deferredDecoding == "both",
+      "--deferred_decoding must be off, on or both: {}",
+      result.deferredDecoding);
   NIMBLE_USER_CHECK(
       result.valueType.empty() || result.valueType == "VARCHAR" ||
           result.valueType == "BIGINT",
@@ -211,12 +251,21 @@ bool chunkStatsSelected(bool chunkStats) {
       cells().chunkStats == (chunkStats ? "with" : "without");
 }
 
+// Returns true if cells().deferredDecoding selects reads with deferred
+// decoding on or off, as 'deferredDecoding' says.
+bool deferredDecodingSelected(bool deferredDecoding) {
+  return cells().deferredDecoding == "both" ||
+      cells().deferredDecoding == (deferredDecoding ? "on" : "off");
+}
+
 // Settings of one read.
 struct ReadOptions {
   // Rows per next() call; a call never reads past the end of a stripe.
   int batchSize;
   // Reads string dictionaries as dictionaries.
   bool dictionaryReads;
+  // Decodes each chunk on its first read instead of when it loads.
+  bool deferredDecoding{false};
 };
 
 const dwio::common::DecodingStats& decodingStats(
@@ -276,7 +325,8 @@ std::string batchName(int batchSize, vector_size_t numRows) {
 }
 
 // Writes the files of each part and prints the fastest read times of each
-// query on the file without and the file with chunk stats.
+// query on the file without and the file with chunk stats, each with deferred
+// decoding off and on.
 class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
  public:
   SparseReadChunkSkipBenchmark() {
@@ -290,11 +340,13 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
   // Reads long strings.
   void runLongStrings() {
     fmt::print(
-        "{:<11}{:<8}{:>30}{:>30}\n",
+        "{:<11}{:<8}{:>34}{:>34}{:>34}{:>34}\n",
         "keptRows",
         "batch",
         "no chunk stats: read / s / a",
-        "chunk stats: read / s / a");
+        "deferred",
+        "chunk stats: read / s / a",
+        "deferred");
     const auto rowType =
         ROW({{"key", BIGINT()}, {"s", VARCHAR()}, {"a", ARRAY(VARCHAR())}});
     // Node ids of 's' and of the elements of 'a'. The root is node 0.
@@ -314,26 +366,19 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
         }
         const ReadOptions options{batchSize, /*dictionaryReads=*/false};
         fmt::print(
-            "{:<11}{:<8}{:>30}{:>30}\n",
+            "{:<11}{:<8}{}\n",
             numKept == kNumRows ? std::string("all")
                                 : fmt::format("{}", numKept),
             batchName(batchSize, kNumRows),
-            readCell(
+            readCells(
                 withoutChunkStats,
-                /*chunkStats=*/false,
-                rowType,
-                nodes,
-                keys_,
-                numKept,
-                options),
-            readCell(
                 withChunkStats,
-                /*chunkStats=*/true,
                 rowType,
                 nodes,
                 keys_,
                 numKept,
-                options));
+                options,
+                /*width=*/34));
       }
     }
   }
@@ -341,13 +386,15 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
   // Reads a dictionary-encoded VARCHAR and BIGINT column.
   void runDictionaries() {
     fmt::print(
-        "\n{:<9}{:<10}{:<10}{:<8}{:>22}{:>22}\n",
+        "\n{:<9}{:<10}{:<10}{:<8}{:>26}{:>26}{:>26}{:>26}\n",
         "type",
         "distinct",
         "keptRows",
         "batch",
         "no chunk stats: read / v",
-        "chunk stats: read / v");
+        "deferred",
+        "chunk stats: read / v",
+        "deferred");
     for (const auto& type : std::vector<TypePtr>{VARCHAR(), BIGINT()}) {
       if (!cells().valueType.empty() && cells().valueType != type->toString()) {
         continue;
@@ -377,27 +424,20 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
             }
             const ReadOptions options{batchSize, /*dictionaryReads=*/true};
             fmt::print(
-                "{:<9}{:<10}{:<10}{:<8}{:>22}{:>22}\n",
+                "{:<9}{:<10}{:<10}{:<8}{}\n",
                 type->toString(),
                 numDistinct,
                 numKept,
                 batchName(batchSize, kNumDictionaryRows),
-                readCell(
+                readCells(
                     withoutChunkStats,
-                    /*chunkStats=*/false,
-                    rowType,
-                    nodes,
-                    dictionaryKeys_,
-                    numKept,
-                    options),
-                readCell(
                     withChunkStats,
-                    /*chunkStats=*/true,
                     rowType,
                     nodes,
                     dictionaryKeys_,
                     numKept,
-                    options));
+                    options,
+                    /*width=*/26));
           }
         }
       }
@@ -418,20 +458,38 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
     return result;
   }
 
-  // Returns the formatted best read of 'file', or "-" when --chunk_stats does
-  // not select it. 'chunkStats' tells whether 'file' has chunk stats.
-  std::string readCell(
-      const std::string& file,
-      bool chunkStats,
+  // Returns the formatted best reads of the file without and the file with
+  // chunk stats, each with deferred decoding off and on, in columns of 'width'
+  // characters. A read that --chunk_stats or --deferred_decoding does not
+  // select shows "-".
+  std::string readCells(
+      const std::string& withoutChunkStats,
+      const std::string& withChunkStats,
       const RowTypePtr& rowType,
       const std::vector<uint32_t>& nodes,
       const std::vector<int64_t>& keys,
       vector_size_t numKept,
-      const ReadOptions& options) {
-    if (!chunkStatsSelected(chunkStats)) {
-      return "-";
+      ReadOptions options,
+      int width) {
+    std::string result;
+    for (const bool chunkStats : {false, true}) {
+      for (const bool deferredDecoding : {false, true}) {
+        std::string cell{"-"};
+        if (chunkStatsSelected(chunkStats) &&
+            deferredDecodingSelected(deferredDecoding)) {
+          options.deferredDecoding = deferredDecoding;
+          cell = format(bestRead(
+              chunkStats ? withChunkStats : withoutChunkStats,
+              rowType,
+              nodes,
+              keys,
+              numKept,
+              options));
+        }
+        result += fmt::format("{:>{}}", cell, width);
+      }
     }
-    return format(bestRead(file, rowType, nodes, keys, numKept, options));
+    return result;
   }
 
   // Returns kNumRows rows in batches of kWriteBatchRows: 'key', a 1 KB string
@@ -557,6 +615,7 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
     rowReaderOptions.setNimblePreserveDictionaryEncoding(
         options.dictionaryReads);
     rowReaderOptions.setNimbleDictionaryAwareReads(options.dictionaryReads);
+    rowReaderOptions.setNimbleDeferredDecoding(options.deferredDecoding);
     rowReaderOptions.setCollectColumnStats(true);
     auto rowReader = reader->createRowReader(rowReaderOptions);
 

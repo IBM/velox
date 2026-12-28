@@ -1206,13 +1206,15 @@ TEST_P(StringColumnReaderTest, sparseFilterSkipsToChunksOfKeptRows) {
   // Reads 'nimbleFile' with a filter on 'key' that keeps 'keyRows', which must
   // be sorted, checks the rows read, and returns the decompressions of each of
   // kNodes. With 'filterNullsOfN', a second filter on 'n' also drops the rows
-  // where 'n' is null.
+  // where 'n' is null. With 'deferredDecoding', chunks are decoded on their
+  // first read.
   const auto read = [&](const std::string& nimbleFile,
                         const std::vector<int>& keyRows,
                         int batchSize,
                         bool scanFastPath,
                         bool preserveDictionary,
-                        bool filterNullsOfN = false) {
+                        bool filterNullsOfN = false,
+                        bool deferredDecoding = false) {
     std::vector<int64_t> keptKeys;
     std::vector<int> keptRows;
     for (const auto row : keyRows) {
@@ -1245,6 +1247,7 @@ TEST_P(StringColumnReaderTest, sparseFilterSkipsToChunksOfKeptRows) {
     rowOptions.setRequestedType(asRowType(expected->type()));
     rowOptions.setNimblePreserveDictionaryEncoding(preserveDictionary);
     rowOptions.setNimbleScanFastPath(scanFastPath);
+    rowOptions.setNimbleDeferredDecoding(deferredDecoding);
     rowOptions.setCollectColumnStats(true);
     readers.rowReader = readers.reader->createRowReader(rowOptions);
 
@@ -1311,6 +1314,17 @@ TEST_P(StringColumnReaderTest, sparseFilterSkipsToChunksOfKeptRows) {
       kNumRows,
       /*scanFastPath=*/false,
       /*preserveDictionary=*/false);
+
+  // Deferred decoding decodes only the chunks that reads take values from, so
+  // without chunk stats it decompresses no more than one-row batches with them.
+  const auto withoutChunkStatsDeferred = read(
+      fileWithoutChunkStats,
+      farApartRows,
+      kNumRows,
+      /*scanFastPath=*/false,
+      /*preserveDictionary=*/false,
+      /*filterNullsOfN=*/false,
+      /*deferredDecoding=*/true);
   for (const int batchSize : {37, 1'000, kNumRows}) {
     for (const bool scanFastPath : {false, true}) {
       SCOPED_TRACE(
@@ -1349,6 +1363,10 @@ TEST_P(StringColumnReaderTest, sparseFilterSkipsToChunksOfKeptRows) {
             dictionaryReads[index],
             oneRowBatches[index] + extraChunk + batchStart[index]);
         EXPECT_GT(withoutChunkStats[index], decompressions[index]);
+        EXPECT_GT(withoutChunkStats[index], withoutChunkStatsDeferred[index]);
+        EXPECT_LE(
+            withoutChunkStatsDeferred[index],
+            oneRowBatches[index] + extraChunk);
       }
       for (const auto index : kDictionaryIndices) {
         SCOPED_TRACE(fmt::format("dictionary node={}", kNodes[index]));

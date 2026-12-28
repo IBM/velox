@@ -674,7 +674,10 @@ void SelectiveNimbleRowReader::loadCurrentStripe() {
       lazyIoColumns_.empty() ? nullptr : &lazyIoColumns_,
       /*lazyColumnIo=*/false,
       /*dictionaryAwareReads=*/options_.nimbleDictionaryAwareReads(),
-      /*scanFastPath=*/options_.nimbleScanFastPath());
+      /*scanFastPath=*/options_.nimbleScanFastPath(),
+      /*flatMapKeyNodePool=*/nullptr,
+      /*generateLazyChildren=*/true,
+      /*deferredDecoding=*/options_.nimbleDeferredDecoding());
 
   columnReader_ = buildColumnReader(
       options_.requestedType() ? options_.requestedType()

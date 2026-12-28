@@ -43,6 +43,7 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <cstring>
 #include <numeric>
 
 namespace facebook::nimble {
@@ -1917,6 +1918,127 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexOpensChunkOnRead) {
             : withIndex ? testCase.decompressionsWithIndex
                         : testCase.decompressionsWithoutIndex;
         EXPECT_EQ(stats.decompressCPUTimeNanos.count(), expectedDecompressions);
+      }
+    }
+  }
+}
+
+// Loading a chunk decodes it unless decoding is deferred, so a read fails at
+// a corrupt chunk that it loads, even to skip it. With deferred decoding, only
+// the reads that take rows from the chunk decode it and fail. A read that
+// skips the chunk with the index never loads it in either mode.
+TEST_F(ChunkedDecoderDataTest, deferredDecodingChecksOnlyChunksThatReadsTake) {
+  constexpr uint32_t kNumChunks{3};
+  constexpr uint32_t kRowsPerChunk{100};
+  std::vector<std::vector<uint32_t>> chunks(kNumChunks);
+  for (uint32_t chunk = 0; chunk < kNumChunks; ++chunk) {
+    chunks[chunk].resize(kRowsPerChunk);
+    std::iota(
+        chunks[chunk].begin(), chunks[chunk].end(), chunk * kRowsPerChunk);
+  }
+  const auto [cleanStream, chunkInfos] = encodeChunkedStream<uint32_t>(chunks);
+  const auto streamIndex = createTestStreamIndexInternal(chunkInfos);
+
+  // The encoding of chunk 1 starts after its chunk header.
+  const size_t encodingOffset = chunkInfos[1].streamOffset + kChunkHeaderSize;
+  const auto makeDecoder =
+      [&](const std::string& stream, bool withIndex, bool deferredDecoding) {
+        return ChunkedDecoder(
+            std::make_unique<dwio::common::SeekableArrayInputStream>(
+                stream.data(), stream.size()),
+            withIndex ? streamIndex : nullptr,
+            &encodingFactory(),
+            pool_.get(),
+            ChunkedDecoder::Options{.deferredDecoding = deferredDecoding});
+      };
+
+  // Skips 'numSkipped' rows, then reads 10 rows.
+  const auto skipAndRead = [](ChunkedDecoder& decoder, uint32_t numSkipped) {
+    decoder.skip(numSkipped);
+    std::vector<int32_t> values(10);
+    decoder.nextIndices(
+        values.data(), static_cast<int64_t>(values.size()), nullptr);
+    return values;
+  };
+  const auto valuesFrom = [](uint32_t firstValue) {
+    std::vector<int32_t> values(10);
+    std::iota(values.begin(), values.end(), firstValue);
+    return values;
+  };
+
+  {
+    SCOPED_TRACE("removedEncodingType");
+    std::string stream{cleanStream};
+    stream[encodingOffset + EncodingPrefix::kEncodingTypeOffset] =
+        static_cast<char>(kRemovedBitRangeSplitEncodingType);
+    for (const bool withIndex : {false, true}) {
+      for (const bool deferredDecoding : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "withIndex={} deferredDecoding={}",
+                withIndex,
+                deferredDecoding));
+        ChunkedDecoder readsChunk =
+            makeDecoder(stream, withIndex, deferredDecoding);
+        NIMBLE_ASSERT_FILE_THROW(
+            skipAndRead(readsChunk, kRowsPerChunk + 10),
+            "BitRangeSplit encoding was removed");
+
+        ChunkedDecoder skipsChunk =
+            makeDecoder(stream, withIndex, deferredDecoding);
+        if (withIndex || deferredDecoding) {
+          EXPECT_EQ(
+              skipAndRead(skipsChunk, 2 * kRowsPerChunk + 10),
+              valuesFrom(2 * kRowsPerChunk + 10));
+        } else {
+          NIMBLE_ASSERT_FILE_THROW(
+              skipAndRead(skipsChunk, 2 * kRowsPerChunk + 10),
+              "BitRangeSplit encoding was removed");
+        }
+      }
+    }
+  }
+
+  {
+    // The prefix of chunk 1 holds one row fewer than its values.
+    SCOPED_TRACE("rowCountMismatch");
+    ASSERT_FALSE(encodingFactory().options().useVarintRowCount);
+    std::string stream{cleanStream};
+    const uint32_t rowCount{kRowsPerChunk - 1};
+    std::memcpy(
+        stream.data() + encodingOffset + EncodingPrefix::kRowCountOffset,
+        &rowCount,
+        sizeof(rowCount));
+    for (const bool withIndex : {false, true}) {
+      for (const bool deferredDecoding : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "withIndex={} deferredDecoding={}",
+                withIndex,
+                deferredDecoding));
+        ChunkedDecoder readsChunk =
+            makeDecoder(stream, withIndex, deferredDecoding);
+        NIMBLE_ASSERT_THROW(
+            skipAndRead(readsChunk, kRowsPerChunk + 10),
+            "Unexpected trivial encoding end");
+
+        ChunkedDecoder skipsChunk =
+            makeDecoder(stream, withIndex, deferredDecoding);
+        if (withIndex) {
+          EXPECT_EQ(
+              skipAndRead(skipsChunk, 2 * kRowsPerChunk + 10),
+              valuesFrom(2 * kRowsPerChunk + 10));
+        } else if (deferredDecoding) {
+          // The skip trusts the row count in the prefix, so the read starts
+          // one row further.
+          EXPECT_EQ(
+              skipAndRead(skipsChunk, 2 * kRowsPerChunk + 10),
+              valuesFrom(2 * kRowsPerChunk + 11));
+        } else {
+          NIMBLE_ASSERT_THROW(
+              skipAndRead(skipsChunk, 2 * kRowsPerChunk + 10),
+              "Unexpected trivial encoding end");
+        }
       }
     }
   }
