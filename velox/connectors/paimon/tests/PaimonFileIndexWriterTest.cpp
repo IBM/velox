@@ -109,7 +109,8 @@ class PaimonFileIndexWriterTest : public testing::Test,
         /*primaryKeys=*/{},
         std::move(options),
         /*overwrite=*/false,
-        /*restore=*/nullptr);
+        /*restore=*/nullptr,
+        /*schemas=*/{});
   }
 
   // Options of a bloom filter and a bitmap index of each column, and of the

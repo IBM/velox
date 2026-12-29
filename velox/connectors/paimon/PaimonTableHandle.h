@@ -332,6 +332,25 @@ class PaimonTableHandle final : public connector::FileTableHandle {
 
     /// Field IDs of the columns of 'rowType', one tree per column in order.
     std::vector<PaimonFieldId> fieldIds{};
+
+    /// Checks 'schemas', the schemas by ID of a table whose current schema
+    /// 'schemaId' has the columns 'rowType' with the field IDs 'fieldIds'.
+    /// 'schemas' must be empty or include the current schema.
+    static void check(
+        const std::unordered_map<int64_t, Schema>& schemas,
+        int64_t schemaId,
+        const RowType& rowType,
+        const std::vector<PaimonFieldId>& fieldIds);
+
+    /// Returns 'schemas' as an array in ID order, so that equal schemas
+    /// serialize equally.
+    static folly::dynamic serialize(
+        const std::unordered_map<int64_t, Schema>& schemas);
+
+    /// Returns the schemas that serialize() returned as 'array'.
+    static std::unordered_map<int64_t, Schema> deserialize(
+        const folly::dynamic& array,
+        void* context);
   };
 
   /// rowType includes partition columns; fieldIds follow its column order, one

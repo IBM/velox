@@ -1054,7 +1054,8 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
     std::vector<std::string> primaryKeys,
     std::unordered_map<std::string, std::string> options,
     bool overwrite,
-    std::shared_ptr<const PaimonWriteRestore> restore)
+    std::shared_ptr<const PaimonWriteRestore> restore,
+    std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas)
     : tablePath_(std::move(tablePath)),
       schemaId_(schemaId),
       rowType_(std::move(rowType)),
@@ -1066,6 +1067,7 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
       options_(std::move(options)),
       overwrite_(overwrite),
       restore_(std::move(restore)),
+      schemas_(std::move(schemas)),
       writeOptions_(parseWriteOptions(
           rowType_,
           timestampPrecisions_,
@@ -1082,6 +1084,7 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
     addFieldIds(fieldId, ids);
   }
   checkCharLengths(*rowType_, charLengths_);
+  PaimonTableHandle::Schema::check(schemas_, schemaId_, *rowType_, fieldIds_);
   if (writeOptions_.restoreBuckets) {
     VELOX_USER_CHECK_NOT_NULL(
         restore_,
@@ -1151,6 +1154,9 @@ folly::dynamic PaimonInsertTableHandle::serialize() const {
   if (restore_ != nullptr) {
     obj["restore"] = restore_->serialize();
   }
+  if (!schemas_.empty()) {
+    obj["schemas"] = PaimonTableHandle::Schema::serialize(schemas_);
+  }
   return obj;
 }
 
@@ -1180,6 +1186,10 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
     restore =
         ISerializable::deserialize<PaimonWriteRestore>(*restoreObj, context);
   }
+  std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas;
+  if (const auto* schemasObj = obj.get_ptr("schemas")) {
+    schemas = PaimonTableHandle::Schema::deserialize(*schemasObj, context);
+  }
   return std::make_shared<PaimonInsertTableHandle>(
       obj.at("tablePath").asString(),
       obj.at("schemaId").asInt(),
@@ -1193,7 +1203,8 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
           obj.at("primaryKeys")),
       std::move(options),
       obj.at("overwrite").asBool(),
-      std::move(restore));
+      std::move(restore),
+      std::move(schemas));
 }
 
 // static

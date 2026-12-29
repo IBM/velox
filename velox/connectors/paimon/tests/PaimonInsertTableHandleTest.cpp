@@ -85,6 +85,7 @@ struct HandleArgs {
   bool overwrite{false};
   std::shared_ptr<const PaimonWriteRestore> restore{
       std::make_shared<TestWriteRestore>(4, 9)};
+  std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas{};
 };
 
 std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
@@ -99,7 +100,8 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
       std::move(args.primaryKeys),
       std::move(args.options),
       args.overwrite,
-      std::move(args.restore));
+      std::move(args.restore),
+      std::move(args.schemas));
 }
 
 class PaimonInsertTableHandleTest : public testing::Test {
@@ -1108,6 +1110,31 @@ TEST_F(PaimonInsertTableHandleTest, invalidSchema) {
   VELOX_ASSERT_THROW(
       makeHandle({.partitionKeys = {"dt", "dt"}}),
       "Duplicate Paimon partition column: dt");
+}
+
+// A write takes the schemas of the existing files that its compactions read,
+// as table handles take them: none when every file has the current schema, or
+// else the current schema and every other schema of a file.
+TEST_F(PaimonInsertTableHandleTest, schemas) {
+  const HandleArgs args;
+  const PaimonTableHandle::Schema current{
+      .rowType = args.rowType, .fieldIds = args.fieldIds};
+  const PaimonTableHandle::Schema old{
+      .rowType = ROW({{"id", INTEGER()}, {"dt", VARCHAR()}}),
+      .fieldIds = {{0, {}}, {1, {}}}};
+  const auto handle = makeHandle({.schemas = {{1, old}, {3, current}}});
+  EXPECT_EQ(handle->schemas().size(), 2);
+  EXPECT_EQ(*handle->schemas().at(1).rowType, *old.rowType);
+  const auto copy =
+      ISerializable::deserialize<PaimonInsertTableHandle>(handle->serialize());
+  EXPECT_EQ(copy->serialize(), handle->serialize());
+  EXPECT_EQ(copy->schemas().at(1).fieldIds, old.fieldIds);
+
+  EXPECT_THAT(makeHandle({})->schemas(), testing::IsEmpty());
+  EXPECT_FALSE(makeHandle({})->serialize().count("schemas"));
+  VELOX_ASSERT_THROW(
+      makeHandle({.schemas = {{1, old}}}),
+      "Paimon table schemas must include the current schema: 3");
 }
 
 TEST_F(PaimonInsertTableHandleTest, serde) {

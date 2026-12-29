@@ -373,7 +373,8 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         args.primaryKeys,
         args.options,
         args.overwrite,
-        args.restore);
+        args.restore,
+        /*schemas=*/std::unordered_map<int64_t, PaimonTableHandle::Schema>{});
   }
 
   // Returns 'numRows' rows of the table of the fixtures with ids from

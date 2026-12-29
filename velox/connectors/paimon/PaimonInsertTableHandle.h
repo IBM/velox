@@ -423,6 +423,11 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// the overwrite.
   /// @param restore Tells the write about the existing files of the buckets
   /// it writes. Must be set if WriteOptions::restoreBuckets is true.
+  /// @param schemas The table schemas by ID that compactions need to read the
+  /// existing data files, some of which may have been written before the table
+  /// changed its schema. Empty if all files have the current schema,
+  /// 'schemaId'. Otherwise has the schema of every file, and the current one,
+  /// whose columns are 'rowType' with 'fieldIds'.
   PaimonInsertTableHandle(
       std::string tablePath,
       int64_t schemaId,
@@ -434,7 +439,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       std::vector<std::string> primaryKeys,
       std::unordered_map<std::string, std::string> options,
       bool overwrite,
-      std::shared_ptr<const PaimonWriteRestore> restore);
+      std::shared_ptr<const PaimonWriteRestore> restore,
+      std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas);
 
   const std::string& tablePath() const {
     return tablePath_;
@@ -478,6 +484,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// Returns the PaimonWriteRestore, or nullptr if there is none.
   const std::shared_ptr<const PaimonWriteRestore>& restore() const {
     return restore_;
+  }
+
+  /// Table schemas by ID that the existing data files were written with, and
+  /// the current one. Empty if all files have schema schemaId().
+  const std::unordered_map<int64_t, PaimonTableHandle::Schema>& schemas()
+      const {
+    return schemas_;
   }
 
   const WriteOptions& writeOptions() const {
@@ -527,6 +540,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const bool overwrite_;
   // Existing state of the buckets the write writes, or nullptr.
   const std::shared_ptr<const PaimonWriteRestore> restore_;
+  // Value of schemas().
+  const std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas_;
   // Write settings parsed from 'options_'.
   const WriteOptions writeOptions_;
 };
