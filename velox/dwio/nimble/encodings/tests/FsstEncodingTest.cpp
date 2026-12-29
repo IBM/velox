@@ -1652,6 +1652,153 @@ TEST_F(FsstEncodingTest, rejectsCompressedDataLazily) {
   }
 }
 
+TEST_F(FsstEncodingTest, deferredDecodingValidatesRowsThatReadsDecode) {
+  const std::vector<std::string_view> values{
+      "common/fsst/blob/value/0000",
+      "common/fsst/blob/value/0001",
+      "common/fsst/blob/value/0002",
+  };
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+  const auto sections = splitFsst(encoded);
+
+  for (const bool deferredDecoding : {false, true}) {
+    SCOPED_TRACE(fmt::format("deferredDecoding {}", deferredDecoding));
+    Encoding::Options options;
+    options.deferredDecoding = deferredDecoding;
+
+    // A read of rows 0 and 2 validates both rows. Only without deferred
+    // decoding does it also validate row 1, which it skips.
+    for (const size_t malformedRow : {0, 1, 2}) {
+      SCOPED_TRACE(fmt::format("malformedRow {}", malformedRow));
+      const auto malformed =
+          buildIncompleteEscapeEncoding(sections, malformedRow);
+      FsstEncoding encoding{
+          *pool_, malformed, createStringBufferFactory(), options};
+      StringReadWithVisitor visitor{{0, 2}};
+      ReadWithVisitorParams params{};
+      if (deferredDecoding && malformedRow == 1) {
+        encoding.readWithVisitor(visitor, params);
+        EXPECT_EQ(
+            visitor.values(),
+            (std::vector<std::string_view>{values[0], values[2]}));
+      } else {
+        NIMBLE_ASSERT_THROW(
+            encoding.readWithVisitor(visitor, params),
+            "FSST compressed string ends with an incomplete escape code.");
+      }
+    }
+
+    // Only without deferred decoding does skip() validate the rows it skips.
+    // The rows that a later read decodes are validated either way.
+    {
+      const auto malformed = buildIncompleteEscapeEncoding(sections, 0);
+      FsstEncoding encoding{
+          *pool_, malformed, createStringBufferFactory(), options};
+      if (deferredDecoding) {
+        encoding.skip(1);
+        std::vector<std::string_view> decoded(2);
+        encoding.materialize(2, decoded.data());
+        EXPECT_EQ(
+            decoded, (std::vector<std::string_view>{values[1], values[2]}));
+      } else {
+        NIMBLE_ASSERT_THROW(
+            encoding.skip(1),
+            "FSST compressed string ends with an incomplete escape code.");
+      }
+    }
+
+    // skip() checks that the skipped bytes are within the blob either way.
+    {
+      const auto oversized = buildOversizedLengthsEncoding(sections);
+      FsstEncoding encoding{
+          *pool_, oversized, createStringBufferFactory(), options};
+      NIMBLE_ASSERT_THROW(
+          encoding.skip(values.size()),
+          "FSST compressed length exceeds the remaining blob.");
+    }
+  }
+}
+
+// A corrupt length among the rows that a read skips moves the start of the
+// rows after them. The rows that the read takes are decoded from the same bytes
+// with and without deferred decoding, and the read stays within the blob.
+TEST_F(FsstEncodingTest, deferredDecodingReadsSameBytesAfterCorruptLength) {
+  const std::vector<std::string_view> values{
+      "common/fsst/blob/value/0000",
+      "common/fsst/blob/value/0001",
+      "common/fsst/blob/value/0002",
+      "common/fsst/blob/value/0003",
+      "common/fsst/blob/value/0004",
+      "common/fsst/blob/value/0005",
+  };
+  Buffer buffer{*pool_};
+  const auto encoded = encodeFsst(values, buffer);
+  ASSERT_EQ(EncodingPrefix::encodingType(encoded), EncodingType::Fsst);
+  const auto sections = splitFsst(encoded);
+
+  // No byte of the blob is an escape code, so the escape check passes at any
+  // row end, and only the lengths say where each row starts.
+  ASSERT_EQ(
+      std::count(
+          sections.blob.begin(),
+          sections.blob.end(),
+          static_cast<char>(FSST_ESC)),
+      0);
+  const auto lengths = decodeLengths(sections.lengths);
+
+  // Row 1 takes the first byte of row 2, so rows 2 to 4 start one byte late.
+  // Row 5 gives up a byte, so the lengths still add up to the blob.
+  auto shiftedLengths = lengths;
+  ++shiftedLengths[1];
+  --shiftedLengths[5];
+  const auto shifted = rebuildFsst(
+      sections,
+      sections.symbolTable,
+      encodeTrivialChild<uint32_t>(shiftedLengths),
+      sections.blob);
+
+  // Row 2, which the read skips, claims more bytes than the blob holds.
+  auto oversizedLengths = lengths;
+  oversizedLengths[2] += static_cast<uint32_t>(sections.blob.size());
+  const auto oversized = rebuildFsst(
+      sections,
+      sections.symbolTable,
+      encodeTrivialChild<uint32_t>(oversizedLengths),
+      sections.blob);
+
+  std::vector<std::vector<std::string>> reads;
+  for (const bool deferredDecoding : {false, true}) {
+    SCOPED_TRACE(fmt::format("deferredDecoding {}", deferredDecoding));
+    Encoding::Options options;
+    options.deferredDecoding = deferredDecoding;
+    {
+      FsstEncoding encoding{
+          *pool_, shifted, createStringBufferFactory(), options};
+      StringReadWithVisitor visitor{{0, 3}};
+      ReadWithVisitorParams params{};
+      encoding.readWithVisitor(visitor, params);
+      reads.emplace_back(visitor.values().begin(), visitor.values().end());
+    }
+    {
+      FsstEncoding encoding{
+          *pool_, oversized, createStringBufferFactory(), options};
+      StringReadWithVisitor visitor{{0, 3}};
+      ReadWithVisitorParams params{};
+      NIMBLE_ASSERT_FILE_THROW(
+          encoding.readWithVisitor(visitor, params),
+          "FSST compressed length exceeds the remaining blob.");
+    }
+  }
+
+  // Row 3 is decoded from the moved bytes, the same way in both modes.
+  ASSERT_EQ(reads.size(), 2);
+  EXPECT_EQ(reads[0], reads[1]);
+  EXPECT_EQ(reads[1][0], values[0]);
+  EXPECT_NE(reads[1][1], values[3]);
+}
+
 TEST_F(FsstEncodingTest, rejectsCorruptDecodedLengths) {
   const auto storage = makePaths(20);
   const auto values = toViews(storage);

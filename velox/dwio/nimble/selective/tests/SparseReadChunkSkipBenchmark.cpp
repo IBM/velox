@@ -33,13 +33,22 @@
 /// preserved dictionaries and dictionary-aware reads, so VARCHAR values come
 /// out as dictionaries.
 ///
+/// The third part reads ROW(key BIGINT, s VARCHAR), where the writer encodes
+/// 's' with FSST. 's' holds URLs such as "https://a.com/photo/feed/1234567",
+/// of 25 to 37 bytes (33 on average): one per row in 1M rows, or 10 separated
+/// by spaces, 335 bytes on average, in 100K rows. Either column holds about
+/// 33 MB. Reads keep 1%, 5%, 10% or 20% of the rows, evenly spaced, or all of
+/// them, in batches of 1,024 rows. FSST checks the escape codes at the end of
+/// each row that a read decodes. Without deferred decoding, it also checks
+/// every row that a read skips.
+///
 /// Run:
 ///   buck2 run @//mode/opt \
 ///     fbcode//velox/dwio/nimble/selective/tests:sparse_read_chunk_skip_benchmark
 ///
 /// --parts, --kept_rows, --batch_rows, --chunk_stats, --deferred_decoding,
-/// --value_type and --distinct run one cell or a few, for example to profile
-/// it or count its instructions; --decompressions prints the payload
+/// --value_type, --distinct and --urls run one cell or a few, for example to
+/// profile it or count its instructions; --decompressions prints the payload
 /// decompressions of each column.
 ///
 /// Read wall time in ms (opt mode, 100K rows, ~100 chunks per column) with
@@ -94,9 +103,31 @@
 ///  BIGINT/1024  40   1024   12.0 (99) -> 10.0 (40)   10.6 (40) -> 10.1 (40)
 ///  BIGINT/1024  40   10000  11.3 (99) -> 9.1 (40)    9.9 (40) -> 9.1 (40)
 ///  BIGINT/1024  40   stripe 11.0 (99) -> 8.8 (40)    9.6 (40) -> 8.8 (40)
+///
+/// FSST-encoded 's' of 1 or 10 URLs per row, read wall time in ms and user
+/// instructions per read in millions, with eager -> deferred decoding and no
+/// chunk stats. Every chunk holds kept rows, so chunk stats skip none, and
+/// every read decompresses all chunks of 's' (47 or 34 per read). Read time is
+/// the median of 6 runs per mode, alternating the modes on one pinned CPU,
+/// each run the fastest of --num_runs (5) reads. Instructions are (6 reads - 1
+/// read) / 5 with perf stat, the mean of 2 runs. With short strings, deferred
+/// decoding runs 4-8% fewer instructions at 1% to 20% of the rows, but read
+/// time moves by less than its spread between runs.
+///  urls kept  read ms        instructions (M)
+///  1    1%    54.7 -> 53.7   270.8 -> 250.0
+///  1    5%    56.2 -> 55.5   284.3 -> 265.1
+///  1    10%   57.3 -> 57.6   300.8 -> 282.6
+///  1    20%   61.6 -> 60.6   335.4 -> 321.0
+///  1    100%  78.3 -> 79.6   390.0 -> 392.8
+///  10   1%    22.0 -> 21.2   90.5 -> 87.6
+///  10   5%    21.6 -> 21.8   94.3 -> 92.4
+///  10   10%   22.4 -> 22.8   98.8 -> 99.0
+///  10   20%   23.4 -> 23.5   108.0 -> 105.7
+///  10   100%  30.1 -> 30.4   158.9 -> 161.4
 
 #include <algorithm>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -120,7 +151,8 @@ using namespace facebook::velox;
 // The cells to run and how, from command-line arguments that parseCells()
 // takes out before folly::Init parses the rest.
 struct Cells {
-  // Parts to run, comma separated: strings, dictionaries. Empty runs both.
+  // Parts to run, comma separated: strings, dictionaries, fsst. Empty runs all
+  // of them.
   std::string parts;
 
   // Runs only the reads keeping this many rows; -1 runs only the reads of all
@@ -143,6 +175,9 @@ struct Cells {
   // Dictionaries part: runs only this many distinct values. 0 runs both.
   int distinct{0};
 
+  // FSST part: runs only strings of this many URLs, 1 or 10. 0 runs both.
+  int urls{0};
+
   // Reads per cell; each cell takes the fastest.
   int numRuns{5};
 
@@ -156,7 +191,7 @@ Cells& cells() {
 }
 
 // Takes the --parts, --kept_rows, --batch_rows, --chunk_stats,
-// --deferred_decoding, --value_type, --distinct, --num_runs and
+// --deferred_decoding, --value_type, --distinct, --urls, --num_runs and
 // --decompressions arguments out of 'argv' into cells().
 void parseCells(int& argc, char** argv) {
   auto& result = cells();
@@ -182,6 +217,8 @@ void parseCells(int& argc, char** argv) {
       result.valueType = value;
     } else if (name == "--distinct") {
       result.distinct = std::stoi(std::string(value));
+    } else if (name == "--urls") {
+      result.urls = std::stoi(std::string(value));
     } else if (name == "--num_runs") {
       result.numRuns = std::stoi(std::string(value));
     } else if (name == "--decompressions") {
@@ -199,8 +236,8 @@ void parseCells(int& argc, char** argv) {
     const auto comma = parts.find(',');
     const auto part = parts.substr(0, comma);
     NIMBLE_USER_CHECK(
-        part == "strings" || part == "dictionaries",
-        "--parts must list strings or dictionaries: {}",
+        part == "strings" || part == "dictionaries" || part == "fsst",
+        "--parts must list strings, dictionaries or fsst: {}",
         result.parts);
     parts = comma == std::string_view::npos ? std::string_view{}
                                             : parts.substr(comma + 1);
@@ -220,12 +257,20 @@ void parseCells(int& argc, char** argv) {
           result.valueType == "BIGINT",
       "--value_type must be VARCHAR or BIGINT: {}",
       result.valueType);
+  NIMBLE_USER_CHECK(
+      result.urls == 0 || result.urls == 1 || result.urls == 10,
+      "--urls must be 1 or 10: {}",
+      result.urls);
   NIMBLE_USER_CHECK_GT(result.numRuns, 0, "--num_runs must be positive");
 }
 
 constexpr vector_size_t kNumRows{100'000};
 constexpr vector_size_t kNumDictionaryRows{400'000};
 constexpr vector_size_t kWriteBatchRows{4'096};
+
+// FSST part: rows of one URL; strings of 10 URLs take a tenth of them.
+constexpr vector_size_t kNumUrlRows{1'000'000};
+constexpr int kUrlBatchRows{1'024};
 
 // Times of one read.
 struct ReadTimes {
@@ -300,12 +345,14 @@ std::string randomString(std::mt19937& rng, int length) {
 }
 
 // Writes 'batches' to an in-memory file with chunks of half to all of
-// 'maxChunkRawSize' raw bytes and stripes of 32 MB raw.
+// 'maxChunkRawSize' raw bytes and stripes of 32 MB raw. 'stringEncoding', if
+// set, encodes every string stream; otherwise the writer picks encodings.
 std::string writeFile(
     memory::MemoryPool& pool,
     const std::vector<VectorPtr>& batches,
     bool chunkStats,
-    uint64_t maxChunkRawSize) {
+    uint64_t maxChunkRawSize,
+    std::optional<EncodingType> stringEncoding) {
   WriterOptions writerOptions;
   writerOptions.enableChunking = true;
   writerOptions.eagerChunking = true;
@@ -315,6 +362,19 @@ std::string writeFile(
   writerOptions.flushPolicyFactory = [] {
     return std::make_unique<StripeRawSizeFlushPolicy>(32 << 20);
   };
+  if (stringEncoding.has_value()) {
+    writerOptions.encodingSelectionPolicyCreator =
+        [defaultCreator = writerOptions.encodingSelectionPolicyCreator,
+         manual =
+             ManualEncodingSelectionPolicyFactory{
+                 {{*stringEncoding, 1.0}}, CompressionOptions{}}](
+            DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
+      if (dataType == DataType::String) {
+        return manual.createPolicy(dataType);
+      }
+      return defaultCreator(dataType);
+    };
+  }
   return test::createNimbleFile(
       pool, batches, writerOptions, /*flushAfterWrite=*/false);
 }
@@ -352,10 +412,18 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
     // Node ids of 's' and of the elements of 'a'. The root is node 0.
     const std::vector<uint32_t> nodes{2, 4};
     const auto batches = makeLongStrings();
-    const auto withoutChunkStats =
-        writeFile(*pool()->parent(), batches, /*chunkStats=*/false, 1 << 20);
-    const auto withChunkStats =
-        writeFile(*pool()->parent(), batches, /*chunkStats=*/true, 1 << 20);
+    const auto withoutChunkStats = writeFile(
+        *pool()->parent(),
+        batches,
+        /*chunkStats=*/false,
+        1 << 20,
+        /*stringEncoding=*/std::nullopt);
+    const auto withChunkStats = writeFile(
+        *pool()->parent(),
+        batches,
+        /*chunkStats=*/true,
+        1 << 20,
+        /*stringEncoding=*/std::nullopt);
     for (const vector_size_t numKept : {4, 40, 400, kNumRows}) {
       if (!selected(cells().keptRows, numKept, kNumRows)) {
         continue;
@@ -411,9 +479,17 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
         }
         const auto batches = makeDictionaryColumn(type, numDistinct);
         const auto withoutChunkStats = writeFile(
-            *pool()->parent(), batches, /*chunkStats=*/false, maxChunkRawSize);
+            *pool()->parent(),
+            batches,
+            /*chunkStats=*/false,
+            maxChunkRawSize,
+            /*stringEncoding=*/std::nullopt);
         const auto withChunkStats = writeFile(
-            *pool()->parent(), batches, /*chunkStats=*/true, maxChunkRawSize);
+            *pool()->parent(),
+            batches,
+            /*chunkStats=*/true,
+            maxChunkRawSize,
+            /*stringEncoding=*/std::nullopt);
         for (const vector_size_t numKept : {4, 40}) {
           if (!selected(cells().keptRows, numKept, kNumDictionaryRows)) {
             continue;
@@ -440,6 +516,64 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
                     /*width=*/26));
           }
         }
+      }
+    }
+  }
+
+  // Reads FSST-encoded URLs.
+  void runFsst() {
+    fmt::print(
+        "\n{:<6}{:<6}{:>26}{:>26}{:>26}{:>26}\n",
+        "urls",
+        "kept",
+        "no chunk stats: read / s",
+        "deferred",
+        "chunk stats: read / s",
+        "deferred");
+    const auto rowType = ROW({{"key", BIGINT()}, {"s", VARCHAR()}});
+    // Node id of 's'.
+    const std::vector<uint32_t> nodes{2};
+    for (const int numUrls : {1, 10}) {
+      if (!selected(cells().urls, numUrls, numUrls)) {
+        continue;
+      }
+      const vector_size_t numRows = kNumUrlRows / numUrls;
+      if (!selected(cells().batchRows, kUrlBatchRows, numRows)) {
+        continue;
+      }
+      const auto keys = shuffledRowNumbers(numRows);
+      const auto batches = makeUrls(keys, numUrls);
+      const auto withoutChunkStats = writeFile(
+          *pool()->parent(),
+          batches,
+          /*chunkStats=*/false,
+          1 << 20,
+          EncodingType::Fsst);
+      const auto withChunkStats = writeFile(
+          *pool()->parent(),
+          batches,
+          /*chunkStats=*/true,
+          1 << 20,
+          EncodingType::Fsst);
+      for (const int percent : {1, 5, 10, 20, 100}) {
+        const vector_size_t numKept = numRows / 100 * percent;
+        if (!selected(cells().keptRows, numKept, numRows)) {
+          continue;
+        }
+        const ReadOptions options{kUrlBatchRows, /*dictionaryReads=*/false};
+        fmt::print(
+            "{:<6}{:<6}{}\n",
+            numUrls,
+            fmt::format("{}%", percent),
+            readCells(
+                withoutChunkStats,
+                withChunkStats,
+                rowType,
+                nodes,
+                keys,
+                numKept,
+                options,
+                /*width=*/26));
       }
     }
   }
@@ -550,6 +684,57 @@ class SparseReadChunkSkipBenchmark : public velox::test::VectorTestBase {
             numRows, [&](auto /*row*/) { return integers[pick(rng)]; });
       }
       batches.push_back(makeRowVector({"key", "v"}, {keys, values}));
+    }
+    return batches;
+  }
+
+  // Returns a row for each of 'keys' in batches of kWriteBatchRows: 'key', and
+  // 's' with 'numUrls' random URLs separated by spaces.
+  std::vector<VectorPtr> makeUrls(
+      const std::vector<int64_t>& keys,
+      int numUrls) {
+    static const std::vector<std::string> kWords{
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "photo",
+        "video",
+        "story",
+        "reel",
+        "feed",
+        "profile",
+        "search",
+        "explore",
+        "shop",
+        "live",
+        "news",
+        "page"};
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<size_t> word(0, kWords.size() - 1);
+    std::uniform_int_distribution<int> id(0, 9'999'999);
+    const auto makeString = [&](auto /*row*/) {
+      std::string result;
+      for (int index = 0; index < numUrls; ++index) {
+        if (index > 0) {
+          result += ' ';
+        }
+        const auto& first = kWords[word(rng)];
+        const auto& second = kWords[word(rng)];
+        result += fmt::format("https://a.com/{}/{}/{}", first, second, id(rng));
+      }
+      return result;
+    };
+    const auto numRows = static_cast<vector_size_t>(keys.size());
+    std::vector<VectorPtr> batches;
+    for (vector_size_t firstRow = 0; firstRow < numRows;
+         firstRow += kWriteBatchRows) {
+      const auto batchRows = std::min(kWriteBatchRows, numRows - firstRow);
+      batches.push_back(makeRowVector(
+          {"key", "s"},
+          {makeFlatVector<int64_t>(
+               batchRows, [&](auto row) { return keys[firstRow + row]; }),
+           makeFlatVector<std::string>(batchRows, makeString)}));
     }
     return batches;
   }
@@ -665,6 +850,9 @@ int main(int argc, char** argv) {
   }
   if (partSelected("dictionaries")) {
     benchmark.runDictionaries();
+  }
+  if (partSelected("fsst")) {
+    benchmark.runFsst();
   }
   return 0;
 }

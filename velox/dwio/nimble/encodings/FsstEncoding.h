@@ -500,6 +500,37 @@ class FsstEncoding final
   // Verifies the blob cursor when all rows have been consumed.
   void checkFinalBlobPosition() const;
 
+  // Checks that rows of 'lengths' compressed bytes after 'blobOffset' fit in
+  // 'blob', and returns their total bytes. Unlike validateCompressedLengths(),
+  // does not check escape framing, so each row that is decoded must still be
+  // checked with validateCompressedRow().
+  static size_t checkCompressedBytes(
+      std::span<const uint32_t> lengths,
+      std::string_view blob,
+      size_t blobOffset);
+
+  // Checks that the row of 'compressedLength' bytes at 'blobOffset', which
+  // must be within 'blob', does not end with an incomplete escape code. Kept
+  // inline because reads that skip rows call it for each row they take.
+  static void validateCompressedRow(
+      std::string_view blob,
+      size_t blobOffset,
+      uint32_t compressedLength) {
+    // Row ranges are disjoint, so even all-escape input makes these trailing
+    // scans linear in the number of compressed bytes covered by lengths.
+    size_t trailingEscapes{0};
+    for (size_t position = blobOffset + compressedLength;
+         position > blobOffset &&
+         static_cast<uint8_t>(blob[position - 1]) == FSST_ESC;
+         --position) {
+      ++trailingEscapes;
+    }
+    NIMBLE_CHECK_FILE_EQ(
+        trailingEscapes % 2,
+        0,
+        "FSST compressed string ends with an incomplete escape code.");
+  }
+
   // Materializes rows while reusing decoded bytes within this call.
   void materializeWithDecodeCache(
       uint32_t numRows,
@@ -693,8 +724,17 @@ void FsstEncoding::readWithVisitor(V& visitor, ReadWithVisitorParams& params) {
       static_cast<uint32_t>(numSelected), "Reading past end of FSST encoding.");
   lengthBuffer_.resize(numSelected);
   lengths_->materialize(numSelected, lengthBuffer_.data());
-  validateCompressedLengths(
-      {lengthBuffer_.data(), lengthBuffer_.size()}, blob_, blobOffset_);
+
+  // Under deferred decoding, a read that skips rows checks only that their
+  // bytes are in bounds, and validates each row it takes when it reads it.
+  const bool validateReadRows = options_.deferredDecoding && !selectsEveryRow;
+  if (validateReadRows) {
+    checkCompressedBytes(
+        {lengthBuffer_.data(), lengthBuffer_.size()}, blob_, blobOffset_);
+  } else {
+    validateCompressedLengths(
+        {lengthBuffer_.data(), lengthBuffer_.size()}, blob_, blobOffset_);
+  }
 
   auto* lengths = lengthBuffer_.data();
   const auto skip = [&](auto toSkip) {
@@ -706,6 +746,9 @@ void FsstEncoding::readWithVisitor(V& visitor, ReadWithVisitorParams& params) {
   };
   const auto readCompressed = [&] {
     const auto compressedLen = *lengths++;
+    if (validateReadRows) {
+      validateCompressedRow(blob_, blobOffset_, compressedLen);
+    }
     const auto compressed = blob_.substr(blobOffset_, compressedLen);
     ++row_;
     blobOffset_ += compressedLen;

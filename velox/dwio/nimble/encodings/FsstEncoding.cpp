@@ -378,21 +378,24 @@ size_t FsstEncoding::validateCompressedLengths(
         static_cast<size_t>(compressedLength),
         blob.size() - currentOffset,
         "FSST compressed length exceeds the remaining blob.");
-    // Row ranges are disjoint, so even all-escape input makes these trailing
-    // scans linear in the number of compressed bytes covered by lengths.
-    size_t trailingEscapes{0};
-    for (auto position = currentOffset + compressedLength;
-         position > currentOffset &&
-         static_cast<uint8_t>(blob[position - 1]) == FSST_ESC;
-         --position) {
-      ++trailingEscapes;
-    }
-    NIMBLE_CHECK_FILE_EQ(
-        trailingEscapes % 2,
-        0,
-        "FSST compressed string ends with an incomplete escape code.");
+    validateCompressedRow(blob, currentOffset, compressedLength);
     compressedBytes += compressedLength;
   }
+  return compressedBytes;
+}
+
+size_t FsstEncoding::checkCompressedBytes(
+    std::span<const uint32_t> lengths,
+    std::string_view blob,
+    size_t blobOffset) {
+  NIMBLE_CHECK_FILE_LE(
+      blobOffset, blob.size(), "FSST blob position exceeds its bounds.");
+  const size_t compressedBytes =
+      std::accumulate(lengths.begin(), lengths.end(), size_t{0});
+  NIMBLE_CHECK_FILE_LE(
+      compressedBytes,
+      blob.size() - blobOffset,
+      "FSST compressed length exceeds the remaining blob.");
   return compressedBytes;
 }
 
@@ -651,8 +654,14 @@ void FsstEncoding::skip(uint32_t rowCount) {
   checkReadRange(rowCount, "Skipping past end of FSST encoding.");
   lengthBuffer_.resize(rowCount);
   lengths_->materialize(rowCount, lengthBuffer_.data());
-  const auto compressedBytes = validateCompressedLengths(
-      {lengthBuffer_.data(), lengthBuffer_.size()}, blob_, blobOffset_);
+
+  // Under deferred decoding, skipped rows only need their bytes in bounds,
+  // since nothing decodes them.
+  const std::span<const uint32_t> lengths{
+      lengthBuffer_.data(), lengthBuffer_.size()};
+  const size_t compressedBytes = options_.deferredDecoding
+      ? checkCompressedBytes(lengths, blob_, blobOffset_)
+      : validateCompressedLengths(lengths, blob_, blobOffset_);
   row_ += rowCount;
   blobOffset_ += compressedBytes;
   checkFinalBlobPosition();
