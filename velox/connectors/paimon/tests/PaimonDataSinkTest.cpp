@@ -26,8 +26,10 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <thread>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <folly/String.h>
 #include <folly/Synchronized.h>
 #include <folly/init/Init.h>
@@ -1129,7 +1131,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     EXPECT_EQ(file.schemaId, 3);
     EXPECT_EQ(file.level, 0);
     EXPECT_THAT(file.extraFiles, testing::IsEmpty());
-    // The creation time is the local date-time when the sink closed.
+    // The creation time is the local date-time when the file closed.
     EXPECT_GE(file.creationTimeMs, creationTimeMs);
     EXPECT_LE(file.creationTimeMs, localTimeNowMs());
     EXPECT_EQ(file.deleteRowCount, 0);
@@ -2320,16 +2322,20 @@ TEST_F(PaimonDataSinkTest, primaryKeySequenceNumbers) {
 TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
   // Rows that take 'write-buffer-size' go to a data file before the next
   // batch, so a write buffer of a byte writes a data file per batch, and a
-  // key in two batches has a row in each file.
+  // key in two batches has a row in each file. The metadata of each file, as
+  // the commit message holds it, describes the rows of the file.
   const auto tableType = primaryKeyTableType();
+  const std::unordered_map<std::string, std::string> options{
+      {"bucket", "1"}, {"write-buffer-size", "1 b"}};
   const auto handle = makeHandle({
       .rowType = tableType,
       .primaryKeys = {"name", "id"},
-      .options = {{"bucket", "1"}, {"write-buffer-size", "1 b"}},
+      .options = options,
       .restore =
           std::make_shared<RecordingWriteRestore>(PaimonWriteRestore::Bucket{}),
   });
-  const auto makeBatch = [&](const std::vector<std::string>& names) {
+  const auto makeBatch = [&](const std::vector<std::string>& names,
+                             const std::vector<int32_t>& values) {
     const auto numRows = static_cast<vector_size_t>(names.size());
     return makeRowVector(
         tableType->names(),
@@ -2337,16 +2343,18 @@ TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
             makeConstant<int64_t>(1, numRows),
             makeFlatVector<std::string>(names),
             makeNullConstant(TypeKind::BIGINT, numRows),
-            makeConstant<int32_t>(0, numRows),
+            makeFlatVector<int32_t>(values),
             makeNullConstant(TypeKind::DOUBLE, numRows),
             makeNullConstant(TypeKind::VARCHAR, numRows),
             makeConstant<std::string>("+I", numRows),
         });
   };
-  const auto written =
-      write(handle, {makeBatch({"b", "a"}), makeBatch({"c", "a"})});
+  const auto written = write(
+      handle,
+      {makeBatch({"b", "a"}, {10, 20}), makeBatch({"c", "a"}, {30, 40})});
   ASSERT_EQ(written.messages.size(), 1);
   const auto& files = written.messages[0].dataIncrement.newFiles;
+  ASSERT_EQ(files.size(), 2);
   std::vector<std::string> names;
   names.reserve(files.size());
   for (const auto& file : files) {
@@ -2362,17 +2370,90 @@ TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
           std::pair<int64_t, int64_t>{2, 3}));
   const auto [fileType, fileFieldIds] =
       primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto serializeKey = [](const std::string& name) {
+    auto key = PaimonBinaryWriter::row(2);
+    key.writeBinary(0, name);
+    key.writeLong(1, 1);
+    return PaimonBinaryRow::serialize(2, key.complete());
+  };
   const std::vector<std::vector<std::string>> expectedNames = {
       {"a", "b"}, {"a", "c"}};
   for (size_t i = 0; i < files.size(); ++i) {
+    const auto& file = files[i];
+    SCOPED_TRACE(file.fileName);
+    const auto& path = written.paths.at(file.fileName);
     const auto fileRows = readDataFile(
-        written.paths.at(files[i].fileName),
-        dwio::common::FileFormat::PARQUET,
-        fileType,
-        fileFieldIds);
+        path, dwio::common::FileFormat::PARQUET, fileType, fileFieldIds);
     velox::test::assertEqualVectors(
         makeFlatVector<std::string>(expectedNames[i]),
         fileRows->childAt("name"));
+
+    EXPECT_EQ(file.fileSize, std::filesystem::file_size(path));
+    EXPECT_EQ(file.rowCount, fileRows->size());
+    EXPECT_EQ(file.minKey, serializeKey(expectedNames[i].front()));
+    EXPECT_EQ(file.maxKey, serializeKey(expectedNames[i].back()));
+    const auto* fileSequenceNumbers =
+        fileRows->childAt("_SEQUENCE_NUMBER")->asFlatVector<int64_t>();
+    const auto [min, max] = std::minmax_element(
+        fileSequenceNumbers->rawValues(),
+        fileSequenceNumbers->rawValues() + fileRows->size());
+    EXPECT_EQ(file.minSequenceNumber, *min);
+    EXPECT_EQ(file.maxSequenceNumber, *max);
+    EXPECT_EQ(file.schemaId, handle->schemaId());
+    EXPECT_EQ(file.level, 0);
+    EXPECT_EQ(file.deleteRowCount, 0);
+    EXPECT_EQ(file.fileSource, PaimonDataFile::Source::kAppend);
+  }
+  // A read of the files by their metadata merges the 2 rows of key a.
+  assertPrimaryKeyReadBack(
+      written, options, {makeBatch({"a", "b", "c"}, {40, 10, 30})});
+}
+
+TEST_F(PaimonDataSinkTest, creationTimes) {
+  // A file takes its creation time when it closes, not when the sink closes,
+  // both for a primary-key and for an append-only table.
+  struct TestParam {
+    std::vector<std::string> primaryKeys;
+    // Closes a file after each batch.
+    std::unordered_map<std::string, std::string> options;
+
+    std::string debugString() const {
+      return fmt::format("primaryKeys [{}]", fmt::join(primaryKeys, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{},
+       {{"bucket", "1"}, {"bucket-key", "id"}, {"target-file-size", "1 b"}}},
+      {{"id"}, {{"bucket", "1"}, {"write-buffer-size", "1 b"}}},
+  };
+  const auto rowType = ROW("id", BIGINT());
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeHandle({
+        .rowType = rowType,
+        .primaryKeys = testData.primaryKeys,
+        .options = testData.options,
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    auto sink = connector_->createDataSink(
+        rowType, handle, connectorQueryCtx_.get(), CommitStrategy::kNoCommit);
+    const auto startTimeMs = localTimeNowMs();
+    sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({1})}));
+    const auto firstFileTimeMs = localTimeNowMs();
+    // The second file closes at a later millisecond.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({2})}));
+    EXPECT_TRUE(sink->finish());
+    const auto written = decode(handle, sink->close());
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    ASSERT_EQ(files.size(), 2);
+    EXPECT_GE(files[0].creationTimeMs, startTimeMs);
+    EXPECT_LE(files[0].creationTimeMs, firstFileTimeMs);
+    EXPECT_GT(files[1].creationTimeMs, firstFileTimeMs);
+    EXPECT_LE(files[1].creationTimeMs, localTimeNowMs());
   }
 }
 

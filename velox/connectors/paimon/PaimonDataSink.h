@@ -26,6 +26,7 @@
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConfig.h"
 #include "velox/connectors/paimon/PaimonInsertTableHandle.h"
+#include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
 #include "velox/connectors/paimon/PaimonPartitionComputer.h"
 #include "velox/type/Timestamp.h"
 
@@ -137,9 +138,9 @@ class PaimonDataSink : public hive::FileDataSink {
       int64_t maxSequenceNumber{0};
       // Number of DELETE and UPDATE_BEFORE rows.
       int64_t numDeletes{0};
-      int64_t numRows{0};
     };
 
+    int64_t numRows{0};
     // Statistics of the values of the columns.
     PaimonCommitMessage::Stats valueStats{};
     // Columns that 'valueStats' are of with the 'metadata.stats-dense-store'
@@ -180,9 +181,10 @@ class PaimonDataSink : public hive::FileDataSink {
     // existing files of the bucket.
     int64_t firstSequenceNumber{0};
 
-    // What the metadata of each data file that the writer closed holds about
-    // its rows, in the order of its files.
-    std::vector<FileMeta> fileMetas;
+    // Metadata of the data files of an append-only table that the writer
+    // closed, in order. The PaimonMergeTreeWriter of a bucket of a primary-key
+    // table keeps those of its files itself.
+    std::vector<PaimonCommitMessage::DataFile> dataFiles;
   };
 
   // Fails as Paimon Java does if the existing files of the bucket of writer
@@ -199,9 +201,26 @@ class PaimonDataSink : public hive::FileDataSink {
       std::string_view fileName,
       std::string_view bytes);
 
-  // Returns the writer of the next data file of writer 'writerIndex'.
+  // Returns the metadata of the data or changelog file 'fileName' of
+  // 'fileSize' bytes, of whose rows its writer collected 'fileMeta', as a
+  // level-0 file of new rows created now. The sequence numbers of a file of an
+  // append-only table stay unset.
+  PaimonCommitMessage::DataFile makeDataFile(
+      const std::string& fileName,
+      uint64_t fileSize,
+      const FileMeta& fileMeta) const;
+
+  // Adds 'file', which writer 'writerIndex' of a bucket of an append-only table
+  // closed, to its new files with the sequence numbers of its rows.
+  void addAppendDataFile(
+      size_t writerIndex,
+      PaimonCommitMessage::DataFile file);
+
+  // Returns the writer of the next data file of writer 'writerIndex'. Closing
+  // the file calls 'onClose' with its metadata, as makeDataFile() returns it.
   std::unique_ptr<dwio::common::Writer> createDataFileWriter(
-      size_t writerIndex);
+      size_t writerIndex,
+      PaimonMergeTreeWriter::DataFileCallback onClose);
 
   const std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle_;
   const std::shared_ptr<const PaimonConfig> paimonConfig_;

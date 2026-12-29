@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "velox/common/base/PrefixSortConfig.h"
+#include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/PaimonMergeFunction.h"
 #include "velox/dwio/common/Writer.h"
@@ -64,6 +65,9 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   static std::vector<PaimonFieldId> keyValueFieldIds(
       const PaimonInsertTableHandle& handle);
 
+  /// Takes the metadata of a data file once its writer closes it.
+  using DataFileCallback = std::function<void(PaimonCommitMessage::DataFile)>;
+
   /// @param handle The primary-key table to write to.
   /// @param firstSequenceNumber Sequence number of the first row, after those
   /// of the existing files of the bucket.
@@ -73,9 +77,10 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   /// @param nonReclaimableSection Tells whether memory may be reclaimed from
   /// the buffer.
   /// @param prefixSortConfig How the buffer sorts the rows.
-  /// @param newDataFile Returns the writer of the next data file, which takes
-  /// rows of the columns of keyValueType(). Closing the writer completes the
-  /// file.
+  /// @param newDataFileWriter Returns the writer of the next data file, which
+  /// takes rows of the columns of keyValueType(). Closing the writer completes
+  /// the file and calls the callback that the function takes with the metadata
+  /// of the file, as a level-0 file of new rows.
   /// @param dataFileBytes Returns the number of bytes written to the current
   /// data file.
   PaimonMergeTreeWriter(
@@ -85,7 +90,8 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
       memory::MemoryPool* pool,
       tsan_atomic<bool>* nonReclaimableSection,
       const common::PrefixSortConfig& prefixSortConfig,
-      std::function<std::unique_ptr<dwio::common::Writer>()> newDataFile,
+      std::function<std::unique_ptr<dwio::common::Writer>(DataFileCallback)>
+          newDataFileWriter,
       std::function<uint64_t()> dataFileBytes);
 
   ~PaimonMergeTreeWriter() override;
@@ -113,6 +119,12 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
 
   /// Returns the runtime statistics of the writers of the data files.
   folly::F14FastMap<std::string, RuntimeMetric> runtimeStats() const override;
+
+  /// Returns the metadata of the data files of new rows that the writer closed,
+  /// in order.
+  const std::vector<PaimonCommitMessage::DataFile>& dataFiles() const {
+    return dataFiles_;
+  }
 
  private:
   // Number of merged rows that the writer writes to a data file at a time. A
@@ -147,7 +159,7 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   void writeOutput();
 
   // Returns the writer of the current data file, which it opens with
-  // 'newDataFile_' if no data file is open.
+  // 'newDataFileWriter_' if no data file is open.
   dwio::common::Writer& ensureDataFile();
 
   // Closes the current data file, if any.
@@ -182,7 +194,8 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   memory::MemoryPool* const pool_;
   tsan_atomic<bool>* const nonReclaimableSection_;
   const common::PrefixSortConfig prefixSortConfig_;
-  const std::function<std::unique_ptr<dwio::common::Writer>()> newDataFile_;
+  const std::function<std::unique_ptr<dwio::common::Writer>(DataFileCallback)>
+      newDataFileWriter_;
   const std::function<uint64_t()> dataFileBytes_;
   // Merges the rows of a key of a partial-update or aggregation table. Null
   // for the other merge engines.
@@ -202,9 +215,11 @@ class PaimonMergeTreeWriter : public dwio::common::Writer {
   // files. The writer writes a bucket to several data files, one at a time:
   // each write of the buffered rows goes to data files of its own, and a data
   // file rolls over at the 'target-file-size' table option.
-  std::unique_ptr<dwio::common::Writer> dataFile_;
+  std::unique_ptr<dwio::common::Writer> dataFileWriter_;
+  // Value of dataFiles().
+  std::vector<PaimonCommitMessage::DataFile> dataFiles_;
   // Runtime statistics of the writers of the closed data files, which
-  // runtimeStats() merges with those of 'dataFile_'.
+  // runtimeStats() merges with those of 'dataFileWriter_'.
   folly::F14FastMap<std::string, RuntimeMetric> closedFileStats_;
   // Scratch state of write(), which decodes the primary key columns to check
   // for nulls and the 'rowkind.field' column to read the row kinds.

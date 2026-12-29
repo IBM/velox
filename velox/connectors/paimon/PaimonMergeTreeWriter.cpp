@@ -169,7 +169,8 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
     memory::MemoryPool* pool,
     tsan_atomic<bool>* nonReclaimableSection,
     const common::PrefixSortConfig& prefixSortConfig,
-    std::function<std::unique_ptr<dwio::common::Writer>()> newDataFile,
+    std::function<std::unique_ptr<dwio::common::Writer>(DataFileCallback)>
+        newDataFileWriter,
     std::function<uint64_t()> dataFileBytes)
     : handle_(std::move(handle)),
       primaryKeyOptions_(handle_->writeOptions().primaryKeyOptions.value()),
@@ -196,7 +197,7 @@ PaimonMergeTreeWriter::PaimonMergeTreeWriter(
       pool_(pool),
       nonReclaimableSection_(nonReclaimableSection),
       prefixSortConfig_(prefixSortConfig),
-      newDataFile_(std::move(newDataFile)),
+      newDataFileWriter_(std::move(newDataFileWriter)),
       dataFileBytes_(std::move(dataFileBytes)),
       mergeFunction_(makeMergeFunction(
           primaryKeyOptions_.mergeOptions,
@@ -467,26 +468,29 @@ void PaimonMergeTreeWriter::writeOutput() {
 }
 
 dwio::common::Writer& PaimonMergeTreeWriter::ensureDataFile() {
-  if (dataFile_ == nullptr) {
-    dataFile_ = newDataFile_();
+  if (dataFileWriter_ == nullptr) {
+    dataFileWriter_ =
+        newDataFileWriter_([this](PaimonCommitMessage::DataFile file) {
+          dataFiles_.emplace_back(std::move(file));
+        });
   }
-  return *dataFile_;
+  return *dataFileWriter_;
 }
 
 void PaimonMergeTreeWriter::closeDataFile() {
-  if (dataFile_ == nullptr) {
+  if (dataFileWriter_ == nullptr) {
     return;
   }
-  dataFile_->close();
-  mergeRuntimeStats(dataFile_->runtimeStats(), closedFileStats_);
-  dataFile_.reset();
+  dataFileWriter_->close();
+  mergeRuntimeStats(dataFileWriter_->runtimeStats(), closedFileStats_);
+  dataFileWriter_.reset();
 }
 
 std::unique_ptr<dwio::common::FileMetadata> PaimonMergeTreeWriter::close() {
   VELOX_CHECK(isFinishing());
   setState(State::kClosed);
   VELOX_CHECK_NULL(sortBuffer_);
-  VELOX_CHECK_NULL(dataFile_);
+  VELOX_CHECK_NULL(dataFileWriter_);
   return nullptr;
 }
 
@@ -496,17 +500,17 @@ void PaimonMergeTreeWriter::abort() {
   output_.reset();
   sortBuffer_.reset();
   sortPool_->release();
-  if (dataFile_ != nullptr) {
-    dataFile_->abort();
-    dataFile_.reset();
+  if (dataFileWriter_ != nullptr) {
+    dataFileWriter_->abort();
+    dataFileWriter_.reset();
   }
 }
 
 folly::F14FastMap<std::string, RuntimeMetric>
 PaimonMergeTreeWriter::runtimeStats() const {
   auto stats = closedFileStats_;
-  if (dataFile_ != nullptr) {
-    mergeRuntimeStats(dataFile_->runtimeStats(), stats);
+  if (dataFileWriter_ != nullptr) {
+    mergeRuntimeStats(dataFileWriter_->runtimeStats(), stats);
   }
   return stats;
 }

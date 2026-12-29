@@ -851,7 +851,6 @@ PaimonDataSink::KeyStatsCollector::finish() {
       .minSequenceNumber = minSequenceNumber_,
       .maxSequenceNumber = maxSequenceNumber_,
       .numDeletes = numDeletes_,
-      .numRows = numRows_,
   };
 }
 
@@ -907,6 +906,7 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
       keyCollector_->add(*rows);
     }
     addValues(*tableColumns(rows));
+    numRows_ += rows->size();
     writer_->write(data);
   }
 
@@ -922,17 +922,18 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
     setState(State::kClosed);
     auto metadata = writer_->close();
     auto stats = collector_.finish();
-    FileMeta meta{
+    FileMeta fileMeta{
+        .numRows = numRows_,
         .valueStats = std::move(stats.valueStats),
         .valueStatsColumns = std::move(stats.valueStatsColumns),
     };
     if (indexWriter_ != nullptr) {
-      meta.embeddedIndex = indexWriter_->serialize();
+      fileMeta.embeddedIndex = indexWriter_->serialize();
     }
     if (keyCollector_ != nullptr) {
-      meta.primaryKey = keyCollector_->finish();
+      fileMeta.primaryKey = keyCollector_->finish();
     }
-    onClose_(std::move(meta));
+    onClose_(std::move(fileMeta));
     return metadata;
   }
 
@@ -984,6 +985,8 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
   // Null for an append-only table.
   const std::unique_ptr<KeyStatsCollector> keyCollector_;
   ValueStatsCollector collector_;
+  // Number of rows written to the file.
+  int64_t numRows_{0};
 };
 
 PaimonDataSink::PaimonDataSink(
@@ -1085,13 +1088,55 @@ void PaimonDataSink::appendData(RowVectorPtr input) {
           std::move(children)));
 }
 
+PaimonCommitMessage::DataFile PaimonDataSink::makeDataFile(
+    const std::string& fileName,
+    uint64_t fileSize,
+    const FileMeta& fileMeta) const {
+  static const auto kEmptyRow =
+      PaimonBinaryRow::serialize(0, PaimonBinaryWriter::row(0).complete());
+  PaimonCommitMessage::DataFile dataFile;
+  dataFile.fileName = fileName;
+  dataFile.fileSize = static_cast<int64_t>(fileSize);
+  dataFile.rowCount = fileMeta.numRows;
+  dataFile.minKey = kEmptyRow;
+  dataFile.maxKey = kEmptyRow;
+  dataFile.keyStats = PaimonCommitMessage::Stats::empty();
+  dataFile.valueStats = fileMeta.valueStats;
+  dataFile.valueStatsCols = fileMeta.valueStatsColumns;
+  dataFile.embeddedIndex = fileMeta.embeddedIndex;
+  dataFile.extraFiles = fileMeta.extraFiles;
+  dataFile.schemaId = insertTableHandle_->schemaId();
+  dataFile.level = 0;
+  dataFile.creationTimeMs = localTimeNowMs();
+  dataFile.deleteRowCount = 0;
+  dataFile.fileSource = PaimonDataFile::Source::kAppend;
+  if (const auto& primaryKey = fileMeta.primaryKey) {
+    primaryKey->copyTo(dataFile);
+  }
+  return dataFile;
+}
+
+void PaimonDataSink::addAppendDataFile(
+    size_t writerIndex,
+    PaimonCommitMessage::DataFile file) {
+  auto& writer = bucketWriters_[writerIndex];
+  auto& files = writer.dataFiles;
+  // The rows of a file take the sequence numbers after those of the file
+  // before, but those of each file of a data-evolution table start from 0.
+  if (insertTableHandle_->writeOptions().dataEvolution) {
+    file.minSequenceNumber = 0;
+  } else {
+    file.minSequenceNumber = files.empty() ? writer.firstSequenceNumber
+                                           : files.back().maxSequenceNumber + 1;
+  }
+  file.maxSequenceNumber = file.minSequenceNumber + file.rowCount - 1;
+  files.emplace_back(std::move(file));
+}
+
 std::vector<std::string> PaimonDataSink::commitMessage() const {
   const auto& writeOptions = insertTableHandle_->writeOptions();
   const auto numPartitionKeys =
       static_cast<int32_t>(insertTableHandle_->partitionKeys().size());
-  const auto emptyRow =
-      PaimonBinaryRow::serialize(0, PaimonBinaryWriter::row(0).complete());
-  const auto creationTimeMs = localTimeNowMs();
   const auto version = commitMessageVersion();
   std::vector<std::string> messages;
   for (size_t i = 0; i < writerInfo_.size(); ++i) {
@@ -1107,40 +1152,13 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
     // A bucket of restored files that the table had with another number of
     // buckets fails in ensureWriter().
     message.totalBuckets = writeOptions.numBuckets;
-    // The writer closed each file that it wrote.
-    VELOX_CHECK_EQ(writer.fileMetas.size(), files.size());
-    auto sequenceNumber = writer.firstSequenceNumber;
-    for (size_t j = 0; j < files.size(); ++j) {
-      const auto& file = files[j];
-      // Each data file of a data-evolution table numbers its rows from 0.
-      if (writeOptions.dataEvolution) {
-        sequenceNumber = 0;
-      }
-      const auto numRows = static_cast<int64_t>(file.numRows);
-      PaimonCommitMessage::DataFile dataFile;
-      dataFile.fileName = file.targetFileName;
-      dataFile.fileSize = static_cast<int64_t>(file.fileSize);
-      dataFile.rowCount = numRows;
-      dataFile.minKey = emptyRow;
-      dataFile.maxKey = emptyRow;
-      dataFile.keyStats = PaimonCommitMessage::Stats::empty();
-      dataFile.valueStats = writer.fileMetas[j].valueStats;
-      dataFile.valueStatsCols = writer.fileMetas[j].valueStatsColumns;
-      dataFile.embeddedIndex = writer.fileMetas[j].embeddedIndex;
-      dataFile.extraFiles = writer.fileMetas[j].extraFiles;
-      dataFile.minSequenceNumber = sequenceNumber;
-      dataFile.maxSequenceNumber = sequenceNumber + numRows - 1;
-      dataFile.schemaId = insertTableHandle_->schemaId();
-      dataFile.level = 0;
-      dataFile.creationTimeMs = creationTimeMs;
-      dataFile.deleteRowCount = 0;
-      dataFile.fileSource = PaimonDataFile::Source::kAppend;
-      if (const auto& primaryKey = writer.fileMetas[j].primaryKey) {
-        primaryKey->copyTo(dataFile);
-      }
-      message.dataIncrement.newFiles.emplace_back(std::move(dataFile));
-      sequenceNumber += numRows;
-    }
+    const auto& newFiles = writeOptions.primaryKeyOptions.has_value()
+        ? checkedPointerCast<const PaimonMergeTreeWriter>(writers_[i].get())
+              ->dataFiles()
+        : writer.dataFiles;
+    // Each file that the writer closed has its metadata.
+    VELOX_CHECK_EQ(newFiles.size(), files.size());
+    message.dataIncrement.newFiles = newFiles;
     messages.emplace_back(version + message.serialize());
   }
   return messages;
@@ -1231,7 +1249,10 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
   VELOX_CHECK_LT(writerIndex, ioStats_.size());
   VELOX_CHECK_LT(writerIndex, bucketWriters_.size());
   if (!insertTableHandle_->writeOptions().primaryKeyOptions.has_value()) {
-    return createDataFileWriter(writerIndex);
+    return createDataFileWriter(
+        writerIndex, [this, writerIndex](PaimonCommitMessage::DataFile file) {
+          addAppendDataFile(writerIndex, std::move(file));
+        });
   }
   const auto& info = *writerInfo_[writerIndex];
   return std::make_unique<PaimonMergeTreeWriter>(
@@ -1241,12 +1262,23 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
       info.sinkPool.get(),
       info.nonReclaimableSectionHolder.get(),
       connectorQueryCtx_->prefixSortConfig(),
-      [this, writerIndex]() { return createDataFileWriter(writerIndex); },
+      [this, writerIndex](PaimonMergeTreeWriter::DataFileCallback onClose) {
+        return createDataFileWriter(
+            writerIndex,
+            [this, writerIndex, onClose = std::move(onClose)](
+                PaimonCommitMessage::DataFile file) {
+              // The writer rolls its files over itself, so rotateWriter() does
+              // not advance the number that names the next file.
+              ++writerInfo_[writerIndex]->fileSequenceNumber;
+              onClose(std::move(file));
+            });
+      },
       [this, writerIndex]() { return getCurrentFileBytes(writerIndex); });
 }
 
 std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
-    size_t writerIndex) {
+    size_t writerIndex,
+    PaimonMergeTreeWriter::DataFileCallback onClose) {
   auto& info = writerInfo_[writerIndex];
   const auto fileName = dataFileName(
       insertTableHandle_->writeOptions(),
@@ -1279,25 +1311,28 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
       *insertTableHandle_,
       storageFormat_,
       info->sinkPool.get(),
-      [this, writerIndex, fileName](FileMeta meta) {
-        if (meta.embeddedIndex.has_value() &&
-            static_cast<int64_t>(meta.embeddedIndex->size()) >
+      [this, writerIndex, fileName, onClose = std::move(onClose)](
+          FileMeta fileMeta) {
+        if (fileMeta.embeddedIndex.has_value() &&
+            static_cast<int64_t>(fileMeta.embeddedIndex->size()) >
                 insertTableHandle_->writeOptions()
                     .fileIndexInManifestThreshold) {
-          meta.extraFiles.emplace_back(
-              writeIndexFile(writerIndex, fileName, *meta.embeddedIndex));
-          meta.embeddedIndex.reset();
+          fileMeta.extraFiles.emplace_back(
+              writeIndexFile(writerIndex, fileName, *fileMeta.embeddedIndex));
+          fileMeta.embeddedIndex.reset();
         }
-        // The writer of a bucket of a primary-key table rolls its data files
-        // over itself, and writes fewer rows than it takes when keys merge.
-        if (meta.primaryKey.has_value()) {
-          auto& writerInfo = *writerInfo_[writerIndex];
-          writerInfo.currentFileWrittenRows =
-              static_cast<uint64_t>(meta.primaryKey->numRows);
-          finalizeWriterFile(writerIndex);
-          ++writerInfo.fileSequenceNumber;
-        }
-        bucketWriters_[writerIndex].fileMetas.emplace_back(std::move(meta));
+        // The size of the file is known once its writer closed it. The base
+        // class finalizes the file again after this, which does nothing.
+        auto& writerInfo = *writerInfo_[writerIndex];
+        // The writer of a bucket of a primary-key table writes fewer rows than
+        // it takes when keys merge.
+        writerInfo.currentFileWrittenRows =
+            static_cast<uint64_t>(fileMeta.numRows);
+        const auto numFiles = writerInfo.writtenFiles.size();
+        finalizeWriterFile(writerIndex);
+        VELOX_CHECK_EQ(writerInfo.writtenFiles.size(), numFiles + 1);
+        onClose(makeDataFile(
+            fileName, writerInfo.writtenFiles.back().fileSize, fileMeta));
       });
 }
 
