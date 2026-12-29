@@ -460,7 +460,8 @@ TEST_F(NimbleDataTest, setInMapDecoder) {
       streams.enqueue(inMapStream, /*lazyColumnIo=*/false),
       /*streamIndex=*/nullptr,
       &encodingFactory,
-      pool());
+      pool(),
+      ChunkedDecoder::Options{});
   NimbleData nimbleData(
       flatMapType.childAt(*keyIndex),
       streams,

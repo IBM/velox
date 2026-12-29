@@ -86,7 +86,8 @@ void bindInMapDecoder(
       std::move(inMapInput),
       /*streamIndex=*/nullptr,
       &params.encodingFactory(),
-      &params.pool());
+      &params.pool(),
+      ChunkedDecoder::Options{});
 }
 
 // Rebinds the in-map decoder and the reader of 'node', which an earlier stripe

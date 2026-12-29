@@ -819,7 +819,8 @@ class ReadWithVisitorTest : public ::testing::Test,
             streamData.data(), streamData.size()),
         nullptr,
         factory.get(),
-        pool());
+        pool(),
+        ChunkedDecoder::Options{});
     uint32_t selectedExceptions = 0;
     uint32_t skippedExceptions = 0;
     for (vector_size_t offset = 0; offset < numRows;) {
@@ -1095,7 +1096,8 @@ class ReadWithVisitorTest : public ::testing::Test,
                 streamData.data(), streamData.size()),
             nullptr,
             &ctx->encodingFactory,
-            pool());
+            pool(),
+            ChunkedDecoder::Options{});
         decoder.readWithVisitor(visitor);
       } else {
         auto params = makeReadWithVisitorParams(visitor, selectedRows, pool());

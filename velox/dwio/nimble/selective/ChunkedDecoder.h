@@ -85,19 +85,6 @@ class ChunkedDecoder {
     bool deferredDecoding{false};
   };
 
-  /// Makes a decoder of 'input' with the default options.
-  ChunkedDecoder(
-      std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
-      std::shared_ptr<index::StreamIndex> streamIndex,
-      const EncodingFactory* encodingFactory,
-      velox::memory::MemoryPool* pool)
-      : ChunkedDecoder(
-            std::move(input),
-            std::move(streamIndex),
-            encodingFactory,
-            pool,
-            Options{}) {}
-
   /// Makes a decoder of 'input' with 'options'.
   ChunkedDecoder(
       std::unique_ptr<velox::dwio::common::SeekableInputStream> input,

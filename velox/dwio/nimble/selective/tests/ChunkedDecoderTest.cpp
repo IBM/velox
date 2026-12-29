@@ -160,7 +160,8 @@ TEST_F(ChunkedDecoderTest, bufferedInput) {
       input->read(0, kFileSize, velox::dwio::common::LogType::TEST),
       nullptr,
       &encodingFactory(),
-      &pool());
+      &pool(),
+      nimble::ChunkedDecoder::Options{});
   ChunkedDecoderTestHelper helper(chunkedDecoder.get());
   helper.ensureInput(kFileSize);
   ASSERT_EQ(helper.inputData(), fileContent);
@@ -176,7 +177,8 @@ TEST_F(ChunkedDecoderTest, ensureInput) {
           data.data(), data.size(), /*block_size=*/1),
       nullptr,
       &encodingFactory(),
-      &pool());
+      &pool(),
+      ChunkedDecoder::Options{});
   ChunkedDecoderTestHelper helper(&decoder);
   auto checkNext = [&](const std::string& expected) {
     helper.ensureInput(expected.size());
@@ -256,7 +258,8 @@ TEST_F(ChunkedDecoderTest, ensureInputMemmoveSkip) {
           data.data(), data.size(), /*block_size=*/3),
       /*streamIndex=*/nullptr,
       &encodingFactory(),
-      &pool());
+      &pool(),
+      ChunkedDecoder::Options{});
   ChunkedDecoderTestHelper helper(&decoder);
 
   // Step 1: Fill the internal buffer with 9 bytes ("abcdefghi").
@@ -298,7 +301,8 @@ TEST_F(ChunkedDecoderTest, ensureInputMemmoveCompaction) {
           data.data(), data.size(), /*block_size=*/10),
       /*streamIndex=*/nullptr,
       &encodingFactory(),
-      &pool());
+      &pool(),
+      ChunkedDecoder::Options{});
   ChunkedDecoderTestHelper helper(&decoder);
 
   // Step 1: Fill buffer with 30 bytes.
@@ -338,7 +342,8 @@ TEST_F(ChunkedDecoderTest, ensureInputReallocation) {
           data.data(), data.size(), /*block_size=*/5),
       /*streamIndex=*/nullptr,
       &encodingFactory(),
-      &pool());
+      &pool(),
+      ChunkedDecoder::Options{});
   ChunkedDecoderTestHelper helper(&decoder);
 
   // Step 1: Fill buffer with 10 bytes to get initial allocation.
@@ -831,7 +836,8 @@ TEST_P(ChunkedDecoderDataTest, skipTwoChunks) {
             streamData.data(), streamData.size()),
         streamIndex,
         &encodingFactory(),
-        pool_.get());
+        pool_.get(),
+        ChunkedDecoder::Options{});
 
     // Check if we expect an error
     const auto& expectedErrorMessage = useStreamIndex()
@@ -893,7 +899,8 @@ TEST_P(ChunkedDecoderDataTest, readsCompressedChunks) {
             streamData.data(), streamData.size()),
         createTestStreamIndex(chunkInfos),
         &encodingFactory(),
-        pool_.get());
+        pool_.get(),
+        ChunkedDecoder::Options{});
 
     std::vector<int32_t> result(chunks[0].size() + chunks[1].size());
     decoder.nextIndices(
@@ -1016,7 +1023,8 @@ TEST_F(ChunkedDecoderDataTest, loadNextChunkReleasesPreviousChunk) {
               streamData.data(), streamData.size()),
           /*streamIndex=*/nullptr,
           &encodingFactory(),
-          decoderPool.get());
+          decoderPool.get(),
+          ChunkedDecoder::Options{});
       std::vector<int32_t> result(expected.size());
       decoder.nextIndices(
           result.data(), static_cast<int64_t>(result.size()), nullptr);
@@ -1066,7 +1074,8 @@ TEST_F(ChunkedDecoderDataTest, nextIndicesWithIncomingNulls) {
           streamData.data(), streamData.size()),
       /*streamIndex=*/nullptr,
       &encodingFactory(),
-      decoderPool.get());
+      decoderPool.get(),
+      ChunkedDecoder::Options{});
 
   // Reads 'numRows' rows and returns the indices of the non-null ones.
   const auto readNonNullIndices = [&](int64_t numRows) {
@@ -1195,7 +1204,8 @@ TEST_P(ChunkedDecoderDataTest, skipMultipleChunks) {
               streamData.data(), streamData.size()),
           streamIndex,
           &encodingFactory(),
-          pool_.get());
+          pool_.get(),
+          ChunkedDecoder::Options{});
 
       // Check if we expect an error
       const auto& expectedErrorMessage = useStreamIndex()
@@ -1253,7 +1263,8 @@ TEST_P(ChunkedDecoderDataTest, skipWithinCurrentChunk) {
           streamData.data(), streamData.size()),
       streamIndex,
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   // Read 10 values first
 
@@ -1294,7 +1305,8 @@ TEST_P(ChunkedDecoderDataTest, skipEntireStream) {
           streamData.data(), streamData.size()),
       streamIndex,
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   // Skip all 50 values
   decoder.skip(50);
@@ -1319,7 +1331,8 @@ TEST_P(ChunkedDecoderDataTest, rebindStream) {
           firstStream.data(), firstStream.size()),
       createTestStreamIndex(firstChunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
   std::vector<int32_t> result(2);
   decoder.nextIndices(result.data(), 2, nullptr);
   EXPECT_EQ(result, (std::vector<int32_t>{0, 1}));
@@ -1372,7 +1385,8 @@ TEST_P(ChunkedDecoderDataTest, unbindStream) {
           firstStream, &firstInputDestroyed),
       createTestStreamIndex(firstChunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
   std::vector<int32_t> result(2);
   decoder.nextIndices(result.data(), 2, nullptr);
   EXPECT_EQ(result, (std::vector<int32_t>{0, 1}));
@@ -1408,7 +1422,8 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexToStreamEndKeepsEstimates) {
           streamData.data(), streamData.size()),
       createTestStreamIndexInternal(chunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
   EXPECT_EQ(decoder.estimateRowCount(), 3);
 
   // Into the second chunk, then across the third to the end of the stream.
@@ -1437,7 +1452,8 @@ TEST_P(ChunkedDecoderDataTest, skipAndReadMixed) {
           streamData.data(), streamData.size()),
       streamIndex,
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   // Read 10 values
   std::vector<int32_t> result1(10);
@@ -1492,7 +1508,8 @@ DEBUG_ONLY_TEST_P(ChunkedDecoderDataTest, skipChunkWithIndexCheck) {
           streamData.data(), streamData.size()),
       streamIndex,
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   // Use TestValue to track skipWithIndex calls
   uint32_t skipWithIndexCount = 0;
@@ -1662,14 +1679,16 @@ TEST_F(ChunkedDecoderDataTest, fuzzer) {
             streamData.data(), streamData.size()),
         streamIndex,
         &encodingFactory(),
-        pool_.get());
+        pool_.get(),
+        ChunkedDecoder::Options{});
 
     ChunkedDecoder decoderWithoutIndex(
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
         &encodingFactory(),
-        pool_.get());
+        pool_.get(),
+        ChunkedDecoder::Options{});
 
     // Generate and execute random operations on both decoders
     const uint32_t numOps = numOpsDist(rng);
@@ -2115,7 +2134,8 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexThenEnsureLoaded) {
           streamData.data(), streamData.size()),
       createTestStreamIndexInternal(chunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
   decoder.ensureLoaded();
 
   int numCallbacks{0};
@@ -2143,7 +2163,8 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexToStreamEndDropsLazyChunkSeek) {
           streamData.data(), streamData.size()),
       createTestStreamIndexInternal(chunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   // Into the second chunk, then to the end of the stream.
   decoder.skip(4);
@@ -2173,7 +2194,8 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexToStreamEndReleasesChunk) {
           streamData.data(), streamData.size()),
       createTestStreamIndexInternal(chunkInfos),
       &encodingFactory(),
-      decoderPool.get());
+      decoderPool.get(),
+      ChunkedDecoder::Options{});
   decoder.ensureLoaded();
   ASSERT_GE(decoderPool->usedBytes(), kChunkBytes);
 
@@ -2193,7 +2215,8 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexThenAllNullRead) {
           streamData.data(), streamData.size()),
       createTestStreamIndexInternal(chunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
   decoder.skip(4);
 
   const std::vector<uint64_t> allNulls(1, velox::bits::kNull64);
@@ -2214,7 +2237,8 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexThenNextNulls) {
           streamData.data(), streamData.size()),
       createTestStreamIndexInternal(chunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
   decoder.skip(4);
 
   std::vector<uint64_t> nulls(1);
@@ -2237,7 +2261,8 @@ TEST_F(ChunkedDecoderDataTest, skipWithIndexKeepsRowCountEstimate) {
           streamData.data(), streamData.size()),
       createTestStreamIndexInternal(chunkInfos),
       &encodingFactory(),
-      pool_.get());
+      pool_.get(),
+      ChunkedDecoder::Options{});
   EXPECT_EQ(decoder.estimateRowCount(), 3);
   std::vector<int32_t> values(3);
   decoder.nextIndices(values.data(), 3, nullptr);
@@ -2258,7 +2283,11 @@ TEST_P(ChunkedDecoderDataTest, ensureLoadedAndAccessors) {
   auto input = std::make_unique<velox::dwio::common::SeekableArrayInputStream>(
       streamData.data(), streamData.size());
   ChunkedDecoder decoder(
-      std::move(input), streamIndex, &encodingFactory(), pool_.get());
+      std::move(input),
+      streamIndex,
+      &encodingFactory(),
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   EXPECT_EQ(decoder.currentEncoding(), nullptr);
   EXPECT_EQ(decoder.remainingValues(), 0);
@@ -2277,7 +2306,11 @@ TEST_P(ChunkedDecoderDataTest, skipChunkBoundaryCallback) {
   auto input = std::make_unique<velox::dwio::common::SeekableArrayInputStream>(
       streamData.data(), streamData.size());
   ChunkedDecoder decoder(
-      std::move(input), streamIndex, &encodingFactory(), pool_.get());
+      std::move(input),
+      streamIndex,
+      &encodingFactory(),
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   decoder.ensureLoaded();
 
@@ -2297,7 +2330,11 @@ TEST_P(ChunkedDecoderDataTest, hasMoreChunks) {
   auto input = std::make_unique<velox::dwio::common::SeekableArrayInputStream>(
       streamData.data(), streamData.size());
   ChunkedDecoder decoder(
-      std::move(input), streamIndex, &encodingFactory(), pool_.get());
+      std::move(input),
+      streamIndex,
+      &encodingFactory(),
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   // Before any load, there are chunks available.
   decoder.ensureLoaded();
@@ -2327,7 +2364,11 @@ TEST_P(ChunkedDecoderDataTest, ensureLoadedReloadsExhaustedChunk) {
   auto input = std::make_unique<velox::dwio::common::SeekableArrayInputStream>(
       streamData.data(), streamData.size());
   ChunkedDecoder decoder(
-      std::move(input), streamIndex, &encodingFactory(), pool_.get());
+      std::move(input),
+      streamIndex,
+      &encodingFactory(),
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   decoder.ensureLoaded();
   EXPECT_EQ(decoder.remainingValues(), 3);
@@ -2351,7 +2392,11 @@ TEST_P(ChunkedDecoderDataTest, ensureLoadedFiresCallbackOnReload) {
   auto input = std::make_unique<velox::dwio::common::SeekableArrayInputStream>(
       streamData.data(), streamData.size());
   ChunkedDecoder decoder(
-      std::move(input), streamIndex, &encodingFactory(), pool_.get());
+      std::move(input),
+      streamIndex,
+      &encodingFactory(),
+      pool_.get(),
+      ChunkedDecoder::Options{});
 
   int callbackCount = 0;
   auto onChunkBoundary = [&] {
@@ -2471,7 +2516,8 @@ class ChunkedDecoderDictTest : public ChunkedDecoderTest {
             streamData.data(), streamData.size()),
         /*streamIndex=*/nullptr,
         &encodingFactory(),
-        &pool());
+        &pool(),
+        ChunkedDecoder::Options{});
   }
 };
 
@@ -2628,7 +2674,8 @@ TEST_F(ChunkedDecoderTest, ensureInputRecordsCopyMetric) {
           data.data(), data.size(), /*block_size=*/3),
       /*streamIndex=*/nullptr,
       &encodingFactory(),
-      &pool());
+      &pool(),
+      ChunkedDecoder::Options{});
   ChunkedDecoderTestHelper helper(&decoder);
 
   ASSERT_TRUE(helper.ensureInput(5));
