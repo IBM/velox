@@ -36,6 +36,14 @@ namespace facebook::velox::functions::axiom {
 ///   first equals an entry of the second, comparing as array_contains does.
 ///   T must be comparable. A NULL array gives NULL. Compares each pair of
 ///   entries, so its cost is the product of the arrays' sizes.
+///
+/// Aggregate functions:
+/// - min_short_string(varchar x, bigint limit) -> varchar: the smallest
+///   non-null x, comparing bytes, when every non-null x is at most 'limit'
+///   bytes long; NULL when any is longer, and for no input or only NULLs.
+///   'limit' must be a constant from 0 to 32.
+/// - max_short_string(varchar x, bigint limit) -> varchar: the largest
+///   non-null x, with the same rules.
 void registerFunctions(std::string_view prefix);
 
 } // namespace facebook::velox::functions::axiom

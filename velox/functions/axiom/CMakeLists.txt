@@ -12,9 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-velox_add_library(velox_functions_axiom Register.cpp HEADERS Register.h)
+velox_add_library(
+  velox_functions_axiom
+  MinMaxShortStringAggregate.cpp
+  Register.cpp
+  HEADERS
+  MinMaxShortStringAggregate.h
+  Register.h
+)
 
-velox_link_libraries(velox_functions_axiom velox_common_base velox_function_registry Folly::folly)
+velox_link_libraries(
+  velox_functions_axiom
+  velox_common_base
+  velox_exec
+  velox_function_registry
+  Folly::folly
+)
 
 # The tests use the Presto function test utilities.
 if(${VELOX_BUILD_TESTING} AND ${VELOX_ENABLE_PRESTO_FUNCTIONS})

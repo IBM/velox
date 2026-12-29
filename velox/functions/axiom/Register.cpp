@@ -21,6 +21,7 @@
 #include "velox/common/base/CheckedArithmetic.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/Registerer.h"
+#include "velox/functions/axiom/MinMaxShortStringAggregate.h"
 
 namespace facebook::velox::functions::axiom {
 namespace {
@@ -156,6 +157,7 @@ void registerFunctions(std::string_view prefix) {
       bool,
       Array<Comparable<T1>>,
       Array<Comparable<T1>>>({name + "arrays_overlap"});
+  registerMinMaxShortStringAggregates(name);
 }
 
 } // namespace facebook::velox::functions::axiom
