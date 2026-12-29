@@ -120,7 +120,8 @@ void runNimbleWriterFuzzer() {
     // iterations at all and report a passing test that verified nothing.
     do {
       LOG(INFO) << "Starting iteration " << iteration
-                << ", seed=" << fuzzer.seed();
+                << ", seed=" << fuzzer.seed()
+                << ", deferredDecoding=" << fuzzer.deferredDecoding();
       fuzzer.run();
       fuzzer.reSeed();
       ++iteration;

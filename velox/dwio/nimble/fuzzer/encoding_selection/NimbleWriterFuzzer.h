@@ -209,6 +209,10 @@ struct PointLookupCoverage {
   /// them when it opens the file, and "lazy" reads each one on first use.
   std::map<std::string, LookupCounts> byFileStatsMode;
 
+  /// Keyed by how the reader decoded chunks: "deferred" makes the encoding of a
+  /// chunk on its first read, and "eager" when the chunk loads.
+  std::map<std::string, LookupCounts> byDecodingMode;
+
   /// Keyed by column type, such as BIGINT, then by filter kind: equal, in,
   /// atMost, atLeast, between, aboveMax, isNull or isNotNull. A lookup counts
   /// once under each of its filters.
@@ -411,6 +415,11 @@ class NimbleWriterFuzzer {
   uint64_t seed() const {
     return options_.seed;
   }
+
+  /// Returns true if the selective reads of the next run() use deferred
+  /// decoding, which makes the encoding of a chunk on its first read. Half of
+  /// the seeds do.
+  bool deferredDecoding() const;
 
   /// Candidate encoding to outcome tally, accumulated across every run().
   const std::map<EncodingType, EncodingCoverage>& coverage() const {

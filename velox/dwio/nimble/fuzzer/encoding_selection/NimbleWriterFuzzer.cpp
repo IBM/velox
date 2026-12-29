@@ -424,6 +424,18 @@ DrawnWriterSettings randomizeWriterOptions(
       break;
     }
   }
+
+  // Compresses whole chunks in some files, on top of the compression inside
+  // their encodings, so that readers decompress a chunk before they decode it.
+  if (!folly::Random::oneIn(2, rng)) {
+    options.chunkCompression = {
+        .type = folly::Random::oneIn(2, rng) ? CompressionType::Zstd
+                                             : CompressionType::Lz4,
+        .zstdLevel = static_cast<int>(1 + folly::Random::rand32(9, rng)),
+        .acceptRatio =
+            0.5f + 0.5f * static_cast<float>(folly::Random::randDouble01(rng)),
+    };
+  }
   return drawn;
 }
 
@@ -2921,6 +2933,12 @@ void NimbleWriterFuzzer::verifySchemaAndStripeGroupConsistency(
       options_.seed);
 }
 
+bool NimbleWriterFuzzer::deferredDecoding() const {
+  const uint64_t hash = folly::hash::hash_combine(
+      options_.seed, std::string_view{"deferredDecoding"});
+  return hash % 2 == 1;
+}
+
 void NimbleWriterFuzzer::readAndVerify(
     const std::string& file,
     const RowTypePtr& schema,
@@ -3014,6 +3032,7 @@ void NimbleWriterFuzzer::readAndVerify(
     // Covers the reads that nimble_scan_fast_path turns on, such as Constant
     // chunks read in bulk.
     rowOptions.setNimbleScanFastPath(true);
+    rowOptions.setNimbleDeferredDecoding(deferredDecoding());
     auto rowReader = reader->createRowReader(rowOptions);
 
     auto result = velox::BaseVector::create(schema, 0, leafPool_.get());
@@ -3777,6 +3796,9 @@ void NimbleWriterFuzzer::verifyPointLookup(
   // Covers the reads that nimble_scan_fast_path turns on: a Constant chunk's
   // filter is tested once, and an IS NULL filter reads only the null bits.
   rowOptions.setNimbleScanFastPath(true);
+
+  // A point lookup skips most rows, which deferred decoding does not decode.
+  rowOptions.setNimbleDeferredDecoding(deferredDecoding());
   auto rowReader = reader->createRowReader(rowOptions);
 
   size_t numRowsRead{0};
@@ -3826,6 +3848,8 @@ void NimbleWriterFuzzer::verifyPointLookup(
   };
   record(pointLookupCoverage_.byNumColumns[filters.size()]);
   record(pointLookupCoverage_.byFileStatsMode[std::string{fileStatsMode}]);
+  record(pointLookupCoverage_
+             .byDecodingMode[deferredDecoding() ? "deferred" : "eager"]);
   for (const auto& [column, lookup] : filters) {
     record(pointLookupCoverage_.byType[schema->childAt(column)->toString()]
                                       [std::string{lookup.kind}]);
@@ -4614,6 +4638,11 @@ void NimbleWriterFuzzer::logPointLookupCoverage() const {
   for (const auto& [mode, counts] : pointLookupCoverage_.byFileStatsMode) {
     byFileStatsMode.push_back(formatCounts(mode, counts));
   }
+  std::vector<std::string> byDecodingMode;
+  byDecodingMode.reserve(pointLookupCoverage_.byDecodingMode.size());
+  for (const auto& [mode, counts] : pointLookupCoverage_.byDecodingMode) {
+    byDecodingMode.push_back(formatCounts(mode, counts));
+  }
   std::vector<std::string> typeLines;
   for (const auto& [type, byKind] : pointLookupCoverage_.byType) {
     std::vector<std::string> kinds;
@@ -4627,6 +4656,7 @@ void NimbleWriterFuzzer::logPointLookupCoverage() const {
       "\nPoint lookup coverage:\n"
       "  columnsPerLookup: {}\n"
       "  fileStatsModes: {}\n"
+      "  decodingModes: {}\n"
       "  matchedRowsPerLookup:\n{}\n"
       "  filtersByType:\n{}",
       byNumColumns.empty() ? std::string{"none"}
@@ -4634,6 +4664,9 @@ void NimbleWriterFuzzer::logPointLookupCoverage() const {
       byFileStatsMode.empty()
           ? std::string{"none"}
           : fmt::format("{}", fmt::join(byFileStatsMode, " ")),
+      byDecodingMode.empty()
+          ? std::string{"none"}
+          : fmt::format("{}", fmt::join(byDecodingMode, " ")),
       formatKeyedCountBuckets(
           pointLookupCoverage_.lookupsByMatchedRows, kMaxMatchedRowsBucket),
       typeLines.empty() ? std::string{"    none"}

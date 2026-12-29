@@ -297,6 +297,7 @@ class FsstReaderFuzzerTest : public ::testing::TestWithParam<bool> {
       bool cache,
       bool preserve,
       bool fastPath,
+      bool deferredDecoding,
       uint32_t batchSize) {
     auto spec = std::make_shared<dwio::common::ScanSpec>("root");
     spec->addField("id", 0);
@@ -325,6 +326,7 @@ class FsstReaderFuzzerTest : public ::testing::TestWithParam<bool> {
     rowOptions.setNimbleFsstDecodeRepeatedPayloads(cache);
     rowOptions.setNimblePreserveDictionaryEncoding(preserve);
     rowOptions.setNimbleScanFastPath(fastPath);
+    rowOptions.setNimbleDeferredDecoding(deferredDecoding);
     auto rows = reader->createRowReader(rowOptions);
     const auto resultType = project
         ? ROW({{"id", BIGINT()}, {"value", VARCHAR()}})
@@ -378,11 +380,13 @@ void FsstReaderFuzzerTest::runFilteredReads(CompressionType compressionType) {
     const bool sparse = rng() % 2;
     const bool preserve = (iteration / 2) % 2;
     const bool fastPath = (iteration / 4) % 2;
+    const bool deferredDecoding = (iteration / 8) % 2;
     SCOPED_TRACE(
         ::testing::Message()
         << "seed=" << seed << " iteration=" << iteration << " dictionary="
         << GetParam() << " project=" << project << " sparse=" << sparse
-        << " preserve=" << preserve << " fastPath=" << fastPath);
+        << " preserve=" << preserve << " fastPath=" << fastPath
+        << " deferredDecoding=" << deferredDecoding);
     Buffer stringsBuffer(*pool_);
     std::vector<VectorPtr> batches;
     std::vector<std::optional<std::string>> source;
@@ -491,6 +495,7 @@ void FsstReaderFuzzerTest::runFilteredReads(CompressionType compressionType) {
               cache,
               preserve,
               fastPath,
+              deferredDecoding,
               batchSize),
           expected);
     }
@@ -504,6 +509,7 @@ void FsstReaderFuzzerTest::runFilteredReads(CompressionType compressionType) {
             false,
             false,
             false,
+            deferredDecoding,
             batchSize),
         expected);
   }
@@ -586,6 +592,7 @@ void FsstReaderFuzzerTest::runCorruptedDecodedLengths() {
 
     const bool preserve = iteration % 2;
     const bool fastPath = (iteration / 2) % 2;
+    const bool deferredDecoding = (iteration / 4) % 2;
     const uint32_t batchSize = iteration % 3 == 0 ? 1 : chunkRows * 3;
     const auto readAll = [&](const std::string& contents) {
       return read(
@@ -597,6 +604,7 @@ void FsstReaderFuzzerTest::runCorruptedDecodedLengths() {
           /*cache=*/false,
           preserve,
           fastPath,
+          deferredDecoding,
           batchSize);
     };
 
