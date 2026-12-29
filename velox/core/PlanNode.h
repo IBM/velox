@@ -2937,56 +2937,6 @@ class PartitionedOutputNode : public PlanNode {
       ShuffleOptions shuffleOptions,
       PlanNodePtr source);
 
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  static std::shared_ptr<PartitionedOutputNode> broadcast(
-      const PlanNodeId& id,
-      int numPartitions,
-      RowTypePtr outputType,
-      std::string serdeKind,
-      std::string transportKind,
-      PlanNodePtr source) {
-    return broadcast(
-        id,
-        numPartitions,
-        std::move(outputType),
-        ShuffleOptions{
-            .transportKind = std::move(transportKind),
-            .serdeKind = std::move(serdeKind)},
-        std::move(source));
-  }
-
-  static std::shared_ptr<PartitionedOutputNode> arbitrary(
-      const PlanNodeId& id,
-      RowTypePtr outputType,
-      std::string serdeKind,
-      std::string transportKind,
-      PlanNodePtr source) {
-    return arbitrary(
-        id,
-        std::move(outputType),
-        ShuffleOptions{
-            .transportKind = std::move(transportKind),
-            .serdeKind = std::move(serdeKind)},
-        std::move(source));
-  }
-
-  static std::shared_ptr<PartitionedOutputNode> single(
-      const PlanNodeId& id,
-      RowTypePtr outputType,
-      std::string serdeKind,
-      std::string transportKind,
-      PlanNodePtr source) {
-    return single(
-        id,
-        std::move(outputType),
-        ShuffleOptions{
-            .transportKind = std::move(transportKind),
-            .serdeKind = std::move(serdeKind)},
-        std::move(source));
-  }
-#endif
-
   class Builder {
    public:
     Builder() = default;
