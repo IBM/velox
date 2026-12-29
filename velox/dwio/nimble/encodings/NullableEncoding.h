@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <span>
+#include <string_view>
 #include <utility>
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Types.h"
@@ -168,9 +170,35 @@ class NullableEncoding final
       Buffer& buffer,
       const Encoding::Options& options);
 
+  // Returns the non-null values child, making it on first use and skipping
+  // the values that earlier skips and nulls reads consumed.
+  Encoding& values() const;
+
+  // Skips 'count' non-null values, or counts them while the child is not made.
+  void skipValues(uint32_t count);
+
   // One bit for each row. A true bit represents a row with a non-null value.
   const char* bitmap_{};
-  std::unique_ptr<Encoding> nonNullValues_;
+
+  // With deferred values, made, or rebound to 'nonNullsData_', on first use by
+  // values().
+  mutable std::unique_ptr<Encoding> nonNullValues_;
+
+  // --- Deferred values (Encoding::Options::deferredDecoding) ---
+  // Data of the non-null values child before values() makes or rebinds it.
+  std::string_view nonNullsData_;
+
+  // Makes the string buffers of the non-null values child.
+  std::function<void*(uint32_t)> stringBufferFactory_;
+
+  // Non-null values that skips and nulls reads consumed before the child was
+  // made.
+  mutable uint32_t pendingValueSkips_{0};
+
+  // True until values() makes or rebinds the values child for
+  // 'nonNullsData_'. Until then, 'nonNullValues_' may hold the child of the
+  // data before the last rebind().
+  mutable bool valuesDeferred_{false};
   std::unique_ptr<Encoding> nulls_;
   uint32_t row_ = 0;
 
@@ -196,8 +224,16 @@ NullableEncoding<T>::NullableEncoding(
       nonNullBitsBuffer_(this->template getVectorBuffer<uint64_t>()) {
   const char* pos = data.data() + this->dataOffset();
   const uint32_t nonNullsBytes = encoding::readUint32(pos);
-  nonNullValues_ = EncodingFactory().create(
-      *this->pool_, {pos, nonNullsBytes}, stringBufferFactory, options);
+  if (options.deferredDecoding) {
+    // values() makes the child when something first reads values, so that
+    // reads of the nulls alone never decode the values.
+    nonNullsData_ = {pos, nonNullsBytes};
+    stringBufferFactory_ = stringBufferFactory;
+    valuesDeferred_ = true;
+  } else {
+    nonNullValues_ = EncodingFactory().create(
+        *this->pool_, {pos, nonNullsBytes}, stringBufferFactory, options);
+  }
   pos += nonNullsBytes;
   nulls_ = EncodingFactory().create(
       *this->pool_,
@@ -210,12 +246,50 @@ NullableEncoding<T>::NullableEncoding(
 
 template <typename T>
 uint32_t NullableEncoding<T>::nullCount() const {
-  return nulls_->rowCount() - nonNullValues_->rowCount();
+  if (!valuesDeferred_) {
+    return nulls_->rowCount() - nonNullValues_->rowCount();
+  }
+
+  // Reads the row count of the deferred values child from its prefix, which
+  // consume() checks first, so that the values payload stays compressed.
+  std::string_view valuesData{nonNullsData_};
+  const std::string_view prefix =
+      EncodingPrefix::consume(valuesData, this->options_.useVarintRowCount);
+  return nulls_->rowCount() -
+      EncodingPrefix::readRowCount(prefix, this->options_.useVarintRowCount);
 }
 
 template <typename T>
 const Encoding* NullableEncoding<T>::nonNulls() const {
-  return nonNullValues_.get();
+  return &values();
+}
+
+template <typename T>
+Encoding& NullableEncoding<T>::values() const {
+  if (valuesDeferred_) [[unlikely]] {
+    // Rebinds the child of earlier data, as rebindChild() does, so that it
+    // keeps its buffers.
+    if (nonNullValues_ == nullptr ||
+        !nonNullValues_->rebind(nonNullsData_, stringBufferFactory_)) {
+      nonNullValues_ = EncodingFactory().create(
+          *this->pool_, nonNullsData_, stringBufferFactory_, this->options_);
+    }
+    valuesDeferred_ = false;
+    if (pendingValueSkips_ > 0) {
+      nonNullValues_->skip(pendingValueSkips_);
+      pendingValueSkips_ = 0;
+    }
+  }
+  return *nonNullValues_;
+}
+
+template <typename T>
+void NullableEncoding<T>::skipValues(uint32_t count) {
+  if (valuesDeferred_) {
+    pendingValueSkips_ += count;
+  } else {
+    nonNullValues_->skip(count);
+  }
 }
 
 template <typename T>
@@ -226,7 +300,11 @@ bool NullableEncoding<T>::isNullable() const {
 template <typename T>
 void NullableEncoding<T>::reset() {
   row_ = 0;
-  nonNullValues_->reset();
+  if (valuesDeferred_) {
+    pendingValueSkips_ = 0;
+  } else {
+    nonNullValues_->reset();
+  }
   nulls_->reset();
 }
 
@@ -236,8 +314,17 @@ bool NullableEncoding<T>::rebindImpl(
     const std::function<void*(uint32_t)>& stringBufferFactory) {
   const char* pos = data.data() + this->dataOffset();
   const uint32_t nonNullsBytes = encoding::readUint32(pos);
-  nonNullValues_ = this->rebindChild(
-      {pos, nonNullsBytes}, stringBufferFactory, std::move(nonNullValues_));
+  if (this->options_.deferredDecoding) {
+    // As in the constructor, values() makes or rebinds the child on the first
+    // read of values.
+    nonNullsData_ = {pos, nonNullsBytes};
+    stringBufferFactory_ = stringBufferFactory;
+    pendingValueSkips_ = 0;
+    valuesDeferred_ = true;
+  } else {
+    nonNullValues_ = this->rebindChild(
+        {pos, nonNullsBytes}, stringBufferFactory, std::move(nonNullValues_));
+  }
   pos += nonNullsBytes;
   nulls_ = this->rebindChild(
       {pos, static_cast<size_t>(data.data() + data.size() - pos)},
@@ -255,7 +342,7 @@ void NullableEncoding<T>::skip(uint32_t rowCount) {
   nulls_->materialize(rowCount, nullBuffer_.data());
   const uint32_t nonNullCount =
       std::accumulate(nullBuffer_.begin(), nullBuffer_.end(), 0U);
-  nonNullValues_->skip(nonNullCount);
+  skipValues(nonNullCount);
 }
 
 template <typename T>
@@ -264,7 +351,7 @@ void NullableEncoding<T>::readNulls(
     uint64_t* nulls,
     int begin) {
   nulls_->materializeBoolsAsBits(rowCount, nulls, begin);
-  nonNullValues_->skip(
+  skipValues(
       static_cast<uint32_t>(velox::bits::countBits(
           nulls, begin, begin + static_cast<int>(rowCount))));
 }
@@ -278,7 +365,7 @@ void NullableEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
   nulls_->materialize(rowCount, nullBuffer_.data());
   const uint32_t nonNullCount =
       std::accumulate(nullBuffer_.begin(), nullBuffer_.end(), 0U);
-  nonNullValues_->materialize(nonNullCount, buffer);
+  values().materialize(nonNullCount, buffer);
 
   if (nonNullCount != rowCount) {
     physicalType* output = static_cast<physicalType*>(buffer) + rowCount - 1;
@@ -338,7 +425,7 @@ uint32_t NullableEncoding<T>::contiguousRead(
       velox::bits::countBits(nonNullBits, 0, static_cast<int32_t>(rowCount)));
 
   auto* output = static_cast<physicalType*>(buffer) + offset;
-  nonNullValues_->materialize(nonNullCount, output);
+  values().materialize(nonNullCount, output);
   if (nonNullCount == rowCount) {
     return nonNullCount;
   }
@@ -387,7 +474,7 @@ uint32_t NullableEncoding<T>::scatteredRead(
   if (offset > 0) {
     buffer = static_cast<physicalType*>(buffer) + offset;
   }
-  nonNullValues_->materialize(nonNullCount, buffer);
+  values().materialize(nonNullCount, buffer);
 
   const auto scatterSize = scatterOutputBitmap.size() - offset;
   NIMBLE_CHECK_GE(
@@ -499,7 +586,7 @@ void NullableEncoding<T>::readWithVisitor(
     V& visitor,
     ReadWithVisitorParams& params) {
   materializeNullsForVisitor(visitor, params);
-  callReadWithVisitor(*nonNullValues_, visitor, params);
+  callReadWithVisitor(values(), visitor, params);
 }
 
 template <typename T>
@@ -513,10 +600,11 @@ void NullableEncoding<T>::readIndicesWithVisitor(
   NIMBLE_CHECK(
       !V::kHasHook, "readIndicesWithVisitor does not support value hooks");
   materializeNullsForVisitor(visitor, params);
-  if (nonNullValues_->dataType() == TypeTraits<T>::dataType) {
-    callReadIndicesWithVisitor<T>(*nonNullValues_, visitor, params);
+  Encoding& nonNullValues = values();
+  if (nonNullValues.dataType() == TypeTraits<T>::dataType) {
+    callReadIndicesWithVisitor<T>(nonNullValues, visitor, params);
   } else {
-    callReadIndicesWithVisitor<physicalType>(*nonNullValues_, visitor, params);
+    callReadIndicesWithVisitor<physicalType>(nonNullValues, visitor, params);
   }
 }
 
@@ -666,10 +754,15 @@ std::string_view NullableEncoding<T>::slice(
 template <typename T>
 std::string NullableEncoding<T>::debugString(int offset) const {
   std::string log = Encoding::debugString(offset);
+
+  // Leaves a deferred values child unmade, so that logging a read of the nulls
+  // neither decompresses nor checks values that the read does not use.
   log += fmt::format(
       "\n{}non-null child:\n{}",
       std::string(offset + 2, ' '),
-      nonNullValues_->debugString(offset + 4));
+      valuesDeferred_
+          ? fmt::format("{}<deferred>", std::string(offset + 4, ' '))
+          : nonNullValues_->debugString(offset + 4));
   log += fmt::format(
       "\n{}null child:\n{}",
       std::string(offset + 2, ' '),

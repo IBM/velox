@@ -286,40 +286,52 @@ TYPED_TEST(NullableEncodingTest, readNulls) {
                   totalLength, this->pool_.get()));
           return buffer->template asMutable<void>();
         };
-        auto encoding = nimble::test::Encoder<nimble::NullableEncoding<E>>::
-            createNullableEncoding(
-                *this->buffer_,
-                data,
-                nulls,
-                stringBufferFactory,
-                nimble::CompressionType::Uncompressed,
-                options);
-        const uint32_t rowCount = encoding->rowCount();
 
-        // Two calls, so the second starts where the first left off.
-        const uint32_t blockSize = rowCount / 3;
-        const uint32_t numRead = 2 * blockSize;
-        std::vector<uint64_t> bits(
-            velox::bits::nwords(kBegin + numRead) + 1, kPattern);
-        encoding->readNulls(blockSize, bits.data(), kBegin);
-        encoding->readNulls(blockSize, bits.data(), kBegin + blockSize);
-        for (uint32_t row = 0; row < numRead; ++row) {
-          ASSERT_EQ(
-              velox::bits::isBitSet(bits.data(), kBegin + row), nulls[row])
-              << "row " << row;
-        }
-        for (uint64_t bit = 0; bit < 64 * bits.size(); ++bit) {
-          if (bit < kBegin || bit >= kBegin + numRead) {
-            ASSERT_EQ(velox::bits::isBitSet(bits.data(), bit), patternBit(bit))
-                << "bit " << bit;
+        // With deferred decoding, the nulls reads skip the values before the
+        // values child is made, and materialize() makes it at the right row.
+        for (const bool deferredDecoding : {false, true}) {
+          SCOPED_TRACE(
+              ::testing::Message() << "deferredDecoding=" << deferredDecoding);
+          nimble::Encoding::Options encodingOptions{options};
+          encodingOptions.deferredDecoding = deferredDecoding;
+          auto encoding = nimble::test::Encoder<nimble::NullableEncoding<E>>::
+              createNullableEncoding(
+                  *this->buffer_,
+                  data,
+                  nulls,
+                  stringBufferFactory,
+                  nimble::CompressionType::Uncompressed,
+                  encodingOptions);
+          const uint32_t rowCount = encoding->rowCount();
+          EXPECT_EQ(encoding->nullCount(), rowCount - data.size());
+
+          // Two calls, so the second starts where the first left off.
+          const uint32_t blockSize = rowCount / 3;
+          const uint32_t numRead = 2 * blockSize;
+          std::vector<uint64_t> bits(
+              velox::bits::nwords(kBegin + numRead) + 1, kPattern);
+          encoding->readNulls(blockSize, bits.data(), kBegin);
+          encoding->readNulls(blockSize, bits.data(), kBegin + blockSize);
+          for (uint32_t row = 0; row < numRead; ++row) {
+            ASSERT_EQ(
+                velox::bits::isBitSet(bits.data(), kBegin + row), nulls[row])
+                << "row " << row;
           }
-        }
+          for (uint64_t bit = 0; bit < 64 * bits.size(); ++bit) {
+            if (bit < kBegin || bit >= kBegin + numRead) {
+              ASSERT_EQ(
+                  velox::bits::isBitSet(bits.data(), bit), patternBit(bit))
+                  << "bit " << bit;
+            }
+          }
 
-        const uint32_t numRest = rowCount - numRead;
-        nimble::Vector<E> rest(this->pool_.get(), numRest);
-        encoding->materialize(numRest, rest.data());
-        for (uint32_t i = 0; i < numRest; ++i) {
-          ASSERT_EQ(rest[i], spreadData[numRead + i]) << "row " << numRead + i;
+          const uint32_t numRest = rowCount - numRead;
+          nimble::Vector<E> rest(this->pool_.get(), numRest);
+          encoding->materialize(numRest, rest.data());
+          for (uint32_t i = 0; i < numRest; ++i) {
+            ASSERT_EQ(rest[i], spreadData[numRead + i])
+                << "row " << numRead + i;
+          }
         }
       }
     }
@@ -838,6 +850,263 @@ TEST_F(NullableEncodingSliceTest, readNullsWithoutNullableEncoding) {
   std::array<int32_t, 2> rest{};
   encoding->materialize(rest.size(), rest.data());
   EXPECT_EQ(rest, (std::array<int32_t, 2>{40, 50}));
+}
+
+// With deferred decoding, rebind() leaves the values child to the first read
+// of values, as the constructor does. Reads of the nulls of rebound data then
+// decompress no values, and the first read of values makes the child, or
+// rebinds the one made for the earlier data.
+TEST_F(NullableEncodingSliceTest, deferredDecodingRebindKeepsValuesDeferred) {
+  constexpr uint32_t kNumRows{1'000};
+  nimble::Vector<bool> nonNulls{pool_.get()};
+  nimble::Vector<int32_t> firstValues{pool_.get()};
+  nimble::Vector<int32_t> secondValues{pool_.get()};
+  for (uint32_t row = 0; row < kNumRows; ++row) {
+    const bool nonNull = row % 3 != 0;
+    nonNulls.push_back(nonNull);
+    if (nonNull) {
+      firstValues.push_back(static_cast<int32_t>(row % 10));
+      secondValues.push_back(static_cast<int32_t>(row % 10 + 100));
+    }
+  }
+  const auto expected =
+      spreadNullsIntoData<int32_t>(*pool_, secondValues, nonNulls);
+  const auto noStringBuffers = [](uint32_t /*totalLength*/) -> void* {
+    return nullptr;
+  };
+
+  for (const bool deferredDecoding : {false, true}) {
+    for (const bool readFirstValues : {false, true}) {
+      SCOPED_TRACE(
+          testing::Message() << "deferredDecoding=" << deferredDecoding
+                             << " readFirstValues=" << readFirstValues);
+      velox::dwio::common::DecodingStats stats;
+      nimble::Encoding::Options options;
+      options.deferredDecoding = deferredDecoding;
+      options.decodingStats = &stats;
+
+      // Both children compress well, so making or rebinding a child
+      // decompresses its payload once.
+      nimble::Buffer buffer{*pool_};
+      using Encoder = nimble::test::Encoder<nimble::NullableEncoding<int32_t>>;
+      const std::string_view firstEncoded = Encoder::encodeNullable(
+          buffer, firstValues, nonNulls, nimble::CompressionType::Zstd);
+      const std::string_view secondEncoded = Encoder::encodeNullable(
+          buffer, secondValues, nonNulls, nimble::CompressionType::Zstd);
+      nimble::NullableEncoding<int32_t> encoding{
+          *pool_, firstEncoded, noStringBuffers, options};
+      nimble::Vector<int32_t> output{pool_.get(), kNumRows};
+      if (readFirstValues) {
+        encoding.materialize(kNumRows, output.data());
+      }
+
+      ASSERT_TRUE(encoding.rebind(secondEncoded, noStringBuffers));
+      std::vector<uint64_t> nulls(velox::bits::nwords(kNumRows));
+      encoding.readNulls(kNumRows, nulls.data(), /*begin=*/0);
+      for (uint32_t row = 0; row < kNumRows; ++row) {
+        ASSERT_EQ(velox::bits::isBitSet(nulls.data(), row), nonNulls[row])
+            << "row " << row;
+      }
+      EXPECT_EQ(encoding.nullCount(), kNumRows - secondValues.size());
+
+      // Without deferred decoding, the constructor and rebind() decompress
+      // both children of both payloads.
+      const uint64_t nullsReadDecompressions =
+          deferredDecoding ? 2 + (readFirstValues ? 1 : 0) : 4;
+      EXPECT_EQ(stats.decompressCPUTimeNanos.count(), nullsReadDecompressions);
+
+      encoding.reset();
+      encoding.materialize(kNumRows, output.data());
+      for (uint32_t row = 0; row < kNumRows; ++row) {
+        if (nonNulls[row]) {
+          ASSERT_EQ(output[row], expected[row]) << "row " << row;
+        }
+      }
+      EXPECT_EQ(
+          stats.decompressCPUTimeNanos.count(),
+          nullsReadDecompressions + (deferredDecoding ? 1 : 0));
+    }
+  }
+}
+
+// After rebind(), reads of the nulls or skips count the values they pass
+// while the values child is deferred, and the first read of values rebinds the
+// child made for the earlier data and skips it to the right row.
+TEST_F(NullableEncodingSliceTest, deferredDecodingRebindSkipsReusedChild) {
+  constexpr uint32_t kNumRows{1'000};
+  constexpr uint32_t kNumPassed{400};
+  nimble::Vector<bool> nonNulls{pool_.get()};
+  nimble::Vector<int32_t> firstValues{pool_.get()};
+  nimble::Vector<int32_t> secondValues{pool_.get()};
+  for (uint32_t row = 0; row < kNumRows; ++row) {
+    const bool nonNull = row % 3 != 0;
+    nonNulls.push_back(nonNull);
+    if (nonNull) {
+      firstValues.push_back(static_cast<int32_t>(row % 10));
+      secondValues.push_back(static_cast<int32_t>(row % 10 + 100));
+    }
+  }
+  const auto expected =
+      spreadNullsIntoData<int32_t>(*pool_, secondValues, nonNulls);
+  const auto noStringBuffers = [](uint32_t /*totalLength*/) -> void* {
+    return nullptr;
+  };
+
+  for (const bool deferredDecoding : {false, true}) {
+    for (const bool skip : {false, true}) {
+      SCOPED_TRACE(
+          testing::Message()
+          << "deferredDecoding=" << deferredDecoding << " skip=" << skip);
+      nimble::Encoding::Options options;
+      options.deferredDecoding = deferredDecoding;
+      nimble::Buffer buffer{*pool_};
+      using Encoder = nimble::test::Encoder<nimble::NullableEncoding<int32_t>>;
+      const std::string_view firstEncoded = Encoder::encodeNullable(
+          buffer, firstValues, nonNulls, nimble::CompressionType::Zstd);
+      const std::string_view secondEncoded = Encoder::encodeNullable(
+          buffer, secondValues, nonNulls, nimble::CompressionType::Zstd);
+      nimble::NullableEncoding<int32_t> encoding{
+          *pool_, firstEncoded, noStringBuffers, options};
+      nimble::Vector<int32_t> output{pool_.get(), kNumRows};
+      encoding.materialize(kNumRows, output.data());
+
+      ASSERT_TRUE(encoding.rebind(secondEncoded, noStringBuffers));
+      if (skip) {
+        encoding.skip(kNumPassed);
+      } else {
+        std::vector<uint64_t> nulls(velox::bits::nwords(kNumPassed));
+        encoding.readNulls(kNumPassed, nulls.data(), /*begin=*/0);
+      }
+      encoding.materialize(kNumRows - kNumPassed, output.data());
+      for (uint32_t row = kNumPassed; row < kNumRows; ++row) {
+        if (nonNulls[row]) {
+          ASSERT_EQ(output[row - kNumPassed], expected[row]) << "row " << row;
+        }
+      }
+    }
+  }
+}
+
+// With deferred decoding, nullCount() reads the row count of the values child
+// from its prefix. A values child too short for its prefix fails as a corrupt
+// file, as making the child does without deferred decoding, instead of reading
+// bytes of the nulls child as the row count.
+TEST_F(NullableEncodingSliceTest, deferredDecodingNullCountChecksValuesPrefix) {
+  constexpr uint32_t kNumRows{100};
+  nimble::Vector<bool> nonNulls{pool_.get()};
+  nimble::Vector<int32_t> values{pool_.get()};
+  for (uint32_t row = 0; row < kNumRows; ++row) {
+    nonNulls.push_back(row % 3 != 0);
+    if (nonNulls.back()) {
+      values.push_back(static_cast<int32_t>(row));
+    }
+  }
+  const auto noStringBuffers = [](uint32_t /*totalLength*/) -> void* {
+    return nullptr;
+  };
+
+  for (const bool useVarintRowCount : {false, true}) {
+    SCOPED_TRACE(
+        testing::Message() << "useVarintRowCount=" << useVarintRowCount);
+    nimble::Encoding::Options options{.useVarintRowCount = useVarintRowCount};
+    nimble::Buffer buffer{*pool_};
+    using Encoder = nimble::test::Encoder<nimble::NullableEncoding<int32_t>>;
+    const std::string_view encoded = Encoder::encodeNullable(
+        buffer,
+        values,
+        nonNulls,
+        nimble::CompressionType::Uncompressed,
+        options);
+
+    // The Nullable prefix, the byte size of the values child, the values child
+    // and the nulls child follow each other. The copy keeps one byte of the
+    // values child.
+    const uint32_t prefixSize =
+        nimble::EncodingPrefix::prefixSize(encoded, useVarintRowCount);
+    const char* pos = encoded.data() + prefixSize;
+    const uint32_t valuesBytes = nimble::encoding::readUint32(pos);
+    const uint32_t truncatedBytes{1};
+    std::string truncated{encoded.substr(0, prefixSize)};
+    truncated.append(
+        reinterpret_cast<const char*>(&truncatedBytes), sizeof(truncatedBytes));
+    truncated.append(pos, truncatedBytes);
+    truncated.append(
+        pos + valuesBytes,
+        encoded.data() + encoded.size() - (pos + valuesBytes));
+
+    options.deferredDecoding = false;
+    NIMBLE_ASSERT_FILE_THROW(
+        (std::make_unique<nimble::NullableEncoding<int32_t>>(
+            *pool_, truncated, noStringBuffers, options)),
+        "Truncated encoding prefix");
+
+    options.deferredDecoding = true;
+    nimble::NullableEncoding<int32_t> encoding{
+        *pool_, truncated, noStringBuffers, options};
+    NIMBLE_ASSERT_FILE_THROW(encoding.nullCount(), "Truncated encoding prefix");
+  }
+}
+
+// While the values child is deferred, debugString() shows it as deferred
+// rather than making it. Verbose logging of a nulls-only read then adds no
+// decompression, and does not fail on a values payload that the read never
+// uses.
+TEST_F(
+    NullableEncodingSliceTest,
+    deferredDecodingDebugStringLeavesValuesDeferred) {
+  constexpr uint32_t kNumRows{1'000};
+  nimble::Vector<bool> nonNulls{pool_.get()};
+  nimble::Vector<int32_t> values{pool_.get()};
+  for (uint32_t row = 0; row < kNumRows; ++row) {
+    nonNulls.push_back(row % 3 != 0);
+    if (nonNulls.back()) {
+      values.push_back(static_cast<int32_t>(row % 10));
+    }
+  }
+  const auto noStringBuffers = [](uint32_t /*totalLength*/) -> void* {
+    return nullptr;
+  };
+  nimble::Buffer buffer{*pool_};
+  using Encoder = nimble::test::Encoder<nimble::NullableEncoding<int32_t>>;
+  const std::string_view encoded = Encoder::encodeNullable(
+      buffer, values, nonNulls, nimble::CompressionType::Zstd);
+  velox::dwio::common::DecodingStats stats;
+  nimble::Encoding::Options options;
+  options.deferredDecoding = true;
+  options.decodingStats = &stats;
+
+  {
+    nimble::NullableEncoding<int32_t> encoding{
+        *pool_, encoded, noStringBuffers, options};
+    const uint64_t decompressions = stats.decompressCPUTimeNanos.count();
+    EXPECT_NE(
+        encoding.debugString(/*offset=*/0).find("<deferred>"),
+        std::string::npos);
+    EXPECT_EQ(stats.decompressCPUTimeNanos.count(), decompressions);
+  }
+
+  // The values child of a removed encoding type fails when it is made.
+  const uint32_t valuesOffset =
+      nimble::EncodingPrefix::prefixSize(encoded, options.useVarintRowCount) +
+      sizeof(uint32_t);
+  std::string corrupt{encoded};
+  corrupt[valuesOffset + nimble::EncodingPrefix::kEncodingTypeOffset] =
+      static_cast<char>(nimble::kRemovedBitRangeSplitEncodingType);
+  nimble::NullableEncoding<int32_t> encoding{
+      *pool_, corrupt, noStringBuffers, options};
+  EXPECT_NE(
+      encoding.debugString(/*offset=*/0).find("<deferred>"), std::string::npos);
+  std::vector<uint64_t> nulls(velox::bits::nwords(kNumRows));
+  encoding.readNulls(kNumRows, nulls.data(), /*begin=*/0);
+  for (uint32_t row = 0; row < kNumRows; ++row) {
+    ASSERT_EQ(velox::bits::isBitSet(nulls.data(), row), nonNulls[row])
+        << "row " << row;
+  }
+  encoding.reset();
+  nimble::Vector<int32_t> output{pool_.get(), kNumRows};
+  NIMBLE_ASSERT_FILE_THROW(
+      encoding.materialize(kNumRows, output.data()),
+      "BitRangeSplit encoding was removed");
 }
 
 TEST(NullableEncodingEdgeTest, materializeNullableWordBoundaries) {

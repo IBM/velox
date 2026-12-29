@@ -466,16 +466,19 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
     EXPECT_EQ(position, end);
   }
 
+  // Returns a policy that replays 'encodingType'. A Nullable encoding gets
+  // Trivial children, the values child compressed with 'valuesCompressionType'.
   template <typename T>
   std::unique_ptr<EncodingSelectionPolicy<T>> createEncodingSelectionPolicy(
-      EncodingType encodingType) {
+      EncodingType encodingType,
+      CompressionType valuesCompressionType = CompressionType::Uncompressed) {
     std::vector<std::optional<const EncodingLayout>> children;
     if (encodingType == EncodingType::Nullable) {
       // Nullable encoding needs child encodings for:
-      // 0: nulls bitmap (bool)
-      // 1: non-null values encoding
-      children.emplace_back(EncodingLayout(
-          EncodingType::Trivial, {}, CompressionType::Uncompressed));
+      // 0 (EncodingIdentifiers::Nullable::Data): non-null values encoding
+      // 1 (EncodingIdentifiers::Nullable::Nulls): nulls bitmap (bool)
+      children.emplace_back(
+          EncodingLayout(EncodingType::Trivial, {}, valuesCompressionType));
       children.emplace_back(EncodingLayout(
           EncodingType::Trivial, {}, CompressionType::Uncompressed));
     }
@@ -537,7 +540,8 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
   // Returns the encoded stream data and chunk metadata.
   template <typename T>
   std::pair<std::string, std::vector<ChunkInfo>> encodeNullableChunkedStream(
-      const std::vector<std::vector<std::optional<T>>>& chunks) {
+      const std::vector<std::vector<std::optional<T>>>& chunks,
+      CompressionType valuesCompressionType = CompressionType::Uncompressed) {
     Buffer buffer{*pool_};
     std::string streamData;
     std::vector<ChunkInfo> chunkInfos;
@@ -545,7 +549,8 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
     uint32_t currentOffset = 0;
     for (const auto& chunk : chunks) {
       // Encode each chunk using NullableEncoding
-      auto encodedChunk = encodeNullableValues<T>(chunk, buffer);
+      auto encodedChunk =
+          encodeNullableValues<T>(chunk, buffer, valuesCompressionType);
 
       // Write chunk using ChunkedStreamWriter
       ChunkedStreamWriter writer{
@@ -571,7 +576,8 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
   template <typename T>
   std::string_view encodeNullableValues(
       const std::vector<std::optional<T>>& values,
-      Buffer& buffer) {
+      Buffer& buffer,
+      CompressionType valuesCompressionType = CompressionType::Uncompressed) {
     using physicalType = typename TypeTraits<T>::physicalType;
 
     // Extract non-null values and build nulls bitmap
@@ -594,7 +600,8 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
         nonNullValues.data(), nonNullValues.size());
     Statistics<physicalType> stats =
         Statistics<physicalType>::create(nonNullValuesSpan);
-    auto policy = createEncodingSelectionPolicy<T>(EncodingType::Nullable);
+    auto policy = createEncodingSelectionPolicy<T>(
+        EncodingType::Nullable, valuesCompressionType);
     EncodingSelection<T> selection{
         std::move(selectionResult), std::move(stats), std::move(policy)};
     std::span<const bool> nullsSpan(nulls.data(), nulls.size());
@@ -2041,6 +2048,59 @@ TEST_F(ChunkedDecoderDataTest, deferredDecodingChecksOnlyChunksThatReadsTake) {
         }
       }
     }
+  }
+}
+
+// With deferred decoding, reading only the nulls of a Nullable chunk leaves its
+// values child unmade, so the values payload is decompressed only when values
+// are read.
+TEST_F(ChunkedDecoderDataTest, deferredDecodingReadsNullsWithoutValues) {
+  constexpr uint32_t kNumRows{1'000};
+  constexpr uint32_t kNumNullsRead{600};
+  std::vector<std::optional<uint32_t>> chunk(kNumRows);
+  for (uint32_t row = 0; row < kNumRows; ++row) {
+    if (row % 3 != 0) {
+      chunk[row] = row % 10;
+    }
+  }
+  auto [streamData, chunkInfos] = encodeNullableChunkedStream<uint32_t>(
+      {chunk}, /*valuesCompressionType=*/CompressionType::Zstd);
+  for (const bool deferredDecoding : {false, true}) {
+    SCOPED_TRACE(fmt::format("deferredDecoding={}", deferredDecoding));
+    dwio::common::DecodingStats stats;
+    ChunkedDecoder decoder(
+        std::make_unique<dwio::common::SeekableArrayInputStream>(
+            streamData.data(), streamData.size()),
+        /*streamIndex=*/nullptr,
+        &encodingFactory(),
+        pool_.get(),
+        ChunkedDecoder::Options{
+            .decodingStats = &stats, .deferredDecoding = deferredDecoding});
+    std::vector<uint64_t> nulls(velox::bits::nwords(kNumNullsRead));
+    decoder.nextNulls(nulls.data(), kNumNullsRead, /*incomingNulls=*/nullptr);
+    for (uint32_t row = 0; row < kNumNullsRead; ++row) {
+      ASSERT_EQ(
+          velox::bits::isBitSet(nulls.data(), row), chunk[row].has_value())
+          << "row " << row;
+    }
+    EXPECT_EQ(stats.decompressCPUTimeNanos.count(), deferredDecoding ? 0 : 1);
+
+    constexpr uint32_t kNumRest{kNumRows - kNumNullsRead};
+    std::vector<uint64_t> restNulls(
+        velox::bits::nwords(kNumRest), velox::bits::kNotNull64);
+    std::vector<uint32_t> values(kNumRest);
+    decoder.decodeNullable(
+        restNulls.data(), values.data(), kNumRest, /*incomingNulls=*/nullptr);
+    for (uint32_t i = 0; i < kNumRest; ++i) {
+      const std::optional<uint32_t>& expected = chunk[kNumNullsRead + i];
+      ASSERT_EQ(
+          velox::bits::isBitSet(restNulls.data(), i), expected.has_value())
+          << "row " << kNumNullsRead + i;
+      if (expected.has_value()) {
+        EXPECT_EQ(values[i], expected.value()) << "row " << kNumNullsRead + i;
+      }
+    }
+    EXPECT_EQ(stats.decompressCPUTimeNanos.count(), 1);
   }
 }
 
